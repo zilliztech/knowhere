@@ -100,25 +100,24 @@ fvec_L2sqr_ny_dim2_sve(float* dis, const float* x, const float* y, size_t d, siz
     if (vl % d != 0) {
         return fvec_L2sqr_ny_dimN_sve(dis, x, y, d, ny);
     }
-    const size_t step = vl / 2;  // caculate step y vectors each round
+    const size_t step = vl / 2;  // calculate step y vectors each round
     svfloat32_t x0 = svdup_n_f32(x[0]);
     svfloat32_t x1 = svdup_n_f32(x[1]);
     size_t i = 0;
     for (; i < ny; i += step) {
         svbool_t active = svwhilelt_b32(i * d, ny * d);
-        svfloat32_t y0 = svld1_f32(active, y + d * i + 0);
-        svfloat32_t y1 = svld1_f32(active, y + d * i + 1);
-        auto part0 = svuzp1(y0, y1);
-        auto part1 = svuzp2(y0, y1);
+        svfloat32_t y0 = svld1_f32(active, y + d * i);
+        auto part0 = svuzp1(y0, y0);
+        auto part1 = svuzp2(y0, y0);
 
-        svfloat32_t diff0 = svsub_f32_z(active, x0, part0);
-        svfloat32_t diff1 = svsub_f32_z(active, x1, part1);
-
-        svfloat32_t sq_diff0 = svmul_f32_z(active, diff0, diff0);
-        svfloat32_t sq_diff1 = svmul_f32_z(active, diff1, diff1);
-
-        svfloat32_t sum = svadd_f32_z(active, sq_diff0, sq_diff1);
         svbool_t store = svwhilelt_b32(size_t(0), std::min(step, ny - i));
+        svfloat32_t diff0 = svsub_f32_z(store, x0, part0);
+        svfloat32_t diff1 = svsub_f32_z(store, x1, part1);
+
+        svfloat32_t sq_diff0 = svmul_f32_z(store, diff0, diff0);
+        svfloat32_t sq_diff1 = svmul_f32_z(store, diff1, diff1);
+
+        svfloat32_t sum = svadd_f32_z(store, sq_diff0, sq_diff1);
         svst1(store, &dis[i], sum);
     }
 }
