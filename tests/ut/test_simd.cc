@@ -10,7 +10,16 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
 #include <algorithm>
+#include <cstring>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
@@ -646,3 +655,74 @@ TEST_CASE("Test distance") {
         }
     }
 }
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST_CASE("fvec_L2sqr_ny does not read past buffer end", "[simd]") {
+    knowhere::KnowhereConfig::SetSimdType(knowhere::KnowhereConfig::SimdType::AUTO);
+
+    const long page_size_raw = sysconf(_SC_PAGESIZE);
+    REQUIRE(page_size_raw > 0);
+    const size_t page_size = static_cast<size_t>(page_size_raw);
+
+    struct GuardedPage {
+        uint8_t* base = nullptr;
+        size_t page_size = 0;
+
+        explicit GuardedPage(size_t ps) : page_size(ps) {
+            void* mem = mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            REQUIRE(mem != MAP_FAILED);
+            base = static_cast<uint8_t*>(mem);
+            REQUIRE(mprotect(base + page_size, page_size, PROT_NONE) == 0);
+        }
+
+        ~GuardedPage() {
+            if (base != nullptr) {
+                munmap(base, 2 * page_size);
+            }
+        }
+
+        float*
+        tail_buffer(size_t count) const {
+            const size_t bytes = count * sizeof(float);
+            REQUIRE(bytes <= page_size);
+            return reinterpret_cast<float*>(base + page_size - bytes);
+        }
+    };
+
+    GuardedPage x_page(page_size);
+    GuardedPage y_page(page_size);
+
+    const float tolerance = 0.000005f;
+    const std::vector<size_t> dims = {1, 2, 4, 7, 8};
+    const std::vector<size_t> nys = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33};
+
+    for (size_t dim : dims) {
+        const auto x_src = GenRandomVector<float>(dim, 1, 314 + static_cast<int>(dim));
+        float* x = x_page.tail_buffer(dim);
+        std::memcpy(x, x_src.get(), dim * sizeof(float));
+
+        for (size_t ny : nys) {
+            CAPTURE(dim, ny);
+            const auto y_src = GenRandomVector<float>(dim, ny, 271 + static_cast<int>(dim * 31 + ny));
+            float* y = y_page.tail_buffer(ny * dim);
+            std::memcpy(y, y_src.get(), ny * dim * sizeof(float));
+
+            std::vector<float> ref_dis(ny);
+            std::vector<float> dis(ny);
+            faiss::cppcontrib::knowhere::fvec_L2sqr_ny_ref(ref_dis.data(), x, y, dim, ny);
+            faiss::cppcontrib::knowhere::fvec_L2sqr_ny(dis.data(), x, y, dim, ny);
+            for (size_t i = 0; i < ny; ++i) {
+                REQUIRE_THAT(dis[i], Catch::Matchers::WithinRel(ref_dis[i], tolerance));
+            }
+
+            std::vector<float> ref_nearest_buf(ny);
+            std::vector<float> nearest_buf(ny);
+            const size_t ref_nearest =
+                faiss::cppcontrib::knowhere::fvec_L2sqr_ny_nearest_ref(ref_nearest_buf.data(), x, y, dim, ny);
+            const size_t nearest =
+                faiss::cppcontrib::knowhere::fvec_L2sqr_ny_nearest(nearest_buf.data(), x, y, dim, ny);
+            REQUIRE(nearest == ref_nearest);
+        }
+    }
+}
+#endif
