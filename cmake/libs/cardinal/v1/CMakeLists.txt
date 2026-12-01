@@ -3,8 +3,8 @@ project(knowhere CXX C)
 
 # Use short SHA1 as version
 # currently check out a commit for cardinal v1. TODO: need a tag here
-set(CARDINAL_VERSION ed72ec0bdbb395fb0366437224d532fa4b977062)
-set(CARDINAL_REPO_URL "https://github.com/zilliztech/cardinal.git")
+set(CARDINAL_VERSION 89fab85e)
+set(CARDINAL_REPO_URL "https://github.com/marcelo-cjl/cardinal.git")
 
 set(CARDINAL_ROOT  "${KNOWHERE_THRID_ROOT}/cardinalv1")
 message(STATUS "Build Cardinal-${CARDINAL_VERSION}")
