@@ -89,6 +89,7 @@ enum class InvertedIndexSectionType : uint32_t {
     BM25_U8_OVERFLOWS = 8,
     SINDI_REFINEMENT = 9,
     SINDI_DOC_ORDER = 10,
+    SINDI_H2 = 11,
 };
 
 struct InvertedIndexSectionHeader {
@@ -121,6 +122,8 @@ align_section_offset(uint64_t offset, InvertedIndexSectionType type) {
         case InvertedIndexSectionType::BM25_U8_OVERFLOWS:
         case InvertedIndexSectionType::SINDI_DOC_ORDER:
             return align_offset(offset, alignof(uint32_t));
+        case InvertedIndexSectionType::SINDI_H2:
+            return align_offset(offset, alignof(uint64_t));
         case InvertedIndexSectionType::ROW_SUMS:
         case InvertedIndexSectionType::MAX_SCORES_PER_DIM:
             return align_offset(offset, alignof(float));

@@ -37,7 +37,7 @@ struct SindiH2TestAccess {
 
         const auto counts = index.encoded_window_nnzs(*dim);
         if (!index.h2_sparse_dimension(*dim)) {
-            return index.h2_maxima_[index.h2_offsets_[*dim] + window];
+            return index.h2_maximum(*dim, window);
         }
 
         const uint32_t bits = 32 - __builtin_clz(index.window_size_);
@@ -49,7 +49,7 @@ struct SindiH2TestAccess {
 
             const auto wid = entry >> bits;
             if (wid == window) {
-                return index.h2_maxima_[index.h2_offsets_[*dim] + mid];
+                return index.h2_maximum(*dim, mid);
             }
 
             if (wid < window) {
@@ -130,7 +130,6 @@ CheckH2Summaries(float b) {
     REQUIRE(plain.h2_summary_count() == 0);
     REQUIRE(h2.h2_summary_count() == 22);  // Two dense terms, one term in two of ten windows.
     REQUIRE(h2.size() - plain.size() == h2.h2_summary_bytes());
-    REQUIRE(h2.h2_rebuild_seconds() >= 0);
     REQUIRE(h2.has_matching_h2_bounds(config));
     for (uint32_t term : {10, 20, 30, 999999}) {
         for (uint32_t w = 0; w < 10; ++w) {
@@ -170,24 +169,31 @@ CheckH2Summaries(float b) {
     REQUIRE(h2.serialize(on_writer) == Status::success);
     REQUIRE(plain.serialize(off_writer) == Status::success);
     std::unique_ptr<uint8_t[]> on_data(on_writer.data()), off_data(off_writer.data());
-    REQUIRE(on_writer.tellg() == off_writer.tellg());
-    REQUIRE(std::memcmp(on_data.get(), off_data.get(), on_writer.tellg()) == 0);
+    REQUIRE(on_writer.tellg() > off_writer.tellg());
     Index loaded(4096, false, false, false, true);
     loaded.set_build_scorer(config);
-    MemoryIOReader reader(off_data.get(), off_writer.tellg());
+    MemoryIOReader missing(off_data.get(), off_writer.tellg());
+    REQUIRE(loaded.deserialize(missing) == Status::invalid_serialized_index_type);
+    MemoryIOReader reader(on_data.get(), on_writer.tellg());
     REQUIRE(loaded.deserialize(reader) == Status::success);
     REQUIRE(loaded.h2_summary_count() == h2.h2_summary_count());
     MemoryIOWriter roundtrip;
     REQUIRE(loaded.serialize(roundtrip) == Status::success);
     std::unique_ptr<uint8_t[]> roundtrip_bytes(roundtrip.data());
-    REQUIRE(roundtrip.tellg() == off_writer.tellg());
-    REQUIRE(std::memcmp(roundtrip_bytes.get(), off_data.get(), roundtrip.tellg()) == 0);
+    REQUIRE(roundtrip.tellg() == on_writer.tellg());
+    REQUIRE(std::memcmp(roundtrip_bytes.get(), on_data.get(), roundtrip.tellg()) == 0);
     for (uint32_t term : {10, 20, 30})
         for (uint32_t w = 0; w < 10; ++w)
             REQUIRE(SindiH2TestAccess::Maximum(loaded, term, w) == SindiH2TestAccess::Maximum(h2, term, w));
+    reader.seekg(kInvertedIndexFileHeaderSize);
+    uint32_t sections;
+    reader.read(&sections, sizeof(sections));
+    auto headers = read_section_headers(reader, sections);
+    const auto* h2_header = find_section_header(headers, InvertedIndexSectionType::SINDI_H2);
+    REQUIRE(h2_header != nullptr);
     const uint32_t invalid_version = 99999;
-    std::memcpy(off_data.get(), &invalid_version, sizeof(invalid_version));
-    MemoryIOReader broken(off_data.get(), off_writer.tellg());
+    std::memcpy(on_data.get() + h2_header->offset, &invalid_version, sizeof(invalid_version));
+    MemoryIOReader broken(on_data.get(), on_writer.tellg());
     REQUIRE(loaded.deserialize(broken) == Status::invalid_serialized_index_type);
     REQUIRE(loaded.h2_summary_count() == 0);
     REQUIRE(loaded.h2_summary_bytes() == 0);
@@ -208,7 +214,7 @@ TEST_CASE("H2 compact summaries match independent represented maxima", "[sindi][
         CheckH2Summaries<uint8_t>(b);
 }
 
-TEST_CASE("H2 public lifecycle and legacy payloads", "[sindi][h2]") {
+TEST_CASE("H2 public lifecycle and serialized bounds", "[sindi][h2]") {
     auto quant = GENERATE(std::string("fp16"), std::string("u16"), std::string("u8"), std::string("auto"));
     const int version = GENERATE(10, 11);
     if (version == 10 && (quant == "u8" || quant == "auto"))
@@ -242,8 +248,8 @@ TEST_CASE("H2 public lifecycle and legacy payloads", "[sindi][h2]") {
     REQUIRE(c.has_value());
     SameHits(a.value(), c.value(), 10);
     BinarySet payload;
-    REQUIRE(off.Serialize(payload) == Status::success);
-    H2File file(payload.GetByName(off.Type()));
+    REQUIRE(on.Serialize(payload) == Status::success);
+    H2File file(payload.GetByName(on.Type()));
     for (bool mmap : {false, true}) {
         auto loaded = create();
         REQUIRE((mmap ? loaded.DeserializeFromFile(file.path, cfg) : loaded.Deserialize(payload, cfg)) ==
@@ -258,11 +264,9 @@ TEST_CASE("H2 public lifecycle and legacy payloads", "[sindi][h2]") {
                 Status::success);
         REQUIRE(loaded.Size() > control.Size());
     }
-    BinarySet on_payload;
-    REQUIRE(on.Serialize(on_payload) == Status::success);
     cfg["sindi_h2"] = false;
     auto loaded_off = create();
-    REQUIRE(loaded_off.Deserialize(on_payload, cfg) == Status::success);
+    REQUIRE(loaded_off.Deserialize(payload, cfg) == Status::success);
     auto off_result = loaded_off.Search(queries, cfg, nullptr);
     REQUIRE(off_result.has_value());
     SameHits(c.value(), off_result.value(), 10);
@@ -270,11 +274,18 @@ TEST_CASE("H2 public lifecycle and legacy payloads", "[sindi][h2]") {
     if (bm) {
         auto changed = cfg;
         changed["bm25_avgdl"] = 71;
+        auto reload = create();
+        auto mismatched_load = changed;
+        mismatched_load["sindi_h2"] = true;
+        REQUIRE(reload.Deserialize(payload, mismatched_load) == Status::success);
+        auto persisted_fallback = reload.Search(queries, changed, nullptr);
+        REQUIRE(persisted_fallback.has_value());
         auto fallback = on.Search(queries, changed, nullptr);
         auto control = off.Search(queries, changed, nullptr);
         REQUIRE(fallback.has_value());
         REQUIRE(control.has_value());
         SameHits(fallback.value(), control.value(), 10);
+        SameHits(fallback.value(), persisted_fallback.value(), 10);
 
         auto iterators = on.AnnIterator(queries, changed, nullptr);
         REQUIRE(iterators.has_value());
@@ -378,9 +389,9 @@ TEST_CASE("H2 invalid values leave no derived state", "[sindi][h2]") {
     REQUIRE(bm.add(&valid, 1, 2) == Status::invalid_args);
 }
 
-TEST_CASE("H2 summary rebuild clears previous empty-payload state", "[sindi][h2]") {
+TEST_CASE("H2 load clears previous empty-payload state", "[sindi][h2]") {
     using Index = SindiInvertedIndexBM25;
-    Index empty(1024), reused(1024, false, false, false, true);
+    Index empty(1024, false, false, false, true), reused(1024, false, false, false, true);
     auto scorer = H2Scorer(true);
     empty.set_build_scorer(scorer);
     reused.set_build_scorer(scorer);
@@ -664,7 +675,7 @@ H2EdgeFixture(const std::vector<Row>& rows, const std::vector<Row>& queries, uin
         REQUIRE(index->add(rows.data(), rows.size(), 1000) == Status::success);
     }
     MemoryIOWriter writer;
-    REQUIRE(off.serialize(writer) == Status::success);
+    REQUIRE(on.serialize(writer) == Status::success);
     auto payload = std::make_shared<Binary>();
     payload->data.reset(writer.data());
     payload->size = writer.tellg();
@@ -795,7 +806,7 @@ TEST_CASE("H2 validation dispatch selection", "[sindi][h2]") {
     }
 }
 
-TEST_CASE("H2 legacy packed posting arrays load at every natural alignment", "[sindi][h2]") {
+TEST_CASE("H2 posting arrays load at every natural alignment", "[sindi][h2]") {
     const auto dims = GENERATE(1u, 16u, 32u);
     // One window: mask bytes plus six bytes per term place uint32 offsets at
     // odd, two-byte and four-byte aligned positions, respectively.

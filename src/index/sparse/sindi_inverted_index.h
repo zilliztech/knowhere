@@ -2,6 +2,7 @@
 // Reference: https://arxiv.org/abs/2509.08395
 
 #pragma once
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -58,8 +59,8 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
     static_assert(!(AllowIncremental && is_bm25_u8), "growable SINDI does not support BM25 u8");
 
     struct Bm25U8Overflow {
-        uint32_t posting_offset;
-        uint16_t value;
+        uint32_t posting_offset = 0;
+        uint16_t value = 0;
     };
 
     static constexpr uint32_t min_window_size = 1024;
@@ -103,17 +104,12 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
 
     size_t
     h2_summary_bytes() const noexcept {
-        return h2_offsets_.capacity() * sizeof(size_t) + h2_maxima_.capacity() * sizeof(float);
+        return h2_offsets_span_.size_bytes() + h2_maxima_span_.size_bytes();
     }
 
     size_t
     h2_summary_count() const noexcept {
-        return h2_maxima_.size();
-    }
-
-    double
-    h2_rebuild_seconds() const noexcept {
-        return h2_rebuild_seconds_;
+        return h2_maxima_span_.size();
     }
 
     SindiInvertedIndex(const SindiInvertedIndex& rhs) = delete;
@@ -941,7 +937,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                 pack_postings();
 
             if (h2_) {
-                rebuild_h2();
+                build_h2();
             } else if (refine_) {
                 rebuild_refinement_seek();
             }
@@ -1053,6 +1049,10 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         }
 
         if constexpr (!AllowIncremental) {
+            if (h2_ && !h2_ready_) {
+                return Status::invalid_args;
+            }
+
             const uint32_t index_format_version =
                 doc_order_span_.empty() ? kInvertedIndexFileFormatVersion : kInvertedIndexFileFormatVersionDocOrder;
             writer.write(&index_format_version, sizeof(uint32_t));
@@ -1085,6 +1085,10 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             const bool has_doc_order = !doc_order_span_.empty();
             if (has_doc_order) {
                 nr_sections += 1;
+            }
+
+            if (h2_) {
+                ++nr_sections;
             }
 
             writer.write(&nr_sections, sizeof(uint32_t));
@@ -1163,6 +1167,13 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                 auto& section = section_headers[curr_section_idx++];
                 section.type = InvertedIndexSectionType::SINDI_DOC_ORDER;
                 section.size = kDocOrderHeaderBytes + sizeof(int32_t) * doc_order_span_.size();
+                assign_section_offset(section, used_offset);
+            }
+
+            if (h2_) {
+                auto& section = section_headers[curr_section_idx++];
+                section.type = InvertedIndexSectionType::SINDI_H2;
+                section.size = kH2HeaderBytes + h2_summary_bytes();
                 assign_section_offset(section, used_offset);
             }
 
@@ -1266,6 +1277,22 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                 curr_section_idx++;
             }
 
+            if (h2_) {
+                write_padding_until(writer, section_headers[curr_section_idx].offset);
+                const uint32_t format[] = {kH2Version, static_cast<uint32_t>(posting_quant_type<QuantType>())};
+
+                std::array<float, 4> scorer{};
+                if constexpr (is_bm25) {
+                    const auto& bm = h2_scorer_.scorer_params.bm25;
+                    scorer = {bm.k1, bm.b, bm.avgdl, 0};
+                }
+
+                writer(format, sizeof(format), 1);
+                writer(scorer.data(), sizeof(float), scorer.size());
+                writer(h2_offsets_span_.data(), sizeof(uint64_t), h2_offsets_span_.size());
+                writer(h2_maxima_span_.data(), sizeof(H2Maximum), h2_maxima_span_.size());
+            }
+
             return Status::success;
         }
     }
@@ -1322,15 +1349,19 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             };
 
             uint32_t nr_sections = 0;
+            std::optional<InvertedIndexSectionHeader> h2_section;
             uint64_t posting_list_section_bytes = 0;
             uint64_t total_postings = 0;
             uint64_t window_nnz_bytes = 0;
             auto sections_handler = [&, this]() {
                 reader.read(&nr_sections, sizeof(uint32_t));
-                if (nr_sections < 3) {
+                if (nr_sections < 3 || first_section_offset(nr_sections) > reader.total_) {
                     return Status::invalid_serialized_index_type;
                 }
                 const auto section_headers = read_section_headers(reader, nr_sections);
+                if (h2_ && !validate_h2_sections(section_headers, reader.total_)) {
+                    return Status::invalid_serialized_index_type;
+                }
                 const auto dim_map_storage =
                     find_section_header(section_headers, InvertedIndexSectionType::DIM_MAP_MPHF) == nullptr
                         ? DimMapMphfStorage::LegacyTrailer
@@ -1400,6 +1431,11 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
 
                             const size_t nr_dims = this->nr_inner_dims_;
                             const uint64_t bytes_header = static_cast<uint64_t>(posting_header_bytes());
+                            const uint64_t section_end = section_header.offset + section_header.size;
+                            if (h2_ && bytes_header + (nr_dims + 7) / 8 + (2 * nr_dims + 1) * sizeof(uint32_t) >
+                                           section_header.size) {
+                                return Status::invalid_serialized_index_type;
+                            }
 
                             window_index_plists_sz_.clear();
                             window_index_plists_sz_spans_.clear();
@@ -1439,6 +1475,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                             for (size_t dimid = 0; dimid < nr_dims; ++dimid) {
                                 uint32_t span_sz = 0;
                                 reader.read(&span_sz, sizeof(uint32_t));
+
                                 const uint8_t* dbase = reinterpret_cast<const uint8_t*>(reader.data() + reader.tellg());
                                 plists_window_nnzs_spans_[dimid] = std::span<const uint8_t>(dbase, span_sz);
                                 reader.advance(static_cast<size_t>(span_sz) * sizeof(uint8_t));
@@ -1622,6 +1659,9 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                             reader.advance(sizeof(int32_t) * rows);
                             break;
                         }
+                        case InvertedIndexSectionType::SINDI_H2:
+                            h2_section = section_header;
+                            break;
                         default:
                             // skip unknown sections
                             break;
@@ -1667,7 +1707,10 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
 
             if (h2_) {
                 try {
-                    rebuild_h2();
+                    h2_require(h2_section.has_value(), "Missing H2 bounds section");
+
+                    // perform the loading without the validation
+                    load_h2<false>(reader, *h2_section);
                 } catch (const std::exception& e) {
                     clear_h2();
                     LOG_KNOWHERE_ERROR_ << "Invalid H2 source index: " << e.what();
@@ -1859,11 +1902,11 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                         uint32_t entry;
                         std::memcpy(&entry, cur.wnnz_buf + cur.cursor, sizeof(entry));
                         if ((entry >> cur.wnnz_bits) == widx) {
-                            maximum = h2_maxima_[h2_offsets_[cur.dim_id] + cur.cursor / sizeof(entry)];
+                            maximum = h2_maximum(cur.dim_id, cur.cursor / sizeof(entry));
                         }
                     }
                 } else {
-                    maximum = h2_maxima_[h2_offsets_[cur.dim_id] + widx];
+                    maximum = h2_maximum(cur.dim_id, widx);
                 }
 
                 // Materialize FP32 products before the suffix, matching the
@@ -2289,9 +2332,10 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
     void
     clear_h2() noexcept {
         h2_ready_ = false;
-        h2_rebuild_seconds_ = 0;
-        std::vector<size_t>{}.swap(h2_offsets_);
-        std::vector<float>{}.swap(h2_maxima_);
+        h2_offsets_span_ = {};
+        h2_maxima_span_ = {};
+        std::vector<uint64_t>{}.swap(h2_offsets_);
+        std::vector<H2Maximum>{}.swap(h2_maxima_);
     }
 
     bool
@@ -2336,9 +2380,208 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         return maximum;
     }
 
+    float
+    h2_maximum(size_t dim, size_t entry) const {
+        return static_cast<float>(h2_maxima_span_[h2_offsets_span_[dim] + entry]);
+    }
+
+    bool
+    validate_h2_sections(const std::vector<InvertedIndexSectionHeader>& headers, size_t file_bytes) const {
+        uint64_t previous_end = first_section_offset(headers.size());
+        std::unordered_set<InvertedIndexSectionType> types;
+        for (const auto& header : headers) {
+            if (header.offset < previous_end || header.offset > file_bytes ||
+                header.size > file_bytes - header.offset || !types.insert(header.type).second) {
+                return false;
+            }
+
+            switch (header.type) {
+                case InvertedIndexSectionType::POSTING_LISTS:
+                    if (header.size < posting_header_bytes()) {
+                        return false;
+                    }
+                    break;
+
+                case InvertedIndexSectionType::MAX_SCORES_PER_DIM:
+                    if (header.size != uint64_t{this->nr_inner_dims_} * sizeof(float)) {
+                        return false;
+                    }
+                    break;
+
+                case InvertedIndexSectionType::ROW_SUMS:
+                    if (header.size != uint64_t{this->nr_rows_} * sizeof(float)) {
+                        return false;
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+
+            previous_end = header.offset + header.size;
+        }
+
+        return types.contains(InvertedIndexSectionType::POSTING_LISTS) &&
+               types.contains(InvertedIndexSectionType::MAX_SCORES_PER_DIM) &&
+               types.contains(InvertedIndexSectionType::SINDI_H2);
+    }
+
+    template <bool Validate>
     void
-    rebuild_h2() {
+    load_h2(const MemoryIOReader& reader, const InvertedIndexSectionHeader& section) {
         const auto started = std::chrono::steady_clock::now();
+        const auto offset_count = size_t{this->nr_inner_dims_} + 1;
+        const auto prefix_size = kH2HeaderBytes + offset_count * sizeof(uint64_t);
+        const auto* data = reader.data() + section.offset;
+        h2_require(reinterpret_cast<uintptr_t>(data) % alignof(uint64_t) == 0 && section.size >= prefix_size &&
+                       (section.size - prefix_size) % sizeof(H2Maximum) == 0,
+                   "Invalid H2 section layout");
+
+        uint32_t format[2];
+        std::memcpy(format, data, sizeof(format));
+        h2_require(format[0] == kH2Version && format[1] == static_cast<uint32_t>(posting_quant_type<QuantType>()),
+                   "Invalid H2 section format");
+
+        IndexScorerConfig scorer{.scorer_type = is_ip ? IndexScorerType::IP : IndexScorerType::BM25};
+        if constexpr (is_bm25) {
+            float params[3];
+            std::memcpy(params, data + sizeof(format), sizeof(params));
+
+            scorer.scorer_params.bm25 = {.k1 = params[0], .b = params[1], .avgdl = params[2]};
+            h2_require(valid_h2_scorer(scorer), "Invalid H2 build scorer");
+            h2_require(row_sums_span_.size() == this->nr_rows_, "Missing H2 BM25 document lengths");
+
+            if constexpr (Validate) {
+                for (const float length : row_sums_span_) {
+                    h2_require(std::isfinite(length) && length >= 0, "Invalid H2 document length");
+                }
+            }
+        }
+
+        const std::span offsets{reinterpret_cast<const uint64_t*>(data + kH2HeaderBytes), offset_count};
+        const std::span maxima{reinterpret_cast<const H2Maximum*>(data + prefix_size),
+                               (section.size - prefix_size) / sizeof(H2Maximum)};
+        h2_require(offsets.front() == 0 && offsets.back() == maxima.size(), "Invalid H2 table offsets");
+        h2_require(plists_dim_offsets_span_.size() == offset_count && plists_dim_offsets_span_.front() == 0,
+                   "Invalid H2 posting offset layout");
+
+        if constexpr (Validate) {
+            h2_require(std::is_sorted(plists_dim_offsets_span_.begin(), plists_dim_offsets_span_.end()),
+                       "Invalid H2 posting offset order");
+        }
+
+        // The scatter kernels use stored IDs to index window-sized buffers.
+        // Validate IDs and window coverage without loading values or rescoring BM25 postings.
+        std::vector<sindi::RefinementSeek> seeks(refine_ ? this->nr_inner_dims_ : 0);
+        const uint32_t bits = 32 - __builtin_clz(window_size_), mask = (1u << bits) - 1;
+        const auto windows_started = std::chrono::steady_clock::now();
+        if (Validate || refine_) {
+            parallel_for(this->nr_inner_dims_, [&](size_t dim) {
+                const auto counts = encoded_window_nnzs(dim);
+                const bool sparse = h2_sparse_dimension(dim);
+                const auto width = sparse ? sizeof(uint32_t) : sizeof(uint16_t);
+                const auto entries = counts.size() / width;
+                if constexpr (Validate) {
+                    h2_require(counts.size() % width == 0 && entries <= nr_windows_ &&
+                                   (sparse || entries == nr_windows_) && offsets[dim] <= offsets[dim + 1] &&
+                                   offsets[dim + 1] <= maxima.size() && offsets[dim + 1] - offsets[dim] == entries,
+                               "Invalid H2 window offsets");
+                }
+
+                std::span<const uint16_t> ids;
+                if constexpr (Validate) {
+                    const auto start = plists_dim_offsets_span_[dim];
+                    ids = total_plists_ids_flat_span_.subspan(start, plists_dim_offsets_span_[dim + 1] - start);
+                }
+
+                auto* seek = refine_ ? &seeks[dim] : nullptr;
+                if (seek) {
+                    seek->sparse = sparse;
+                    seek->offsets.reserve(entries + 1);
+                    if (sparse) {
+                        seek->windows.reserve(entries);
+                    }
+                }
+
+                size_t position = 0;
+                uint32_t previous_window = 0;
+                for (size_t i = 0; i < entries; ++i) {
+                    uint32_t window = i;
+                    uint32_t count;
+                    if (sparse) {
+                        uint32_t entry = 0;
+                        std::memcpy(&entry, counts.data() + i * width, width);
+
+                        window = entry >> bits;
+                        count = entry & mask;
+                        if constexpr (Validate) {
+                            h2_require(count != 0 && (i == 0 || previous_window < window),
+                                       "Invalid H2 sparse window order");
+                        }
+                    } else {
+                        uint16_t entry = 0;
+                        std::memcpy(&entry, counts.data() + i * width, width);
+                        count = entry;
+                    }
+
+                    if constexpr (Validate) {
+                        h2_require(window < nr_windows_ && count <= ids.size() - position, "Invalid H2 window count");
+                    }
+
+                    if constexpr (Validate) {
+                        const size_t doc_start = size_t{window} * window_size_;
+                        const size_t window_docs = std::min<size_t>(window_size_, this->nr_rows_ - doc_start);
+                        h2_require(count <= window_docs, "Invalid H2 window size");
+                        if (count != 0) {
+                            const auto first = ids.begin() + position;
+                            const auto last = first + count;
+                            h2_require(last[-1] < window_docs &&
+                                           std::adjacent_find(first, last, std::greater_equal<uint16_t>{}) == last,
+                                       "Invalid H2 posting IDs");
+                        }
+                    }
+
+                    if (seek) {
+                        seek->offsets.push_back(static_cast<uint32_t>(position));
+                        if (sparse) {
+                            seek->windows.push_back(window);
+                        }
+                    }
+
+                    if constexpr (Validate) {
+                        const auto bound = static_cast<float>(maxima[offsets[dim] + i]);
+                        h2_require(std::isfinite(bound) && bound >= 0, "Invalid H2 window maximum");
+                    }
+
+                    position += count;
+                    previous_window = window;
+                }
+
+                if constexpr (Validate) {
+                    h2_require(position == ids.size(), "Incomplete H2 postings");
+                }
+
+                if (seek) {
+                    seek->offsets.push_back(static_cast<uint32_t>(position));
+                }
+            });
+        }
+
+        const auto windows_completed = std::chrono::steady_clock::now();
+        refinement_seek_ = std::move(seeks);
+        h2_offsets_span_ = offsets;
+        h2_maxima_span_ = maxima;
+        h2_scorer_ = scorer;
+        h2_ready_ = true;
+        const auto completed = std::chrono::steady_clock::now();
+        LOG_KNOWHERE_INFO_ << "SINDI H2 persisted load: validated=" << Validate
+                           << ", seconds=" << std::chrono::duration<double>(completed - started).count()
+                           << ", window_pass_seconds="
+                           << std::chrono::duration<double>(windows_completed - windows_started).count();
+    }
+
+    void
+    build_h2() {
         h2_require(valid_h2_scorer(), "Invalid H2 scorer parameters");
 
         const auto config = this->get_scorer_config();
@@ -2361,7 +2604,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         h2_require(plists_wnnzs_fmts_msk_span_.size() >= (this->nr_inner_dims_ + 7ull) / 8,
                    "Missing H2 window format mask");
 
-        std::vector<size_t> offsets(this->nr_inner_dims_ + 1ull, 0);
+        std::vector<uint64_t> offsets(this->nr_inner_dims_ + 1ull, 0);
         for (size_t dim = 0; dim < this->nr_inner_dims_; ++dim) {
             const bool sparse = h2_sparse_dimension(dim);
             const auto bytes = encoded_window_nnzs(dim).size();
@@ -2375,7 +2618,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             offsets[dim + 1] = offsets[dim] + count;
         }
 
-        std::vector<float> maxima(offsets.back(), 0);
+        std::vector<H2Maximum> maxima(offsets.back());
         std::vector<sindi::RefinementSeek> seeks(refine_ ? this->nr_inner_dims_ : 0);
         const uint32_t bits = 32 - __builtin_clz(window_size_), mask = (1u << bits) - 1;
 
@@ -2453,7 +2696,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                     h2_require(std::isfinite(maximum), "Nonfinite H2 maximum");
                 }
 
-                maxima[offsets[dim] + i] = maximum;
+                maxima[offsets[dim] + i] = static_cast<H2Maximum>(maximum);
                 offset += count;
                 previous_window = wid;
             }
@@ -2470,11 +2713,12 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         }
         h2_offsets_ = std::move(offsets);
         h2_maxima_ = std::move(maxima);
+        h2_offsets_span_ = h2_offsets_;
+        h2_maxima_span_ = h2_maxima_;
         h2_scorer_ = config;
         h2_ready_ = true;
-        h2_rebuild_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        LOG_KNOWHERE_INFO_ << "SINDI H2 summaries built: entries=" << h2_maxima_.size()
-                           << ", bytes=" << h2_summary_bytes() << ", seconds=" << h2_rebuild_seconds_;
+        LOG_KNOWHERE_INFO_ << "SINDI H2 summaries built: entries=" << h2_summary_count()
+                           << ", bytes=" << h2_summary_bytes();
     }
 
     void
@@ -2676,10 +2920,13 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             const auto* data = reader.data();
             const size_t size = reader.total_;
             auto u32 = [&](size_t offset) {
-                if (offset > size || size - offset < 4)
+                if (offset > size || size - offset < 4) {
                     throw std::runtime_error("Truncated packed header");
+                }
+
                 uint32_t value;
                 std::memcpy(&value, data + offset, 4);
+
                 return value;
             };
 
@@ -2695,8 +2942,10 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             }
 
             const size_t directory_end = 36 + sections * sizeof(InvertedIndexSectionHeader);
+
             std::vector<InvertedIndexSectionHeader> headers(sections);
             std::memcpy(headers.data(), data + 36, sections * sizeof(InvertedIndexSectionHeader));
+
             std::unordered_set<uint32_t> types;
             for (const auto& h : headers) {
                 switch (h.type) {
@@ -2724,6 +2973,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             auto by_offset = headers;
             std::sort(by_offset.begin(), by_offset.end(),
                       [](const auto& a, const auto& b) { return a.offset < b.offset; });
+
             for (size_t i = 1; i < by_offset.size(); ++i) {
                 if (by_offset[i - 1].offset + by_offset[i - 1].size > by_offset[i].offset) {
                     return false;
@@ -2752,27 +3002,38 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             }
 
             if constexpr (is_bm25) {
-                if (types.count(static_cast<uint32_t>(InvertedIndexSectionType::SINDI_REFINEMENT)))
+                if (types.count(static_cast<uint32_t>(InvertedIndexSectionType::SINDI_REFINEMENT))) {
                     return false;
+                }
+
                 const auto* lengths = find_section_header(headers, InvertedIndexSectionType::ROW_SUMS);
-                if ((u32(4) && !lengths) || (lengths && (lengths->size != uint64_t(u32(4)) * 4 || lengths->offset % 4)))
+                if ((u32(4) && !lengths) ||
+                    (lengths && (lengths->size != uint64_t(u32(4)) * 4 || lengths->offset % 4))) {
                     return false;
+                }
+
                 sindi::Bm25U4Lut lut;
                 std::memcpy(lut.decode.data(), data + h->offset + 24, 16);
                 std::memcpy(lut.ends.data(), data + h->offset + 40, 16);
+
                 float params[3];
                 std::memcpy(params, data + h->offset + 56, 12);
+
                 if (!std::isfinite(params[1]) || params[1] < 0 || params[1] > 1 || !std::isfinite(params[2]) ||
-                    params[2] < 1)
+                    params[2] < 1) {
                     return false;
+                }
+
                 lut.k1 = params[0];
                 lut.validate_and_encode();
             }
+
             size_t pos = h->offset + posting_header_bytes(), end = h->offset + h->size;
             auto advance = [&](size_t bytes) {
                 if (pos > end || bytes > end - pos) {
                     throw std::runtime_error("Truncated packed postings");
                 }
+
                 pos += bytes;
             };
 
@@ -2802,12 +3063,14 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             const auto count = u32(offsets + dims * 4);
             const auto bytes = packed_id_bytes(count);
             advance(bytes);
+
             const auto value_bytes = packed_value_bytes(count);
             advance(value_bytes);
 
             if (pos != end) {
                 return false;
             }
+
             if ((count & 1) && ((data[end - 1] & 0xf0) || (!packed_u16_ids_ && (data[end - value_bytes - 1] & 0xf0)))) {
                 return false;
             }
@@ -3025,9 +3288,16 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
     bool h2_ = false;
     bool h2_ready_ = false;
     IndexScorerConfig h2_scorer_{};
-    std::vector<size_t> h2_offsets_;
-    std::vector<float> h2_maxima_;
-    double h2_rebuild_seconds_ = 0;
+
+    using H2Maximum = std::conditional_t<is_ip, knowhere::fp16, float>;
+
+    static constexpr uint32_t kH2Version = 1;
+    static constexpr size_t kH2HeaderBytes = 2 * sizeof(uint32_t) + 4 * sizeof(float);
+
+    std::vector<uint64_t> h2_offsets_;
+    std::vector<H2Maximum> h2_maxima_;
+    std::span<const uint64_t> h2_offsets_span_;
+    std::span<const H2Maximum> h2_maxima_span_;
 
     bool legacy_dim_map_mphf_trailer_workaround_{true};
     bool refine_ = false;
