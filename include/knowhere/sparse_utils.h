@@ -116,7 +116,9 @@ class SparseRow {
 
     // copy constructor and copy assignment operator perform deep copy
     SparseRow(const SparseRow<T>& other) : SparseRow(other.count_) {
-        std::memcpy(data_, other.data_, data_byte_size());
+        if (count_ != 0) {
+            std::memcpy(data_, other.data_, data_byte_size());
+        }
     }
 
     SparseRow(SparseRow<T>&& other) noexcept : SparseRow() {
