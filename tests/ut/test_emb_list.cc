@@ -3891,11 +3891,11 @@ class CancelAtRerankIndexNode : public knowhere::IndexNode {
         return knowhere::Status::not_implemented;
     }
     knowhere::Status
-    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>) override {
+    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>, const LoadContext& = {}) override {
         return knowhere::Status::not_implemented;
     }
     knowhere::Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>, const LoadContext& = {}) override {
         return knowhere::Status::not_implemented;
     }
     std::unique_ptr<knowhere::BaseConfig>

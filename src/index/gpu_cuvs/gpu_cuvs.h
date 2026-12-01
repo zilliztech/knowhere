@@ -234,7 +234,7 @@ struct GpuCuvsIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, const LoadContext& = {}) override {
         RETURN_IF_ERROR(CheckCpuAdaptation(static_cast<const knowhere_config_type&>(*cfg)));
         auto result = Status::success;
         std::stringbuf buf;
@@ -251,7 +251,7 @@ struct GpuCuvsIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>, const LoadContext& = {}) override {
         return Status::not_implemented;
     }
 

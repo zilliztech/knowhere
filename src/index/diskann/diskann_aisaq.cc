@@ -98,10 +98,11 @@ class AisaqIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, const LoadContext& = {}) override;
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& = {}) override {
         LOG_KNOWHERE_ERROR_ << "AiSAQ doesn't support Deserialization from file.";
         return Status::not_implemented;
     }
@@ -448,7 +449,7 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
 
 template <typename DataType>
 Status
-AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, const LoadContext&) {
     const auto& prep_conf = static_cast<const AisaqConfig&>(*cfg);
     bool rearrange = prep_conf.rearrange.value();
     bool entry_points = prep_conf.num_entry_points.value() > 0;

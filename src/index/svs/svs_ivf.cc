@@ -17,6 +17,7 @@
 #include "faiss/cppcontrib/knowhere/impl/CountSizeIOWriter.h"
 #include "faiss/impl/mapped_io.h"
 #include "faiss/index_io.h"
+#include "common/file_manager_loader.h"
 #include "faiss/svs/IndexSVSIVF.h"
 #include "faiss/svs/IndexSVSIVFLeanVec.h"
 #include "index/svs/svs_config.h"
@@ -36,7 +37,8 @@ namespace knowhere {
 template <typename DataType>
 class SvsIvfIndexNode : public IndexNode {
  public:
-    SvsIvfIndexNode(const int32_t version, const Object& object) : IndexNode(version), index_(nullptr) {
+    SvsIvfIndexNode(const int32_t version, const Object& object)
+        : IndexNode(version), index_(nullptr), file_manager_(ExtractFileManager(object)) {
         search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
     }
 
@@ -210,8 +212,10 @@ class SvsIvfIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
-        auto binary = binset.GetByNames({Type()});
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, const LoadContext& load_ctx = {}) override {
+        BinarySet loaded_binset;
+        const auto& active_binset = ResolveBinarySet(binset, file_manager_, load_ctx, loaded_binset);
+        auto binary = active_binset.GetByNames({Type()});
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Invalid binary set.";
             return Status::invalid_binary_set;
@@ -233,7 +237,7 @@ class SvsIvfIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg, const LoadContext& = {}) override {
         auto base_cfg = static_cast<const knowhere::BaseConfig&>(*cfg);
         int io_flags = 0;
         if (base_cfg.enable_mmap.value()) {
@@ -319,6 +323,7 @@ class SvsIvfIndexNode : public IndexNode {
 
     std::unique_ptr<faiss::IndexSVSIVF> index_;
     std::shared_ptr<ThreadPool> search_pool_;
+    std::shared_ptr<milvus::FileManager> file_manager_;
 };
 
 template <typename DataType>

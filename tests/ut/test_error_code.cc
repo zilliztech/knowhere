@@ -63,12 +63,12 @@ class ThrowingIndexNode : public knowhere::IndexNode {
     }
 
     knowhere::Status
-    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>) override {
+    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>, const LoadContext& = {}) override {
         throw std::runtime_error("boom deserialize");
     }
 
     knowhere::Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>, const LoadContext& = {}) override {
         throw std::runtime_error("boom deserialize file");
     }
 

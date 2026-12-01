@@ -9,7 +9,10 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -18,6 +21,8 @@
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
 #include "faiss/IndexFlat.h"
+#include "filemanager/FileManager.h"
+#include "filemanager/InputStream.h"
 #include "knowhere/build_scheduler.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/index/index_factory.h"
@@ -106,13 +111,14 @@ class BaseFlatIndexNode : public IndexNode {
     }
 
     virtual Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, const LoadContext& = {}) override {
         LOG_KNOWHERE_INFO_ << "BaseFlatIndexNode::Deserialize()";
         return Status::success;
     }
 
     virtual Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& = {}) override {
         LOG_KNOWHERE_INFO_ << "BaseFlatIndexNode::DeserializeFromFile()";
         return Status::success;
     }
@@ -466,4 +472,235 @@ TEST_CASE("Test index node") {
         REQUIRE(index.Type() == INDEX_BASE_FLAT);
     }
 #pragma GCC diagnostic pop
+}
+
+namespace {
+
+class InMemoryTestInputStream final : public milvus::InputStream {
+ public:
+    explicit InMemoryTestInputStream(std::vector<uint8_t> data) : data_(std::move(data)) {
+    }
+
+    size_t
+    Size() const override {
+        return data_.size();
+    }
+
+    bool
+    Seek(int64_t offset) override {
+        if (offset < 0 || static_cast<size_t>(offset) > data_.size()) {
+            return false;
+        }
+        pos_ = static_cast<size_t>(offset);
+        return true;
+    }
+
+    size_t
+    Tell() const override {
+        return pos_;
+    }
+
+    bool
+    Eof() const override {
+        return pos_ >= data_.size();
+    }
+
+    size_t
+    Read(void* ptr, size_t size) override {
+        const size_t n = ReadAt(ptr, pos_, size);
+        pos_ += n;
+        return n;
+    }
+
+    size_t
+    ReadAt(void* ptr, size_t offset, size_t size) override {
+        if (offset >= data_.size() || size == 0) {
+            return 0;
+        }
+        const size_t n = std::min(size, data_.size() - offset);
+        std::memcpy(ptr, data_.data() + offset, n);
+        return n;
+    }
+
+    size_t
+    Read(int /*fd*/, size_t /*size*/) override {
+        return 0;
+    }
+
+ private:
+    std::vector<uint8_t> data_;
+    size_t pos_{0};
+};
+
+class InMemoryTestFileManager final : public milvus::FileManager {
+ public:
+    void
+    Put(const std::string& name, const BinaryPtr& binary) {
+        std::vector<uint8_t> bytes(binary->size);
+        if (binary->size > 0) {
+            std::memcpy(bytes.data(), binary->data.get(), binary->size);
+        }
+        files_[name] = std::move(bytes);
+    }
+
+    bool
+    LoadFile(const std::string& /*filename*/) override {
+        return false;
+    }
+
+    bool
+    AddFile(const std::string& /*filename*/) override {
+        return false;
+    }
+
+    bool
+    AddFileMeta(const milvus::FileMeta& /*file_meta*/) override {
+        return false;
+    }
+
+    std::optional<bool>
+    IsExisted(const std::string& filename) override {
+        return files_.count(filename) != 0;
+    }
+
+    bool
+    RemoveFile(const std::string& filename) override {
+        return files_.erase(filename) > 0;
+    }
+
+    std::shared_ptr<milvus::InputStream>
+    OpenInputStream(const std::string& filename) override {
+        opened_files.push_back(filename);
+        auto it = files_.find(filename);
+        if (it == files_.end()) {
+            return nullptr;
+        }
+        return std::make_shared<InMemoryTestInputStream>(it->second);
+    }
+
+    std::shared_ptr<milvus::OutputStream>
+    OpenOutputStream(const std::string& /*filename*/, milvus::OutputStreamOptions /*options*/) override {
+        return nullptr;
+    }
+
+    std::vector<std::string> opened_files;
+
+ private:
+    std::map<std::string, std::vector<uint8_t>> files_;
+};
+
+}  // namespace
+
+TEST_CASE("Test FileManager IO Pushdown Deserialize", "[IndexNode][FileManager]") {
+    const int64_t nb = 64;
+    const int64_t dim = 16;
+    const int64_t nq = 4;
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto base_ds = GenDataSet(nb, dim);
+    auto query_ds = GenDataSet(nq, dim);
+
+    const std::vector<std::pair<std::string, Json>> index_cases = {
+        {IndexEnum::INDEX_FAISS_IDMAP,
+         Json{{"metric_type", metric::L2}, {"dim", dim}}},
+        {IndexEnum::INDEX_FAISS_IVFFLAT,
+         Json{{"metric_type", metric::L2}, {"dim", dim}, {"nlist", 4}, {"nprobe", 4}}},
+        {IndexEnum::INDEX_FAISS,
+         Json{{"metric_type", metric::L2}, {"dim", dim}, {"faiss_index_name", "Flat"}}},
+    };
+
+    for (const auto& [index_type, cfg_json] : index_cases) {
+        DYNAMIC_SECTION("Pushdown " << index_type) {
+            auto writer_idx = IndexFactory::Instance().Create<fp32>(index_type, version).value();
+            REQUIRE(writer_idx.Build(base_ds, cfg_json) == Status::success);
+            BinarySet serialized;
+            REQUIRE(writer_idx.Serialize(serialized) == Status::success);
+
+            auto fm = std::make_shared<InMemoryTestFileManager>();
+            std::vector<std::string> engine_files;
+            for (const auto& [name, binary] : serialized.binary_map_) {
+                fm->Put(name, binary);
+                engine_files.push_back(name);
+            }
+            REQUIRE_FALSE(engine_files.empty());
+
+            auto reader_idx = IndexFactory::Instance()
+                                  .Create<fp32>(index_type, version,
+                                                Pack<std::shared_ptr<milvus::FileManager>>(fm))
+                                  .value();
+            LoadOptions load_opts;
+            load_opts.engine_files = engine_files;
+            REQUIRE(reader_idx.Deserialize(BinarySet{}, cfg_json, load_opts) == Status::success);
+            REQUIRE(fm->opened_files == engine_files);
+            REQUIRE(reader_idx.Dim() == dim);
+            REQUIRE(reader_idx.Count() == nb);
+
+            Json search_json = cfg_json;
+            search_json[meta::TOPK] = 5;
+            auto res = reader_idx.Search(query_ds, search_json, nullptr);
+            REQUIRE(res.has_value());
+            REQUIRE(res.value()->GetRows() == nq);
+        }
+    }
+
+    SECTION("Pushdown SPARSE_INVERTED_INDEX") {
+        auto sparse_ds = GenSparseDataSet(nb, dim, 0.5f);
+        auto sparse_query = GenSparseDataSet(nq, dim, 0.5f);
+        Json cfg_json = {{"metric_type", metric::IP}};
+        auto writer_idx =
+            IndexFactory::Instance().Create<sparse_u32_f32>(IndexEnum::INDEX_SPARSE_INVERTED_INDEX, version).value();
+        REQUIRE(writer_idx.Build(sparse_ds, cfg_json) == Status::success);
+        BinarySet serialized;
+        REQUIRE(writer_idx.Serialize(serialized) == Status::success);
+
+        auto fm = std::make_shared<InMemoryTestFileManager>();
+        std::vector<std::string> engine_files;
+        for (const auto& [name, binary] : serialized.binary_map_) {
+            fm->Put(name, binary);
+            engine_files.push_back(name);
+        }
+        auto reader_idx = IndexFactory::Instance()
+                              .Create<sparse_u32_f32>(IndexEnum::INDEX_SPARSE_INVERTED_INDEX, version,
+                                                      Pack<std::shared_ptr<milvus::FileManager>>(fm))
+                              .value();
+        LoadOptions load_opts;
+        load_opts.engine_files = engine_files;
+        REQUIRE(reader_idx.Deserialize(BinarySet{}, cfg_json, load_opts) == Status::success);
+        REQUIRE(fm->opened_files == engine_files);
+        REQUIRE(reader_idx.Count() == nb);
+
+        Json search_json = cfg_json;
+        search_json[meta::TOPK] = 5;
+        auto res = reader_idx.Search(sparse_query, search_json, nullptr);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetRows() == nq);
+    }
+
+    SECTION("Pushdown respects OpContext cancellation") {
+        Json cfg_json = {{"metric_type", metric::L2}, {"dim", dim}};
+        auto writer_idx = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_IDMAP, version).value();
+        REQUIRE(writer_idx.Build(base_ds, cfg_json) == Status::success);
+        BinarySet serialized;
+        REQUIRE(writer_idx.Serialize(serialized) == Status::success);
+
+        auto fm = std::make_shared<InMemoryTestFileManager>();
+        std::vector<std::string> engine_files;
+        for (const auto& [name, binary] : serialized.binary_map_) {
+            fm->Put(name, binary);
+            engine_files.push_back(name);
+        }
+
+        folly::CancellationSource cancel_src;
+        cancel_src.requestCancellation();
+        milvus::OpContext op_ctx(cancel_src.getToken());
+
+        auto reader_idx = IndexFactory::Instance()
+                              .Create<fp32>(IndexEnum::INDEX_FAISS_IDMAP, version,
+                                            Pack<std::shared_ptr<milvus::FileManager>>(fm))
+                              .value();
+        LoadOptions load_opts;
+        load_opts.engine_files = engine_files;
+        load_opts.op_context = &op_ctx;
+        REQUIRE(reader_idx.Deserialize(BinarySet{}, cfg_json, load_opts) != Status::success);
+        REQUIRE(fm->opened_files.empty());
+    }
 }

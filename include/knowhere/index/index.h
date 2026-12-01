@@ -53,12 +53,20 @@ struct ValidityView {
     uint64_t logical_row_count = 0;
 };
 
+struct IndexCacheOptions {
+    std::string key_prefix;
+    std::string warmup_policy;
+};
+
 struct LoadOptions {
     std::optional<ValidityView> validity;
     MappingMmapOptions mmap;
     // The source field is an embedding list. Ordinary metrics index its
     // flattened vectors, while persisted validity may still describe lists.
     bool embedding_list = false;
+    std::optional<IndexCacheOptions> cache;
+    std::vector<std::string> engine_files;
+    milvus::OpContext* op_context = nullptr;
 };
 
 struct ValidityData {
@@ -305,6 +313,12 @@ class Index {
 
     int64_t
     Size() const noexcept;
+
+    int64_t
+    ResidentMetadataSize() const noexcept;
+
+    void
+    CancelWarmup() const noexcept;
 
     int64_t
     Count() const noexcept;

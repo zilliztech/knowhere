@@ -750,6 +750,18 @@ Index<T>::InspectLoadRequirements(const BinarySet& binset, const Json& json) noe
     });
 }
 
+inline IndexNode::LoadContext
+BuildLoadContext(const LoadOptions& options) {
+    IndexNode::LoadContext load_ctx;
+    if (options.cache.has_value()) {
+        load_ctx.cache_key_prefix = options.cache->key_prefix;
+        load_ctx.cache_warmup_policy = options.cache->warmup_policy;
+    }
+    load_ctx.engine_files = options.engine_files;
+    load_ctx.op_context = options.op_context;
+    return load_ctx;
+}
+
 template <typename T>
 inline Status
 Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options) noexcept {
@@ -769,6 +781,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
         if (res != Status::success) {
             return res;
         }
+        auto load_ctx = BuildLoadContext(options);
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
         if (!NeedsElementValidity(options, metric_type)) {
@@ -777,7 +790,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index", 2);
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg));
+        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), load_ctx);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
@@ -785,7 +798,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
         time *= 0.001;  // convert to ms
         this->node->GetLoadLatencyMetric().Observe(time);
 #else
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg));
+        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), load_ctx);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
@@ -813,6 +826,7 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
         if (res != Status::success) {
             return res;
         }
+        auto load_ctx = BuildLoadContext(options);
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
         if (!NeedsElementValidity(options, metric_type)) {
@@ -821,7 +835,7 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index from file", 2);
-        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg));
+        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg), load_ctx);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
@@ -829,7 +843,7 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
         time *= 0.001;  // convert to ms
         this->node->GetLoadLatencyMetric().Observe(time);
 #else
-        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg));
+        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg), load_ctx);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
@@ -848,6 +862,20 @@ template <typename T>
 inline int64_t
 Index<T>::Size() const noexcept {
     return GuardedCall([&]() { return this->node->Size(); });
+}
+
+template <typename T>
+inline int64_t
+Index<T>::ResidentMetadataSize() const noexcept {
+    return GuardedCall([&]() { return this->node->ResidentMetadataSize(); });
+}
+
+template <typename T>
+inline void
+Index<T>::CancelWarmup() const noexcept {
+    if (this->node != nullptr) {
+        this->node->CancelWarmup();
+    }
 }
 
 template <typename T>

@@ -24,6 +24,7 @@
 
 #include <cstring>
 
+#include "common/file_manager_loader.h"
 #include "common/metric.h"
 #include "folly/futures/Future.h"
 #include "index/faiss/faiss_config.h"
@@ -56,7 +57,8 @@ class FaissIndexNode : public IndexNode {
     static_assert(std::is_same_v<DataType, fp32> || std::is_same_v<DataType, bin1>,
                   "FaissIndexNode supports only fp32 and bin1");
 
-    FaissIndexNode(const int32_t version, const Object& /*object*/) : IndexNode(version) {
+    FaissIndexNode(const int32_t version, const Object& object)
+        : IndexNode(version), file_manager_(ExtractFileManager(object)) {
         search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
     }
 
@@ -368,8 +370,11 @@ class FaissIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> /*config*/) override {
-        auto bin = binset.GetByName(Type());
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> /*config*/,
+                const LoadContext& load_ctx = {}) override {
+        BinarySet loaded_binset;
+        const auto& active_binset = ResolveBinarySet(binset, file_manager_, load_ctx, loaded_binset);
+        auto bin = active_binset.GetByName(Type());
         if (bin == nullptr) {
             return Status::invalid_binary_set;
         }
@@ -389,7 +394,8 @@ class FaissIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& = {}) override {
         const auto* fc = static_cast<const FaissConfig*>(config.get());
         const bool use_mmap = fc->enable_mmap.value_or(false);
         try {
@@ -461,6 +467,7 @@ class FaissIndexNode : public IndexNode {
  protected:
     std::unique_ptr<FaissBase<DataType>> index_;
     std::shared_ptr<ThreadPool> search_pool_;
+    std::shared_ptr<milvus::FileManager> file_manager_;
     bool is_cosine_{false};
 };
 

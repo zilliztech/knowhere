@@ -77,8 +77,16 @@ struct LoadRequirements {
     bool needs_external_validity = true;
 };
 
+struct IndexLoadContext {
+    std::string cache_key_prefix;
+    std::string cache_warmup_policy;
+    std::vector<std::string> engine_files;
+    milvus::OpContext* op_context = nullptr;
+};
+
 class IndexNode : public Object {
  public:
+    using LoadContext = IndexLoadContext;
     IndexNode(const int32_t ver) : version_(ver) {
     }
 
@@ -402,7 +410,7 @@ class IndexNode : public Object {
      * its release.
      */
     virtual Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) = 0;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, const LoadContext& load_ctx = {}) = 0;
 
     /**
      * @brief Deserializes the index from a file.
@@ -415,7 +423,8 @@ class IndexNode : public Object {
      * @return Status indicating success or failure of the deserialization.
      */
     virtual Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) = 0;
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& load_ctx = {}) = 0;
 
     virtual std::unique_ptr<BaseConfig>
     CreateConfig() const = 0;
@@ -436,6 +445,24 @@ class IndexNode : public Object {
      */
     virtual int64_t
     Size() const = 0;
+
+    /**
+     * @brief Gets the resident non-evictable skeleton/metadata memory usage in bytes.
+     *
+     * For LAZY_LOAD / multi-cell indexes backed by external CacheSlots, this excludes
+     * evictable cell payloads managed by the Global Cache Manager.
+     */
+    virtual int64_t
+    ResidentMetadataSize() const {
+        return Size();
+    }
+
+    /**
+     * @brief Cancels any in-flight warmup on internal CacheSlots.
+     */
+    virtual void
+    CancelWarmup() {
+    }
 
     /**
      * @brief Gets the number of vectors in the index.
@@ -959,12 +986,13 @@ class IndexNode : public Object {
      * @return Status indicating success or failure of the deserialization.
      */
     virtual Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config) {
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
+                             const LoadContext& load_ctx = {}) {
         auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
         auto el_metric_type_or = get_el_metric_type(cfg.metric_type.value());
         if (!el_metric_type_or.has_value()) {
             // not emb_list, use the default deserialize method
-            return Deserialize(binset, config);
+            return Deserialize(binset, config, load_ctx);
         }
 
         return DeserializeEmbListFromBinarySet(binset, config);
@@ -979,12 +1007,13 @@ class IndexNode : public Object {
     }
 
     virtual Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config) {
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config,
+                              const LoadContext& load_ctx = {}) {
         auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
         auto el_metric_type_or = get_el_metric_type(cfg.metric_type.value());
         if (!el_metric_type_or.has_value()) {
             // not emb_list, use the default deserialize method
-            return DeserializeFromFile(filename, config);
+            return DeserializeFromFile(filename, config, load_ctx);
         }
 
         return DeserializeEmbListFromFile(filename, config);

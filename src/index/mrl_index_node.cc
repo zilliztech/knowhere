@@ -446,7 +446,7 @@ MRLIndexNode::Serialize(BinarySet& binset) const {
 }
 
 Status
-MRLIndexNode::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+MRLIndexNode::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, const LoadContext& load_ctx) {
     auto meta_binary = binset.GetByName(kMRLMeta);
     if (meta_binary == nullptr || std::cmp_not_equal(meta_binary->size, sizeof(MRLMeta))) {
         return Status::invalid_binary_set;
@@ -464,7 +464,7 @@ MRLIndexNode::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) 
 
     RETURN_IF_ERROR(SetConfigDim(cfg.get(), mrl_dim_));
     auto base_binary = ExtractWithPrefix(binset, kBasePrefix);
-    RETURN_IF_ERROR(base_index_.Node()->Deserialize(base_binary, cfg));
+    RETURN_IF_ERROR(base_index_.Node()->Deserialize(base_binary, cfg, load_ctx));
     if (with_mrl_refine_) {
         RETURN_IF_ERROR(CreateRefineIndex(static_cast<const BaseConfig&>(*cfg)));
         auto refine_binary = ExtractWithPrefix(binset, kRefinePrefix);
@@ -474,7 +474,7 @@ MRLIndexNode::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) 
 }
 
 Status
-MRLIndexNode::DeserializeFromFile(const std::string&, std::shared_ptr<Config>) {
+MRLIndexNode::DeserializeFromFile(const std::string&, std::shared_ptr<Config>, const LoadContext&) {
     return Status::not_implemented;
 }
 

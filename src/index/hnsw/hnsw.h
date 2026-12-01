@@ -14,6 +14,7 @@
 #include <new>
 #include <numeric>
 
+#include "common/file_manager_loader.h"
 #include "hnswlib/hnswalg.h"
 #include "hnswlib/hnswlib.h"
 #include "index/hnsw/hnsw_config.h"
@@ -38,7 +39,8 @@ template <typename DataType, QuantType quant_type = QuantType::None>
 class HnswIndexNode : public IndexNode {
  public:
     using DistType = float;
-    HnswIndexNode(const int32_t& version, const Object& object) : IndexNode(version), index_(nullptr) {
+    HnswIndexNode(const int32_t& version, const Object& object)
+        : IndexNode(version), index_(nullptr), file_manager_(ExtractFileManager(object)) {
         search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
     }
 
@@ -504,12 +506,14 @@ class HnswIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, const LoadContext& load_ctx = {}) override {
         if (index_) {
             delete index_;
         }
         try {
-            auto binary = binset.GetByName(Type());
+            BinarySet loaded_binset;
+            const auto& active_binset = ResolveBinarySet(binset, file_manager_, load_ctx, loaded_binset);
+            auto binary = active_binset.GetByName(Type());
             if (binary == nullptr) {
                 LOG_KNOWHERE_ERROR_ << "Invalid binary set.";
                 return Status::invalid_binary_set;
@@ -532,7 +536,7 @@ class HnswIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg, const LoadContext& = {}) override {
         if (index_) {
             delete index_;
         }
@@ -632,6 +636,7 @@ class HnswIndexNode : public IndexNode {
  private:
     hnswlib::HierarchicalNSW<DataType, DistType, quant_type>* index_;
     std::shared_ptr<ThreadPool> search_pool_;
+    std::shared_ptr<milvus::FileManager> file_manager_;
 };
 
 }  // namespace knowhere

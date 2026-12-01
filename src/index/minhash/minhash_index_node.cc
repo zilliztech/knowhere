@@ -118,10 +118,11 @@ class MinHashLSHNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, const LoadContext& = {}) override;
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& = {}) override {
         LOG_KNOWHERE_ERROR_ << "minhash index doesn't support Deserialization from file.";
         return Status::not_implemented;
     }
@@ -258,7 +259,7 @@ MinHashLSHNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
 
 template <typename DataType>
 Status
-MinHashLSHNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+MinHashLSHNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, const LoadContext&) {
     auto load_conf = static_cast<const MinHashLSHConfig&>(*cfg);
     auto index_params_ptr = std::make_unique<minhash::MinHashLSHLoadParams>();
     index_params_ptr->index_file_path = load_conf.index_prefix.value() + fname_;

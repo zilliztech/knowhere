@@ -36,6 +36,7 @@
 #include <string>
 #include <utility>
 
+#include "common/file_manager_loader.h"
 #include "common/metric.h"
 #include "faiss/cppcontrib/knowhere/IndexHNSW.h"
 #include "faiss/cppcontrib/knowhere/IndexRefine.h"
@@ -75,7 +76,8 @@ namespace knowhere {
 //
 class BaseFaissIndexNode : public IndexNode {
  public:
-    BaseFaissIndexNode(const int32_t& version, const Object& object) : IndexNode(version) {
+    BaseFaissIndexNode(const int32_t& version, const Object& object)
+        : IndexNode(version), file_manager(ExtractFileManager(object)) {
         build_pool = ThreadPool::GetGlobalBuildThreadPool();
         search_pool = ThreadPool::GetGlobalSearchThreadPool();
     }
@@ -158,6 +160,7 @@ class BaseFaissIndexNode : public IndexNode {
  protected:
     std::shared_ptr<ThreadPool> build_pool;
     std::shared_ptr<ThreadPool> search_pool;
+    std::shared_ptr<milvus::FileManager> file_manager;
 
     // train impl
     virtual Status
@@ -222,8 +225,10 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
-        auto binary = binset.GetByName(Type());
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, const LoadContext& load_ctx = {}) override {
+        BinarySet loaded_binset;
+        const auto& active_binset = ResolveBinarySet(binset, file_manager, load_ctx, loaded_binset);
+        auto binary = active_binset.GetByName(Type());
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Invalid binary set.";
             return Status::invalid_binary_set;
@@ -262,7 +267,8 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& = {}) override {
         auto cfg = static_cast<const knowhere::BaseConfig&>(*config);
 
         int io_flags = 0;
@@ -2368,20 +2374,21 @@ class HNSWIndexNodeWithFallback : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, const LoadContext& load_ctx = {}) override {
         if (use_base_index) {
-            return base_index->Deserialize(binset, config);
+            return base_index->Deserialize(binset, config, load_ctx);
         } else {
-            return fallback_search_index->Deserialize(binset, config);
+            return fallback_search_index->Deserialize(binset, config, load_ctx);
         }
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& load_ctx = {}) override {
         if (use_base_index) {
-            return base_index->DeserializeFromFile(filename, config);
+            return base_index->DeserializeFromFile(filename, config, load_ctx);
         } else {
-            return fallback_search_index->DeserializeFromFile(filename, config);
+            return fallback_search_index->DeserializeFromFile(filename, config, load_ctx);
         }
     }
 
@@ -2585,20 +2592,22 @@ class HNSWIndexNodeWithFallback : public IndexNode {
     }
 
     Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
+                             const LoadContext& load_ctx = {}) override {
         if (use_base_index) {
-            return base_index->DeserializeEmbListIfNeed(binset, std::move(config));
+            return base_index->DeserializeEmbListIfNeed(binset, std::move(config), load_ctx);
         } else {
-            return fallback_search_index->DeserializeEmbListIfNeed(binset, std::move(config));
+            return fallback_search_index->DeserializeEmbListIfNeed(binset, std::move(config), load_ctx);
         }
     }
 
     Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config,
+                                const LoadContext& load_ctx = {}) override {
         if (use_base_index) {
-            return base_index->DeserializeFromFileIfNeed(filename, std::move(config));
+            return base_index->DeserializeFromFileIfNeed(filename, std::move(config), load_ctx);
         } else {
-            return fallback_search_index->DeserializeFromFileIfNeed(filename, std::move(config));
+            return fallback_search_index->DeserializeFromFileIfNeed(filename, std::move(config), load_ctx);
         }
     }
 
@@ -3134,8 +3143,10 @@ class BaseFaissRegularIndexHNSWPQNodeTemplate : public BaseFaissRegularIndexHNSW
 class BaseFaissRegularIndexHNSWRaBitQNode : public BaseFaissRegularIndexHNSWNode {
  public:
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
-        auto binary = binset.GetByName(Type());
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, const LoadContext& load_ctx = {}) override {
+        BinarySet loaded_binset;
+        const auto& active_binset = ResolveBinarySet(binset, file_manager, load_ctx, loaded_binset);
+        auto binary = active_binset.GetByName(Type());
         if (!binary) {
             return Status::invalid_binary_set;
         }
@@ -3144,7 +3155,7 @@ class BaseFaissRegularIndexHNSWRaBitQNode : public BaseFaissRegularIndexHNSWNode
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>, const LoadContext& = {}) override {
         try {
             faiss::FileIOReader reader(filename.c_str());
             return LoadRaBitQ(reader);

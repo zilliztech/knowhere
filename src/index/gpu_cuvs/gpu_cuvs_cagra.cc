@@ -131,7 +131,7 @@ class GpuCuvsCagraHybridIndexNode : public GpuCuvsCagraIndexNode<DataType> {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, const LoadContext& = {}) override {
         const GpuCuvsCagraConfig& cagra_cfg = static_cast<const GpuCuvsCagraConfig&>(*cfg);
         if (cagra_cfg.adapt_for_cpu.value()) {
             adapt_for_cpu = true;
@@ -169,7 +169,7 @@ class GpuCuvsCagraHybridIndexNode : public GpuCuvsCagraIndexNode<DataType> {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>, const LoadContext& = {}) override {
         return Status::not_implemented;
     }
 

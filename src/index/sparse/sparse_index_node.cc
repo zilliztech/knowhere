@@ -18,6 +18,7 @@
 #include <exception>
 #include <optional>
 
+#include "common/file_manager_loader.h"
 #include "index/sparse/block_inverted_index.h"
 #include "index/sparse/codec/adaptive.h"
 #include "index/sparse/codec/maskedvbyte.h"
@@ -102,9 +103,10 @@ class SparseInvertedIndexNode : public IndexNode {
     using value_type = typename T::ValueType;
 
  public:
-    explicit SparseInvertedIndexNode(const int32_t& version, const Object& /*object*/)
+    explicit SparseInvertedIndexNode(const int32_t& version, const Object& object)
         : search_pool_(ThreadPool::GetGlobalSearchThreadPool()),
           build_pool_(ThreadPool::GetGlobalBuildThreadPool()),
+          file_manager_(ExtractFileManager(object)),
           index_version_(version) {
     }
 
@@ -516,11 +518,14 @@ class SparseInvertedIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, const LoadContext& load_ctx = {}) override {
         auto cfg = static_cast<const SparseInvertedIndexConfig&>(*config);
 
+        BinarySet loaded_binset;
+        const auto& active_binset = ResolveBinarySet(binset, file_manager_, load_ctx, loaded_binset);
+
         // get binary data first so we can peek encoding before creating index
-        auto binary = binset.GetByName(Type());
+        auto binary = active_binset.GetByName(Type());
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Cannot get binary from BinarySet with name " << Type();
             return Status::invalid_binary_set;
@@ -583,7 +588,8 @@ class SparseInvertedIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const LoadContext& = {}) override {
         auto cfg = static_cast<const SparseInvertedIndexConfig&>(*config);
 
         // mmap the file first so we can peek encoding before creating index
@@ -1249,6 +1255,7 @@ class SparseInvertedIndexNode : public IndexNode {
 
     std::shared_ptr<knowhere::ThreadPool> search_pool_;
     std::shared_ptr<knowhere::ThreadPool> build_pool_;
+    std::shared_ptr<milvus::FileManager> file_manager_;
     const int32_t index_version_;
 };  // class SparseInvertedIndexNode
 
@@ -1438,12 +1445,14 @@ class SparseInvertedIndexNodeCC : public SparseInvertedIndexNode<T, use_wand> {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config,
+                const IndexNode::LoadContext& = {}) override {
         return Status::not_implemented;
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        const IndexNode::LoadContext& = {}) override {
         return Status::not_implemented;
     }
 

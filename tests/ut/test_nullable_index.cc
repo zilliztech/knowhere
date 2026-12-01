@@ -96,7 +96,7 @@ class NullableFakeIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet&, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet&, std::shared_ptr<Config>, const LoadContext& = {}) override {
         ++loads;
         if (throw_on_load) {
             throw std::bad_alloc();
@@ -105,7 +105,7 @@ class NullableFakeIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<Config>, const LoadContext& = {}) override {
         ++file_loads;
         return load_status;
     }

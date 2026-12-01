@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include "common/file_manager_loader.h"
 #include "common/metric.h"
 #include "faiss/cppcontrib/knowhere/IndexBinaryFlat.h"
 #include "faiss/cppcontrib/knowhere/IndexCosine.h"
@@ -39,6 +40,7 @@ class FlatIndexNode : public IndexNode {
         static_assert(std::is_same_v<DataType, fp32> || std::is_same_v<DataType, bin1>,
                       "FlatIndexNode only support float/binary");
         search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
+        file_manager_ = ExtractFileManager(object);
     }
 
     Status
@@ -348,11 +350,13 @@ class FlatIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, const LoadContext& load_ctx = {}) override {
+        BinarySet loaded_binset;
+        const auto& active_binset = ResolveBinarySet(binset, file_manager_, load_ctx, loaded_binset);
         std::vector<std::string> names = {"IVF",        // compatible with knowhere-1.x
                                           "BinaryIVF",  // compatible with knowhere-1.x
                                           Type()};
-        auto binary = binset.GetByNames(names);
+        auto binary = active_binset.GetByNames(names);
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Invalid binary set.";
             return Status::invalid_binary_set;
@@ -371,7 +375,7 @@ class FlatIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg, const LoadContext& = {}) override {
         auto flat_cfg = static_cast<const knowhere::BaseConfig&>(*cfg);
 
         int io_flags = 0;
@@ -429,6 +433,7 @@ class FlatIndexNode : public IndexNode {
  private:
     std::unique_ptr<IndexType> index_;
     std::shared_ptr<ThreadPool> search_pool_;
+    std::shared_ptr<milvus::FileManager> file_manager_;
 };
 
 KNOWHERE_MOCK_REGISTER_DENSE_FLOAT_ALL_GLOBAL(FLAT, FlatIndexNode,
