@@ -77,6 +77,16 @@ class IndexNodeThreadPoolWrapper : public IndexNode {
         return index_node_->IsIndexRefineEnabled();
     }
 
+    bool
+    CanBuildClusterLayout() const override {
+        return index_node_->CanBuildClusterLayout();
+    }
+
+    bool
+    HasClusterSearchLayout() const override {
+        return index_node_->HasClusterSearchLayout();
+    }
+
     expected<DataSetPtr>
     GetIndexMeta(std::unique_ptr<Config> cfg) const override {
         return index_node_->GetIndexMeta(std::move(cfg));

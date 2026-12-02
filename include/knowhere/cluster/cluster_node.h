@@ -14,6 +14,7 @@
 
 #include "knowhere/binaryset.h"
 #include "knowhere/bitsetview.h"
+#include "knowhere/cluster/centroid_drift.h"
 #include "knowhere/cluster/compaction_result.h"
 #include "knowhere/config.h"
 #include "knowhere/dataset.h"
@@ -74,6 +75,31 @@ class ClusterNode : public Object {
     Type() const = 0;
 
     virtual ~ClusterNode() {
+    }
+
+    // Optional read-only operations on the installed snapshot. Backends check
+    // its K, dimension and scalar type against spec before reading typed data.
+    // Accumulate only the supplied new rows, using the caller's frozen offsets.
+    virtual expected<CentroidPartial>
+    AccumulateCentroidRows(const DataSet&, const std::vector<uint32_t>&, const CentroidDriftSpec&) const {
+        return expected<CentroidPartial>::Err(Status::not_implemented, "AccumulateCentroidRows not implemented");
+    }
+
+    // Return an owned DataSet in snapshot dtype, for the contiguous range
+    // [first_offset, first_offset + historical_counts.size()). Each candidate
+    // combines surviving historical count n with new count m and sum s.
+    // For L2 use (n*c + s)/(n+m); for COSINE finalize in normalized space.
+    // If m == 0 copy the old coordinates byte for byte, including empty buckets.
+    virtual expected<DataSetPtr>
+    FinalizeCentroidCandidate(uint32_t, const std::vector<uint64_t>&, const CentroidPartial&) const {
+        return expected<DataSetPtr>::Err(Status::not_implemented, "FinalizeCentroidCandidate not implemented");
+    }
+
+    // Return one byte per row, 1 iff its frozen owner is among the exact
+    // nearest centers across the entire snapshot under spec.metric, else 0.
+    virtual expected<std::vector<uint8_t>>
+    MeasureCentroidOwnership(const DataSet&, const std::vector<uint32_t>&, const CentroidDriftSpec&) const {
+        return expected<std::vector<uint8_t>>::Err(Status::not_implemented, "MeasureCentroidOwnership not implemented");
     }
 };
 }  // namespace knowhere
