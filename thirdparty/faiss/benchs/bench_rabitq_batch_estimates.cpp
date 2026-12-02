@@ -5,9 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Standalone microbenchmark: four single estimates vs the batch-four API.
-// Build target bench_rabitq_batch_estimates, then run with OMP_NUM_THREADS=1
-// and OPENBLAS_NUM_THREADS=1. Query preparation is outside the timed region.
+// Microbenchmark: four single estimates against the batch API.
+// Build bench_rabitq_batch_estimates. Run it with OMP_NUM_THREADS=1
+// and OPENBLAS_NUM_THREADS=1.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -23,11 +23,13 @@ int main() {
     std::normal_distribution<float> normal;
     std::printf("dim,round,single_ns_per_code,batch_ns_per_code,speedup\n");
     for (int d : {128, 768, 960, 1536}) {
-        std::vector<float> data(n * d), query(d);
-        for (auto& v : data)
+        std::vector<float> data(size_t(n) * d), query(d);
+        for (auto& v : data) {
             v = normal(rng);
-        for (auto& v : query)
+        }
+        for (auto& v : query) {
             v = normal(rng);
+        }
         faiss::IndexRaBitQ index(d, faiss::METRIC_L2, 8);
         index.train(n, data.data());
         index.add(n, data.data());
@@ -55,8 +57,9 @@ int main() {
                                     dc.distance_to_code_1bit(codes[i + j]);
                         }
                     }
-                    for (float distance : distances)
+                    for (float distance : distances) {
                         checksum += distance;
+                    }
                 }
             }
             const double ns = std::chrono::duration<double, std::nano>(

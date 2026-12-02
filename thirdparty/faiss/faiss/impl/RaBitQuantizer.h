@@ -40,6 +40,8 @@ struct RaBitQStats {
         n_refine += other.n_refine;
     }
 
+    void add_atomic(const RaBitQStats& other);
+
     double refine_ratio() const {
         return n_1bit ? double(n_refine) / double(n_1bit) : 0.0;
     }
@@ -157,64 +159,16 @@ struct RaBitQDistanceComputer : FlatCodesDistanceComputer {
     // Compute 1-bit distance estimate (fast)
     virtual float distance_to_code_1bit(const uint8_t* code) = 0;
 
-    /// Compute four independent one-bit estimates, in input order, after
-    /// set_query(). Each pointer addresses one complete encoded row; rows need
-    /// not be contiguous or distinct. Output has room for four floats.
-    /// Does not refine candidates, update thresholds, or increment stats.
-    /// The default implementation delegates to four single-code evaluations.
+    /// Compute four one-bit estimates in input order. Caller must call
+    /// set_query() first. Each pointer addresses one complete encoded row; rows
+    /// need not be contiguous or distinct. The output holds four floats.
+    /// Does not refine candidates, update thresholds, or increment stats. The
+    /// default calls the single estimate four times.
     virtual void distance_to_code_1bit_batch_4(
             const uint8_t* const* codes_in,
             float* distances) {
         for (size_t i = 0; i < 4; ++i) {
             distances[i] = distance_to_code_1bit(codes_in[i]);
-        }
-    }
-
-    // Avoid another virtual dispatch through FlatCodesDistanceComputer's
-    // code-batch entry on this ID-based hot path.
-    void distances_batch_4(
-            const idx_t i1,
-            const idx_t i2,
-            const idx_t i3,
-            const idx_t i4,
-            float& d1,
-            float& d2,
-            float& d3,
-            float& d4) override {
-        RaBitQDistanceComputer::distance_to_code_batch_4(
-                codes + i1 * code_size,
-                codes + i2 * code_size,
-                codes + i3 * code_size,
-                codes + i4 * code_size,
-                d1,
-                d2,
-                d3,
-                d4);
-    }
-
-    /// Standard full-distance batch entry. A one-bit code is already a full
-    /// code; use its existing batch kernel. Multi-bit codes retain full
-    /// scoring.
-    void distance_to_code_batch_4(
-            const uint8_t* c1,
-            const uint8_t* c2,
-            const uint8_t* c3,
-            const uint8_t* c4,
-            float& d1,
-            float& d2,
-            float& d3,
-            float& d4) override {
-        if (nb_bits == 1) {
-            const uint8_t* codes_in[4] = {c1, c2, c3, c4};
-            float distances[4];
-            distance_to_code_1bit_batch_4(codes_in, distances);
-            d1 = distances[0];
-            d2 = distances[1];
-            d3 = distances[2];
-            d4 = distances[3];
-        } else {
-            FlatCodesDistanceComputer::distance_to_code_batch_4(
-                    c1, c2, c3, c4, d1, d2, d3, d4);
         }
     }
 
