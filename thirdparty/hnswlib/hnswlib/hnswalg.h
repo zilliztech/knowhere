@@ -34,9 +34,11 @@ namespace cuvs_knowhere_detail {
 enum class CagraSerializationVersion : int {
     DatasetFlag = 4,
     ContentMap = 5,
+    DatasetKind = 6,
 };
 // CAGRA v5 content_map is a uint32_t bitmask of optional payloads after the graph:
 // bit 0 marks the dataset; bit 1 marks source_indices (internal row to source ID mapping).
+// CAGRA v6 adds a uint32_t dataset kind (memory location and row layout) after the version; the rest matches v5.
 inline constexpr uint32_t cagra_content_dataset = uint32_t{1} << 0;
 
 inline cuvs::distance::DistanceType
@@ -1108,6 +1110,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             case SerializationVersion::DatasetFlag:
             case SerializationVersion::ContentMap:
                 break;
+            case SerializationVersion::DatasetKind: {
+                [[maybe_unused]] auto dataset_kind = raft::detail::numpy_serializer::deserialize_scalar<uint32_t>(input);
+                break;
+            }
             default:
                 throw std::runtime_error("Unsupported CAGRA serialization version " + std::to_string(file_version));
         }

@@ -13,8 +13,9 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-set(RAPIDS_VERSION 26.02)
+set(RAPIDS_VERSION 26.10)
 set(rapids-cmake-version ${RAPIDS_VERSION})
+set(rapids-cmake-tag "v${RAPIDS_VERSION}.00")
 
 if(NOT EXISTS ${CMAKE_CURRENT_BINARY_DIR}/RAPIDS.cmake)
   file(

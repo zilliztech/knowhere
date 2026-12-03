@@ -32,11 +32,14 @@
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/neighbors/refine.hpp>
 #include <istream>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <raft/core/copy.hpp>
 #include <raft/core/logger.hpp>
+#include <tuple>
 #include <type_traits>
+#include <variant>
 
 #include "common/cuvs/proto/cuvs_index_kind.hpp"
 
@@ -100,6 +103,12 @@ struct cuvs_index {
                 std::conditional_t<vector_index_kind == cuvs_index_kind::cagra, cuvs::neighbors::cagra::search_params,
                                    // Should never get here; precluded by static assertion above
                                    cuvs::neighbors::search_params>>>>;
+    // A CAGRA index only holds a view of its dataset, so the index owns any copy made for it here.
+    using dataset_owner_type =
+        std::conditional_t<vector_index_kind == cuvs_index_kind::cagra,
+                           std::unique_ptr<cuvs::neighbors::device_padded_dataset<
+                               std::remove_cv_t<std::tuple_element_t<0, std::tuple<cuvs_index_args...>>>, int64_t>>,
+                           std::monostate>;
 
     [[nodiscard]] auto&
     get_vector_index() {
@@ -125,8 +134,10 @@ struct cuvs_index {
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
                     cuvs::neighbors::brute_force::build(res, index_params, data)};
             } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
+                auto dataset_owner = dataset_owner_type{};
+                auto dataset = make_cagra_dataset<T>(res, data, dataset_owner);
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
-                    cuvs::neighbors::cagra::build(res, index_params, data)};
+                    cuvs::neighbors::cagra::build(res, index_params, dataset), std::move(dataset_owner)};
             } else if constexpr (vector_index_kind == cuvs_index_kind::ivf_pq) {
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
                     cuvs::neighbors::ivf_pq::build(res, index_params, data)};
@@ -145,8 +156,10 @@ struct cuvs_index {
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
                     cuvs::neighbors::ivf_pq::build(res, index_params, data)};
             } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
+                auto dataset_owner = dataset_owner_type{};
+                auto dataset = make_cagra_dataset<T>(res, data, dataset_owner);
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
-                    cuvs::neighbors::cagra::build(res, index_params, data)};
+                    cuvs::neighbors::cagra::build(res, index_params, dataset), std::move(dataset_owner)};
             }
         }
     }
@@ -304,26 +317,55 @@ struct cuvs_index {
             return cuvs_index{std::forward<decltype(loaded_index)>(loaded_index)};
         } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
             cuvs::neighbors::cagra::index<T, IdxT> loaded_index(res);
-            cuvs::neighbors::cagra::deserialize(res, is, &loaded_index);
-            return cuvs_index{std::forward<decltype(loaded_index)>(loaded_index)};
+            auto dataset_owner = dataset_owner_type{};
+            cuvs::neighbors::cagra::deserialize(res, is, &loaded_index, &dataset_owner);
+            return cuvs_index{std::forward<decltype(loaded_index)>(loaded_index), std::move(dataset_owner)};
         }
     }
 
     template <typename T, typename InputIdxT>
     void static update_dataset(raft::resources const& res, cuvs_index<underlying_index_type, cuvs_index_args...>& index,
                                raft::device_matrix_view<T const, InputIdxT> data) {
-        if constexpr (vector_index_kind == cuvs_index_kind::brute_force ||
-                      vector_index_kind == cuvs_index_kind::cagra) {
+        if constexpr (vector_index_kind == cuvs_index_kind::brute_force) {
             index.get_vector_index().update_dataset(res, data);
+        } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
+            auto dataset_owner = dataset_owner_type{};
+            auto dataset = make_cagra_dataset<T>(res, data, dataset_owner);
+            auto& vector_index = index.get_vector_index();
+            vector_index = cuvs::neighbors::cagra::update_dataset(res, std::move(vector_index), dataset);
+            index.dataset_owner_ = std::move(dataset_owner);
         } else {
             RAFT_FAIL("update_dataset is not supported for this index type");
         }
     }
 
  private:
+    // Declared before vector_index_ so that a CAGRA index never outlives the dataset it views.
+    dataset_owner_type dataset_owner_;
     vector_index_type vector_index_;
 
-    explicit cuvs_index(vector_index_type&& vector_index) : vector_index_{std::move(vector_index)} {
+    explicit cuvs_index(vector_index_type&& vector_index, dataset_owner_type&& dataset_owner = {})
+        : dataset_owner_{std::move(dataset_owner)}, vector_index_{std::move(vector_index)} {
+    }
+
+    // Device data that already has the padded CAGRA row width is viewed in place, so the caller must keep it
+    // alive for the lifetime of the index. Other data is copied into dataset_owner.
+    template <typename T, typename DataMdspanT>
+    auto static make_cagra_dataset(raft::resources const& res, DataMdspanT data, dataset_owner_type& dataset_owner)
+        -> cuvs::neighbors::device_padded_dataset_view<T, int64_t> {
+        auto const rows = static_cast<int64_t>(data.extent(0));
+        auto const cols = static_cast<int64_t>(data.extent(1));
+        if constexpr (DataMdspanT::accessor_type::is_device_accessible) {
+            auto device_data = raft::make_device_matrix_view<T const, int64_t>(data.data_handle(), rows, cols);
+            if (cuvs::neighbors::cagra_required_row_width<T>(static_cast<uint32_t>(cols)) == cols) {
+                return cuvs::neighbors::make_device_padded_dataset_view(res, device_data);
+            }
+            dataset_owner = cuvs::neighbors::make_device_padded_dataset(res, device_data);
+        } else {
+            dataset_owner = cuvs::neighbors::make_device_padded_dataset(
+                res, raft::make_host_matrix_view<T const, int64_t>(data.data_handle(), rows, cols));
+        }
+        return dataset_owner->as_dataset_view();
     }
 };
 
