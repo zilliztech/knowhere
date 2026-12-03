@@ -56,20 +56,20 @@ class BitsetView {
     // must outlive synchronous search execution.
     void
     set_candidate_evaluator(const CandidateEvaluatorView* evaluator,
-                            DeferredFilterStrategy strategy = DeferredFilterStrategy::Iterative) {
+                            FilterStrategy strategy = FilterStrategy::Iterative) {
         if (evaluator == nullptr) {
             candidate_evaluator_ = nullptr;
-            deferred_strategy_ = DeferredFilterStrategy::None;
+            filter_strategy_ = FilterStrategy::Pre;
             return;
         }
-        if (!evaluator->valid() || strategy == DeferredFilterStrategy::None) {
+        if (!evaluator->valid() || strategy == FilterStrategy::Pre) {
             throw std::invalid_argument("invalid candidate evaluator descriptor or strategy");
         }
         if (num_bits_ != 0 && num_bits_ != evaluator->row_count) {
             throw std::invalid_argument("candidate evaluator requires a consistent public row domain");
         }
         candidate_evaluator_ = evaluator;
-        deferred_strategy_ = strategy;
+        filter_strategy_ = strategy;
         if (num_bits_ == 0) {
             vector_count_ = evaluator->row_count;
         }
@@ -85,9 +85,9 @@ class BitsetView {
         return candidate_evaluator_;
     }
 
-    DeferredFilterStrategy
-    deferred_strategy() const noexcept {
-        return deferred_strategy_;
+    FilterStrategy
+    filter_strategy() const noexcept {
+        return filter_strategy_;
     }
 
     bool
@@ -574,7 +574,7 @@ class BitsetView {
     size_t out_ids_count_ = 0;
 
     const CandidateEvaluatorView* candidate_evaluator_ = nullptr;
-    DeferredFilterStrategy deferred_strategy_ = DeferredFilterStrategy::None;
+    FilterStrategy filter_strategy_ = FilterStrategy::Pre;
 };
 
 }  // namespace knowhere

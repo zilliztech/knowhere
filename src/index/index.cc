@@ -524,7 +524,7 @@ Index<T>::Search(const DataSetPtr dataset, const Json& json, const BitsetView& b
                  milvus::OpContext* op_context) const noexcept {
     return GuardedCall([&]() -> expected<DataSetPtr> {
         if (!bitset_.is_bitmap()) {
-            if (this->node == nullptr || !this->node->SupportsDeferredFilter(bitset_.deferred_strategy())) {
+            if (this->node == nullptr || !this->node->SupportsFilterStrategy(bitset_.filter_strategy())) {
                 return expected<DataSetPtr>::Err(Status::not_implemented,
                                                  "Search consumer is not adapted for deferred filters");
             }
@@ -725,8 +725,8 @@ Index<T>::IsIndexRefineEnabled() const noexcept {
 
 template <typename T>
 inline bool
-Index<T>::SupportsDeferredFilter(DeferredFilterStrategy strategy) const noexcept {
-    return GuardedCall([&]() { return this->node != nullptr && this->node->SupportsDeferredFilter(strategy); });
+Index<T>::SupportsFilterStrategy(FilterStrategy strategy) const noexcept {
+    return GuardedCall([&]() { return this->node != nullptr && this->node->SupportsFilterStrategy(strategy); });
 }
 
 template <typename T>
