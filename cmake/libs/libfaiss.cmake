@@ -11,6 +11,9 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/impl/result_handler/ResultHandler.cpp
   thirdparty/faiss/faiss/impl/fast_scan/*.cpp
   thirdparty/faiss/faiss/impl/hnsw/*.cpp
+  thirdparty/faiss/faiss/impl/pipnn/HashPrune.cpp
+  thirdparty/faiss/faiss/impl/pipnn/Partition.cpp
+  thirdparty/faiss/faiss/impl/pipnn/kernels.cpp
   thirdparty/faiss/faiss/impl/pq_code_distance/*.cpp
   thirdparty/faiss/faiss/impl/scalar_quantizer/*.cpp
   thirdparty/faiss/faiss/invlists/*.cpp
@@ -21,6 +24,17 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/*.cpp
   thirdparty/faiss/faiss/cppcontrib/knowhere/utils/*.cpp
 )
+
+# Select SVS explicitly below. Faiss's SSD-backed RaBitQ index is disabled.
+knowhere_file_glob(
+  GLOB
+  FAISS_OPTIONAL_SRCS
+  thirdparty/faiss/faiss/impl/svs_io.cpp
+  thirdparty/faiss/faiss/IndexIVFRaBitQSSD.cpp
+  thirdparty/faiss/faiss/invlists/DiskIOBackend.cpp
+  thirdparty/faiss/faiss/invlists/RaBitQSSDInvertedLists.cpp
+)
+list(REMOVE_ITEM FAISS_SRCS ${FAISS_OPTIONAL_SRCS})
 
 if(WITH_SVS)
   knowhere_file_glob(
@@ -48,6 +62,7 @@ knowhere_file_glob(
   FAISS_DD_AVX512_SRCS
   thirdparty/faiss/faiss/impl/fast_scan/impl-avx512.cpp
   thirdparty/faiss/faiss/impl/hnsw/avx512.cpp
+  thirdparty/faiss/faiss/impl/nndescent/gram-avx512.cpp
   thirdparty/faiss/faiss/impl/pq_code_distance/avx512.cpp
   thirdparty/faiss/faiss/impl/result_handler/avx512.cpp
   thirdparty/faiss/faiss/impl/polysemous_training/avx512.cpp
@@ -57,6 +72,7 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/utils/distances_fused/avx512.cpp
   thirdparty/faiss/faiss/utils/hamming_distance/hamming_avx512.cpp
   thirdparty/faiss/faiss/utils/simd_impl/distances_avx512.cpp
+  thirdparty/faiss/faiss/utils/simd_impl/fp16_kernels_avx512.cpp
   thirdparty/faiss/faiss/utils/simd_impl/rabitq_avx512.cpp
   thirdparty/faiss/faiss/utils/simd_impl/super_kmeans_kernels_avx512.cpp
 )
@@ -107,6 +123,7 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/impl/approx_topk/avx2.cpp
   thirdparty/faiss/faiss/impl/fast_scan/impl-avx2.cpp
   thirdparty/faiss/faiss/impl/hnsw/avx2.cpp
+  thirdparty/faiss/faiss/impl/nndescent/gram-avx2.cpp
   thirdparty/faiss/faiss/impl/pq_code_distance/avx2.cpp
   thirdparty/faiss/faiss/impl/result_handler/avx2.cpp
   thirdparty/faiss/faiss/impl/binary_hamming/avx2.cpp
@@ -115,6 +132,7 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/utils/distances_fused/simdlib_based.cpp
   thirdparty/faiss/faiss/utils/hamming_distance/hamming_avx2.cpp
   thirdparty/faiss/faiss/utils/simd_impl/distances_avx2.cpp
+  thirdparty/faiss/faiss/utils/simd_impl/fp16_kernels_avx2.cpp
   thirdparty/faiss/faiss/utils/simd_impl/partitioning_avx2.cpp
   thirdparty/faiss/faiss/utils/simd_impl/rabitq_avx2.cpp
   thirdparty/faiss/faiss/utils/simd_impl/super_kmeans_kernels_avx2.cpp
@@ -163,13 +181,14 @@ knowhere_file_glob(
   FAISS_DD_NEON_SRCS
   thirdparty/faiss/faiss/impl/fast_scan/impl-neon.cpp
   thirdparty/faiss/faiss/impl/approx_topk/neon.cpp
-  thirdparty/faiss/faiss/impl/fast_scan/impl-neon.cpp
   thirdparty/faiss/faiss/impl/binary_hamming/neon.cpp
+  thirdparty/faiss/faiss/impl/nndescent/gram-neon.cpp
   thirdparty/faiss/faiss/impl/pq_code_distance/neon.cpp
   thirdparty/faiss/faiss/cppcontrib/knowhere/impl/sq-neon-fastpath.cpp
   thirdparty/faiss/faiss/utils/distances_fused/simdlib_based_neon.cpp
   thirdparty/faiss/faiss/utils/hamming_distance/hamming_neon.cpp
   thirdparty/faiss/faiss/utils/simd_impl/distances_aarch64.cpp
+  thirdparty/faiss/faiss/utils/simd_impl/fp16_kernels_neon.cpp
   thirdparty/faiss/faiss/utils/simd_impl/partitioning_neon.cpp
   thirdparty/faiss/faiss/utils/simd_impl/rabitq_neon.cpp
 )
@@ -222,6 +241,7 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/utils/simd_impl/distances_rvv.cpp
   thirdparty/faiss/faiss/utils/hamming_distance/hamming_rvv.cpp
   thirdparty/faiss/faiss/utils/simd_impl/rabitq_rvv.cpp
+  thirdparty/faiss/faiss/utils/distances_fused/rvv.cpp
 )
 # combine files
 list(APPEND FAISS_RVV_SRCS ${FAISS_DD_RVV_SRCS})
@@ -419,6 +439,11 @@ if(__X86_64)
   else()
     message(STATUS "Skip Faiss AVX512_SPR: compiler does not support required SPR flags")
   endif()
+
+  # Match the BMI2 requirement in upstream Faiss's x86 runtime dispatch.
+  set_property(SOURCE ${FAISS_DD_AVX2_SRCS} ${FAISS_DD_AVX512_SRCS}
+                      ${FAISS_AVX512_VPOPCNT_SRCS} ${FAISS_AVX512_SPR_SRCS}
+               APPEND PROPERTY COMPILE_OPTIONS -mbmi2)
 
   add_library(faiss_avx2 OBJECT ${FAISS_AVX2_SRCS} ${FAISS_FASTSCAN_SRCS})
   target_compile_options(faiss_avx2 PRIVATE $<$<COMPILE_LANGUAGE:CXX>: -msse4.2

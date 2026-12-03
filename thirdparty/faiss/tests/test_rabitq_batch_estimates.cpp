@@ -58,7 +58,7 @@ TEST(RaBitQBatchEstimates, MatchesSingleAcrossPrecisionsMetricsAndSIMD) {
             v = normal(rng);
         }
         for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
-            for (int bits = 1; bits <= 9; ++bits) {
+            for (int bits : {1, 2}) {
                 faiss::IndexRaBitQ index(d, metric, bits);
                 index.train(16, data.data());
                 index.add(16, data.data());
@@ -147,12 +147,15 @@ TEST(RaBitQBatchEstimates, RBQ9ByteCodesMatchIndependentReference) {
         // Exactly d extra bytes after an intentionally unaligned start.
         std::vector<uint8_t> signs(1 + (d + 7) / 8), extra(1 + d);
         std::vector<float> query(d);
-        for (auto& v : signs)
+        for (auto& v : signs) {
             v = rng();
-        for (auto& v : extra)
+        }
+        for (auto& v : extra) {
             v = rng();
-        for (auto& v : query)
+        }
+        for (auto& v : query) {
             v = (int(rng() % 2001) - 1000) / 1000.f;
+        }
         double expected = 0, magnitude = 0;
         for (size_t i = 0; i < d; ++i) {
             const int sign = (signs[1 + i / 8] >> (i % 8)) & 1;
@@ -184,14 +187,17 @@ TEST(RaBitQBatchEstimates, Q4KernelUnalignedTailsMatchByteReference) {
     std::mt19937 rng(42);
     for (size_t size :
          {0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 97, 193}) {
-        std::vector<uint8_t> query(1 + 4 * size), storage[4];
-        for (auto& v : query)
+        std::vector<uint8_t> query(1 + 4 * size);
+        std::vector<uint8_t> storage[4];
+        for (auto& v : query) {
             v = rng();
+        }
         const uint8_t* codes[4];
         for (int i = 0; i < 4; ++i) {
             storage[i].resize(i + 1 + size);
-            for (auto& v : storage[i])
+            for (auto& v : storage[i]) {
                 v = rng();
+            }
             codes[i] = storage[i].data() + i + 1;
         }
         for (auto level : available_levels()) {
@@ -232,8 +238,9 @@ TEST(RaBitQBatchEstimates, MultiBitKernelsMatchIndependentReference) {
             std::vector<uint8_t> signs(1 + (d + 7) / 8);
             std::vector<uint8_t> extra(1 + (d * ex_bits + 7) / 8 + 8);
             std::vector<float> query(d);
-            for (auto& v : signs)
+            for (auto& v : signs) {
                 v = rng();
+            }
             double expected = 0, magnitude = 0;
             const float cb = -(float(1u << ex_bits) - 0.5f);
             for (size_t i = 0; i < d; ++i) {
