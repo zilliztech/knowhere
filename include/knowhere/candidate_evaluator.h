@@ -2,12 +2,16 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace knowhere {
 
 enum class CandidateEvalStatus : uint32_t { Success = 0, InvalidArgument = 1, Failed = 2 };
+
+enum class FilterStrategy : uint8_t { Pre = 0, Iterative = 1 };
 
 // Creates one private mutable workspace. context is the query-owned factory;
 // output is caller-owned and receives an opaque worker on success, nullptr on
@@ -15,21 +19,18 @@ enum class CandidateEvalStatus : uint32_t { Success = 0, InvalidArgument = 1, Fa
 using CandidateCreateWorkerFn = CandidateEvalStatus (*)(const void* context, void** output) noexcept;
 // Destroys a worker through its originating library; nullptr is allowed.
 using CandidateDestroyWorkerFn = void (*)(void* worker) noexcept;
-// row_ids are segment row offsets (not primary keys or backend reordered IDs).
-// count is 0..64; active_mask selects the lanes to evaluate. Inactive IDs are
-// never read. accepted_mask is caller-owned: bit i means active row i is TRUE;
-// FALSE/UNKNOWN are rejected. Errors are status values, never predicate FALSE.
-// BitsetView derives active_mask internally from mandatory visibility and ID
-// checks; search callers cannot supply an input-lane mask through test().
-using CandidateEvalBatchFn = CandidateEvalStatus (*)(void* worker, const int32_t* row_ids, uint32_t count,
-                                                     uint64_t active_mask, uint64_t* accepted_mask) noexcept;
+// row_ids are segment row offsets in [0, row_count). Masks use ceil(count / 64)
+// words, low bit first; null active_mask means all lanes in [0, count) are
+// active. Inactive IDs are never read. On CandidateEvalStatus::Success,
+// accepted_mask has bit i set iff active lane i evaluates to TRUE (rejected
+// lanes, inactive lanes, and tail padding bits >= count must be cleared to 0).
+using CandidateEvalBatchFn = CandidateEvalStatus (*)(void* worker, const int32_t* row_ids, size_t count,
+                                                     const uint64_t* active_mask, uint64_t* accepted_mask) noexcept;
 
-// Non-owning, fixed-layout descriptor. No STL ownership crosses libraries.
-// abi_major/struct_size validate the exact supported layout, NOT append-only
-// binary compatibility. Layout changes require coordinated versioning/rebuilds.
+// Borrowed during a synchronous search; worker state is private to a search task.
+// No STL ownership crosses libraries.
 struct CandidateEvaluatorView {
-    uint32_t abi_major = 1;
-    uint32_t struct_size = sizeof(CandidateEvaluatorView);
+    size_t row_count = 0;
     const void* context = nullptr;
     CandidateCreateWorkerFn create_worker = nullptr;
     CandidateDestroyWorkerFn destroy_worker = nullptr;
@@ -37,8 +38,8 @@ struct CandidateEvaluatorView {
 
     bool
     valid() const noexcept {
-        return abi_major == 1 && struct_size == sizeof(CandidateEvaluatorView) && context != nullptr &&
-               create_worker != nullptr && destroy_worker != nullptr && eval_batch != nullptr;
+        return row_count != 0 && row_count <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1 &&
+               context != nullptr && create_worker != nullptr && destroy_worker != nullptr && eval_batch != nullptr;
     }
 };
 

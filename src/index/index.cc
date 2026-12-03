@@ -523,18 +523,27 @@ inline expected<DataSetPtr>
 Index<T>::Search(const DataSetPtr dataset, const Json& json, const BitsetView& bitset_,
                  milvus::OpContext* op_context) const noexcept {
     return GuardedCall([&]() -> expected<DataSetPtr> {
-        // Staged rollout: the transport contract is available, but native and
-        // Cardinal consumers are adapted separately. In particular, a backend's
-        // count()==0/raw-bitmap shortcut must not bypass a deferred predicate.
         if (!bitset_.is_bitmap()) {
-            return expected<DataSetPtr>::Err(Status::not_implemented,
-                                             "Search consumers are not yet adapted for deferred filters");
+            if (this->node == nullptr || !this->node->SupportsFilterStrategy(bitset_.filter_strategy())) {
+                return expected<DataSetPtr>::Err(Status::not_implemented,
+                                                 "Search consumer is not adapted for deferred filters");
+            }
+            if (dataset == nullptr || dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET) != nullptr ||
+                json.contains(meta::RADIUS)) {
+                return expected<DataSetPtr>::Err(Status::invalid_args,
+                                                 "Deferred filter search requires a standard row-level query");
+            }
         }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         const Status load_status = LoadConfig(cfg.get(), json, knowhere::SEARCH, "Search", &msg);
         if (load_status != Status::success) {
             return expected<DataSetPtr>::Err(load_status, msg);
+        }
+        if (!bitset_.is_bitmap() && cfg->metric_type.has_value() &&
+            get_el_metric_type(cfg->metric_type.value()).has_value()) {
+            return expected<DataSetPtr>::Err(Status::invalid_args,
+                                             "Deferred filter search does not support embedding-list metrics");
         }
         auto bitset_or = this->node->PrepareBitset(bitset_);
         if (!bitset_or.has_value()) {
@@ -712,6 +721,12 @@ template <typename T>
 inline bool
 Index<T>::IsIndexRefineEnabled() const noexcept {
     return GuardedCall([&]() { return this->node->IsIndexRefineEnabled(); });
+}
+
+template <typename T>
+inline bool
+Index<T>::SupportsFilterStrategy(FilterStrategy strategy) const noexcept {
+    return GuardedCall([&]() { return this->node != nullptr && this->node->SupportsFilterStrategy(strategy); });
 }
 
 template <typename T>

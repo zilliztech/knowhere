@@ -282,6 +282,9 @@ class Index {
     bool
     IsIndexRefineEnabled() const noexcept;
 
+    bool
+    SupportsFilterStrategy(FilterStrategy strategy) const noexcept;
+
     expected<DataSetPtr>
     GetIndexMeta(const Json& json) const noexcept;
 
