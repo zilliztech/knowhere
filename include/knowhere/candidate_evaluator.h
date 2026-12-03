@@ -11,7 +11,7 @@ namespace knowhere {
 
 enum class CandidateEvalStatus : uint32_t { Success = 0, InvalidArgument = 1, Failed = 2 };
 
-enum class DeferredFilterStrategy : uint8_t { None = 0, Iterative = 1 };
+enum class FilterStrategy : uint8_t { Pre = 0, Iterative = 1 };
 
 // Creates one private mutable workspace. context is the query-owned factory;
 // output is caller-owned and receives an opaque worker on success, nullptr on

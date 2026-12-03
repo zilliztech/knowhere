@@ -328,8 +328,8 @@ class IndexNode : public Object {
     }
 
     virtual bool
-    SupportsDeferredFilter(DeferredFilterStrategy /*strategy*/) const {
-        return false;
+    SupportsFilterStrategy(FilterStrategy strategy) const {
+        return strategy == FilterStrategy::Pre;
     }
 
     // Projects a public-id bitset to the backend id domain.
@@ -341,7 +341,7 @@ class IndexNode : public Object {
             // (e.g. MVCC deletes) while scalar predicates live in candidate_evaluator().
             // 1) Reject unadapted backends so mandatory-only bits are never mistaken
             //    for a complete pre-filter bitmap.
-            if (!SupportsDeferredFilter(bitset.deferred_strategy())) {
+            if (!SupportsFilterStrategy(bitset.filter_strategy())) {
                 return expected<PreparedBitset>::Err(Status::not_implemented,
                                                      "Backend filter preparation is not adapted for deferred filters");
             }
