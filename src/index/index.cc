@@ -715,6 +715,21 @@ Index<T>::IsIndexRefineEnabled() const noexcept {
 }
 
 template <typename T>
+inline bool
+Index<T>::CanBuildClusterLayout(bool embedding_list) const noexcept {
+    // The external row-statistics contract addresses individual vectors;
+    // embedding lists expose a separate list-level public row space.
+    return GuardedCall(
+        [&]() { return !embedding_list && this->node != nullptr && this->node->CanBuildClusterLayout(); });
+}
+
+template <typename T>
+inline bool
+Index<T>::HasClusterSearchLayout() const noexcept {
+    return GuardedCall([&]() { return this->node != nullptr && this->node->HasClusterSearchLayout(); });
+}
+
+template <typename T>
 inline expected<DataSetPtr>
 Index<T>::GetIndexMeta(const Json& json) const noexcept {
     return GuardedCall([&]() -> expected<DataSetPtr> {

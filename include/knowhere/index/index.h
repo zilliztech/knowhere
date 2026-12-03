@@ -282,6 +282,12 @@ class Index {
     bool
     IsIndexRefineEnabled() const noexcept;
 
+    bool
+    CanBuildClusterLayout(bool embedding_list = false) const noexcept;
+
+    bool
+    HasClusterSearchLayout() const noexcept;
+
     expected<DataSetPtr>
     GetIndexMeta(const Json& json) const noexcept;
 

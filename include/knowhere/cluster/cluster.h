@@ -138,6 +138,18 @@ class Cluster {
     Status
     SetCentroids(const DataSet& centroids) noexcept;
 
+    expected<CentroidPartial>
+    AccumulateCentroidRows(const DataSet& rows, const std::vector<uint32_t>& frozen_offsets,
+                           const CentroidDriftSpec& spec) const noexcept;
+
+    expected<DataSetPtr>
+    FinalizeCentroidCandidate(uint32_t first_offset, const std::vector<uint64_t>& historical_counts,
+                              const CentroidPartial& partial) const noexcept;
+
+    expected<std::vector<uint8_t>>
+    MeasureCentroidOwnership(const DataSet& rows, const std::vector<uint32_t>& frozen_offsets,
+                             const CentroidDriftSpec& spec) const noexcept;
+
     std::string
     Type() const noexcept;
 
