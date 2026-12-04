@@ -63,6 +63,25 @@ CheckCopyAndNormalizeVecs(int rows, int dim, float diff) {
     }
 }
 
+TEST_CASE("Sealed build tensors transfer once and borrowed tensors remain available", "[dataset]") {
+    auto rows = knowhere::DataSet::AllocateTensor(128);
+    auto* data = rows.get();
+    data[0] = 42;
+    auto owned = knowhere::GenDataSet(2, 16, std::move(rows));
+    REQUIRE(rows.get() == nullptr);
+    REQUIRE(owned->GetTensor() == data);
+    auto taken = owned->TakeBuildTensor();
+    REQUIRE(taken.get() == data);
+    REQUIRE(owned->GetTensor() == nullptr);
+    REQUIRE_FALSE(owned->TakeBuildTensor());
+    owned.reset();
+    CHECK(taken.get()[0] == 42);
+
+    auto borrowed = knowhere::GenDataSet(2, 16, data);
+    CHECK_FALSE(borrowed->TakeBuildTensor());
+    CHECK(borrowed->GetTensor() == data);
+}
+
 TEST_CASE("Test Vector Normalization", "[normalize]") {
     using Catch::Approx;
 

@@ -15,9 +15,11 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <stdexcept>
 #include <utility>
@@ -76,7 +78,27 @@ class IdMapData {
 
 class DataSet : public std::enable_shared_from_this<const DataSet> {
  public:
-    using Var = std::variant<const float*, const size_t*, const int64_t*, const void*, int64_t, std::string, std::any>;
+    struct FreeTensor {
+        void
+        operator()(uint8_t* data) const noexcept {
+            std::free(data);
+        }
+    };
+    using TensorPtr = std::unique_ptr<uint8_t, FreeTensor>;
+
+#ifndef SWIG
+    static TensorPtr
+    AllocateTensor(size_t bytes) {
+        void* data = nullptr;
+        if (posix_memalign(&data, 64, bytes ? bytes : 1) != 0) {
+            throw std::bad_alloc();
+        }
+        return TensorPtr(static_cast<uint8_t*>(data));
+    }
+#endif
+
+    using Var = std::variant<const float*, const size_t*, const int64_t*, const void*, int64_t, std::string, std::any,
+                             TensorPtr>;
     DataSet() = default;
     void
     SetClusterData(ClusterData clusters) {
@@ -246,6 +268,28 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         this->data_[meta::TENSOR] = Var(std::in_place_index<3>, tensor);
     }
 
+#ifndef SWIG
+    // Sealed builds can transfer the rows. Borrowing engines use GetTensor();
+    // consuming engines take the allocation exactly once.
+    void
+    SetTensor(TensorPtr tensor) {
+        std::unique_lock lock(mutex_);
+        data_[meta::TENSOR] = std::move(tensor);
+    }
+
+    TensorPtr
+    TakeBuildTensor() {
+        std::unique_lock lock(mutex_);
+        auto it = data_.find(meta::TENSOR);
+        if (it != data_.end()) {
+            if (auto* owned = std::get_if<TensorPtr>(&it->second)) {
+                return std::move(*owned);
+            }
+        }
+        return {};
+    }
+#endif
+
     template <typename T>
     void
     SetTensor(std::unique_ptr<T[]>&& tensor) {
@@ -368,8 +412,10 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         std::shared_lock lock(mutex_);
         auto it = this->data_.find(meta::TENSOR);
         if (it != this->data_.end()) {
-            const void* res = *std::get_if<3>(&it->second);
-            return res;
+            if (auto* owned = std::get_if<TensorPtr>(&it->second)) {
+                return owned->get();
+            }
+            return std::get<3>(it->second);
         }
         return nullptr;
     }
@@ -510,6 +556,15 @@ GenDataSet(const int64_t nb, const int64_t dim, const void* xb, const int64_t be
     ret_ds->SetTensorBeginId(beg_id);
     return ret_ds;
 }
+
+#ifndef SWIG
+inline DataSetPtr
+GenDataSet(const int64_t nb, const int64_t dim, DataSet::TensorPtr tensor) {
+    auto dataset = GenDataSet(nb, dim, nullptr);
+    dataset->SetTensor(std::move(tensor));
+    return dataset;
+}
+#endif
 
 // swig won't compile when using int64_t* or size_t* as parameter
 inline DataSetPtr
