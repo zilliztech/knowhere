@@ -147,8 +147,8 @@ class KnowhereConan(ConanFile):
             self.requires("metis/5.2.1#85cfe7ee0dfc0cba7c0334e92efcbbc6")
         self.requires("abseil/20250127.0#481edcc75deb0efb16500f511f0f0a1c")
         # b28dcffa carries the boost::json emplace UB fix for gcc-15/16
-        # (milvus-io/conanfiles#270).
-        self.requires("boost/1.83.0#b28dcffaf033d2578693838cde973f64")
+        # (milvus-io/conanfiles#270), published on the @milvus/dev channel.
+        self.requires("boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64")
         self.requires("gflags/2.2.2#7671803f1dc19354cc90bd32874dcfda")
         self.requires("glog/0.7.1#a306e61d7b8311db8cb148ad62c48030")
         self.requires("nlohmann_json/3.11.3#ffb9e9236619f1c883e36662f944345d", force=True)
@@ -158,7 +158,9 @@ class KnowhereConan(ConanFile):
         self.requires("double-conversion/3.3.0#640e35791a4bac95b0545e2f54b7aceb")
         self.requires("xz_utils/5.4.5#fc4e36861e0a47ecd4a40a00e6d29ac8")
         self.requires("protobuf/5.27.0@milvus/dev#42f031a96d21c230a6e05bcac4bdd633", force=True, override=True)
-        self.requires("lz4/1.10.0#982d9b673900f665a1da109e09c17cab", force=True, override=True)
+        # f4836e8d is the current lz4 recipe revision published to
+        # default-conan-local2 (see milvus-io/conanfiles BUILD_MATRIX.md).
+        self.requires("lz4/1.10.0#f4836e8d9bc5064ae6577f9c44b34e14", force=True, override=True)
         if self.settings.os == "Linux":
             self.requires("liburing/2.15", force=True, override=True)
         self.requires("fmt/12.1.0", force=True, override=True)
