@@ -7,6 +7,7 @@
 
 #include <faiss/cppcontrib/knowhere/index_io.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
