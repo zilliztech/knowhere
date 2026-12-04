@@ -186,10 +186,12 @@ class KnowhereConan(ConanFile):
         # milvus-common is built from source (cmake/libs/libmilvus-common.cmake)
         # and its CMake requires opentelemetry-cpp unconditionally, so it must
         # stay in the graph even for light builds.
-        # 4499df73 carries the opentelemetry-cpp ABI fix (propagate
-        # OPENTELEMETRY_ABI_VERSION_NO/STL_VERSION to consumers,
-        # milvus-io/conanfiles#232).
-        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#4499df7314afb2f93738176858a249b7")
+        # Keep 11bc565e: the newer 4499df73 (conanfiles#232 ABI fix) no longer
+        # accepts the brace-enclosed TraceId/SpanId initializers that
+        # milvus-common's Tracer.h/Tracer.cpp use, breaking the milvus-common
+        # build. Roll the pin back until milvus-common adapts to the new
+        # opentelemetry-cpp constructor.
+        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#11bc565ec6e82910ae8f7471da756720")
         if self.settings.os != "Macos":
             self.requires("libunwind/1.8.1#748a981ace010b80163a08867b732e71")
         if self.options.with_ut:
