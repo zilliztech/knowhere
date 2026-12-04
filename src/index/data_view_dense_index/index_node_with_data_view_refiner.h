@@ -17,6 +17,7 @@
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "index/data_view_dense_index/data_view_index_config.h"
 #include "knowhere/comp/rw_lock.h"
+#include "knowhere/context.h"
 #include "knowhere/index/index_node.h"
 
 namespace knowhere {
@@ -210,6 +211,15 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
     Type() const override;
 
  private:
+    static expected<DataSetPtr>
+    RefinementError(const std::exception& error) {
+        if (detail::IsCancellationException(error)) {
+            return expected<DataSetPtr>::Err(Status::cancelled, error.what());
+        }
+        LOG_KNOWHERE_WARNING_ << "data view index inner error: " << error.what();
+        return expected<DataSetPtr>::Err(Status::faiss_inner_error, error.what());
+    }
+
     class iterator : public IndexIterator {
      public:
         iterator(std::shared_ptr<DataViewIndexFlat> refine_offset_index, IndexNode::IteratorPtr base_workspace,
@@ -504,7 +514,9 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
     if (!quant_res.has_value()) {
         return quant_res;
     }
-    // refine
+    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+        return expected<DataSetPtr>::Err(Status::cancelled, "cancelled by the caller");
+    }
     auto queries_lims = std::vector<idx_t>(nq + 1);
     auto reorder_k = quant_res.value()->GetDim();
     for (auto i = 0; i < nq + 1; i++) {
@@ -515,10 +527,10 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
     auto distances = std::make_unique<float[]>(nq * topk);
     try {
         refine_offset_index_->SearchWithIds(nq, dataset->GetTensor(), queries_lims.data(), refine_ids, topk,
-                                            distances.get(), labels.get(), refine_with_quant);
+                                            distances.get(), labels.get(), refine_with_quant, {}, op_context);
+        checkCancellation(op_context);
     } catch (const std::exception& e) {
-        LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
-        return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
+        return RefinementError(e);
     }
     auto res = GenResultDataSet(nq, topk, std::move(labels), std::move(distances));
     this->MapSearchResultIdsToOutIds(res);
@@ -555,10 +567,9 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
     try {
         bool refine_with_quant = false;
         refine_offset_index_->CalcDistByIDs(num_queries, query_data, labels_len, labels_to_calc, distances.get(),
-                                            refine_with_quant);
+                                            refine_with_quant, op_context);
     } catch (const std::exception& e) {
-        LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
-        return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
+        return RefinementError(e);
     }
     // ids is not used in this context, so we pass an empty unique_ptr
     return GenResultDataSet(num_queries, labels_len, std::unique_ptr<faiss::idx_t[]>{}, std::move(distances));
