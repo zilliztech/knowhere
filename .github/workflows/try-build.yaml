@@ -311,3 +311,20 @@ jobs:
             MAKE_FLAGS+=(CONAN_PROFILE="$CONAN_PROFILE")
           fi
           make "${MAKE_FLAGS[@]}"
+
+      - name: Report build environment
+        run: |
+          set -euo pipefail
+          echo "Runner        : ${{ github.event.inputs.runner }}"
+          echo "OS            : $(uname -srm)"
+          if [ -n "${CC:-}" ]; then
+            echo "Compiler      : $($CC --version | head -n 1)"
+          else
+            echo "Compiler      : $(cc --version | head -n 1)"
+          fi
+          if [ -n "${CONAN_PROFILE:-}" ]; then
+            echo "CXX standard  : $(sed -n 's/^compiler.cppstd=//p' "$CONAN_PROFILE")"
+            echo "Build type    : $(sed -n 's/^build_type=//p' "$CONAN_PROFILE")"
+            echo "Profile       :"
+            cat "$CONAN_PROFILE"
+          fi
