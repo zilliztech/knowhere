@@ -93,11 +93,6 @@ struct InvertedIndexSectionHeader {
     InvertedIndexSectionType type;
     uint64_t offset;
     uint64_t size;
-
-    bool
-    fits_in(uint64_t data_begin, uint64_t file_size) const {
-        return offset >= data_begin && offset <= file_size && size <= file_size - offset;
-    }
 };
 
 struct SindiDocOrderHeader {
@@ -106,40 +101,6 @@ struct SindiDocOrderHeader {
     uint64_t public_row_count = 0;  // Zero for a permutation of the input rows.
 };
 static_assert(sizeof(SindiDocOrderHeader) == 16);
-
-// A missing section leaves the prefix empty. Malformed headers return false.
-template <typename T>
-bool
-peek_section_prefix(const uint8_t* data, size_t size, InvertedIndexSectionType type, std::optional<T>& prefix) {
-    static_assert(std::is_trivially_copyable_v<T>);
-    prefix.reset();
-    constexpr size_t directory = kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize;
-    if (data == nullptr || size < directory) {
-        return false;
-    }
-    uint32_t version, count;
-    std::memcpy(&version, data, sizeof(version));
-    std::memcpy(&count, data + kInvertedIndexFileHeaderSize, sizeof(count));
-    if (version != kInvertedIndexFileFormatVersion || count == 0 ||
-        count > (size - directory) / sizeof(InvertedIndexSectionHeader)) {
-        return false;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        InvertedIndexSectionHeader section;
-        std::memcpy(&section, data + directory + i * sizeof(section), sizeof(section));
-        if (section.type != type) {
-            continue;
-        }
-        if (!section.fits_in(directory + count * sizeof(section), size) || section.size < sizeof(T)) {
-            return false;
-        }
-        T value;
-        std::memcpy(&value, data + section.offset, sizeof(value));
-        prefix = value;
-        return true;
-    }
-    return true;
-}
 
 inline uint64_t
 first_section_offset(uint32_t nr_sections) {

@@ -140,7 +140,7 @@ Search visibility is still controlled by the caller's published public-id prefix
 
 ### 5.3 Deserialize And File Load
 
-`IdMap` is not serialized as a standalone index payload. Normally, the owner of the index restores nullable validity or compact id data around load, and `FinalizeIdMap()` reconstructs the derived maps after backend data and EmbList offsets are available. A backend that persists its final storage-id -> public-id map can restore it directly; SINDI document reordering follows this model (section 9.1).
+`IdMap` is not serialized as a standalone index payload. For indexes with external mapping data, the owner restores nullable validity or compact ids around load, and `FinalizeIdMap()` reconstructs the derived maps after backend data and EmbList offsets are available.
 
 This keeps the persisted backend index format focused on backend data. Nullable mapping is derived from the same public validity metadata used for build/add, so binary-set load and file load share the same mapping model.
 
@@ -155,7 +155,7 @@ For vector indexes, finalization derives:
 
 For EmbList indexes, finalization may also derive `in_to_out_ebl_ids_` after `emb_list_offset_` is available. That map is needed only when a base-vector backend evaluates filters in list/document space.
 
-Backend overrides may keep a separate backend-local map inside the wrapper, or compose their final storage layout into the shared `IdMap` as SINDI does in section 9.1. Filters and result mapping must agree on which layout the shared map describes.
+Backend overrides may add one more derived map for backend-local ids. A backend can also publish its storage-to-public IDs through the shared forward map.
 
 ## 6. Filtering
 
@@ -229,23 +229,9 @@ These ids must be translated before crossing back into common `IndexNode` behavi
 
 Composite nodes must apply the selected id-map type to every child that may consume nullable input. The outer node is still the public mapping boundary; child-specific maps are implementation details of that composite node.
 
-### 9.1 SINDI Document Reordering
+For sealed SINDI with BP-kmeans reordering, build composes the storage-to-input permutation with the input-to-public IDs. The index and the nullable `IdMap` share this forward map.
 
-For sealed SINDI with both `sindi_doc_reorder=bp_kmeans` and nullable input, finalization composes the two forward maps:
-
-```text
-reorder[storage_id] = compact_input_id
-nullable[compact_input_id] = public_id
-combined[storage_id] = nullable[reorder[storage_id]]
-```
-
-`IdMap::SetSealedIds()` adopts the combined `IdArray` and rebuilds public validity and reverse lookup. SINDI and `IdMap` share the array; explicit mapping-mmap options still determine the allocation. The backend consumes the prepared filter in storage-id order and returns storage ids. The common result boundary maps them to public ids exactly once. Iterator scores also remain in storage order. This removes one retained `int32_t` forward array and SINDI's per-query bitmap materialization for a nullable filter. Reverse lookup remains adaptive; the savings do not include construction scratch space.
-
-Sealed SINDI writes file format 1. Building a reordered index requires Knowhere index version 11 or later. A reordered index stores one `SINDI_DOC_ORDER` section. Its header contains the section version (1), the BP-kmeans method (1) and a `uint64_t` public row count. One `int32_t` ID per storage row follows the header.
-
-A zero public row count identifies a permutation of the input rows. A positive count identifies public IDs and includes trailing NULL rows. Load validates these IDs and restores the shared map directly from the section, including for mmap. If external validity is also supplied, the sets of valid IDs must match. The longer logical extent preserves any additional trailing NULL rows.
-
-Loading a compact permutation with an external validity bitmap composes the two maps once. Growing SINDI keeps insertion order.
+The file and `SINDI_DOC_ORDER` section both use version 1. The section stores the method, logical public row count (including trailing NULLs), and one `int32_t` ID per storage row. Load restores public IDs directly. A zero logical count denotes a compact permutation that can be combined with external validity.
 
 ## 10. Mmap
 

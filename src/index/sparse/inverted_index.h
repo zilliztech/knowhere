@@ -28,7 +28,6 @@
 #include "io/memory_io.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/expected.h"
-#include "knowhere/id_map.h"
 #include "knowhere/log.h"
 #include "knowhere/operands.h"
 #include "knowhere/prometheus_client.h"
@@ -215,19 +214,6 @@ class InvertedIndex {
     virtual bool
     refinement_enabled() const noexcept {
         return false;
-    }
-
-    // Called once the backend layout and the public nullable map are available.
-    // A backend may compose its reorder map into the shared IdMap and then
-    // consume filters / return results exclusively in storage-id order.
-    virtual Status
-    finalize_id_map(IdMap&, const std::shared_ptr<const void>&) {
-        return Status::success;
-    }
-
-    // Release mappings owned by this payload before replacing it on reload.
-    virtual void
-    release_id_map(IdMap&) {
     }
 
     /**

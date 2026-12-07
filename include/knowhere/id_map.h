@@ -142,8 +142,9 @@ class IdMap {
         mmap_configured_ = true;
     }
 
+    // An owner lets sealed maps borrow immutable ID input for the lifetime of any snapshot.
     void
-    AddFromData(const IdMapData& data) {
+    AddFromData(const IdMapData& data, std::shared_ptr<const void> ids_owner = {}) {
         if (!IsEnabled()) {
             throw std::runtime_error("id map data requires enabled id map storage");
         }
@@ -188,7 +189,11 @@ class IdMap {
                     PublishCounts(old_out_count + data.out_count, old_valid_count + ids.size());
                 } else {
                     valid_bitmap_.Set(bitmap.data(), data.out_count);
-                    in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
+                    if (ids_owner && in_to_out_ids_mmap_file_paths_.empty()) {
+                        in_to_out_ids_.SetView(data.out_ids, data.in_count, std::move(ids_owner));
+                    } else {
+                        in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
+                    }
                     PublishCounts(data.out_count, data.in_count);
                     if (ids.empty()) {
                         return;
@@ -269,37 +274,6 @@ class IdMap {
             default:
                 throw std::runtime_error("unsupported id map data format");
         }
-    }
-
-    void
-    SetSealedIds(IdArray ids, size_t out_count) {
-        // Adopt an immutable storage-id -> public-id array. Backends can share
-        // this allocation (including a loaded view) instead of retaining a
-        // separate reorder map. The caller keeps any borrowed view alive.
-        if (type_ != Type::SEALED || !ids.is_array()) {
-            throw std::runtime_error("replacing id map ids requires sealed storage");
-        }
-        CheckPublicDomain(0, out_count);
-        std::vector<uint8_t> bitmap(BitmapByteSize(out_count), 0);
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const auto id = ids.data()[i];
-            if (id < 0 || static_cast<size_t>(id) >= out_count || PackedBit(bitmap.data(), id)) {
-                throw std::runtime_error("invalid or duplicate public id in sealed id map");
-            }
-            SetPackedBit(bitmap, id);
-        }
-        if (ids.empty()) {
-            out_to_in_ids_.Clear();
-        } else {
-            out_to_in_ids_.Set(ids.data(), ids.size(), out_count);
-        }
-        if (!in_to_out_ids_mmap_file_paths_.empty()) {
-            in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
-        } else {
-            in_to_out_ids_ = std::move(ids);
-        }
-        valid_bitmap_.Set(bitmap.data(), out_count);
-        PublishCounts(out_count, in_to_out_ids_.size());
     }
 
     void

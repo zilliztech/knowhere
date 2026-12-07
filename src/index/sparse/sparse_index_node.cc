@@ -15,7 +15,6 @@
 #include <boost/intrusive/pack_options.hpp>
 #include <cctype>
 #include <cmath>
-#include <cstring>
 #include <exception>
 #include <optional>
 
@@ -44,6 +43,53 @@
 
 namespace knowhere {
 
+// Peek at the encoding_type stored in serialized index data without fully parsing.
+// Returns nullopt if the data is too small or the first section is not POSTING_LISTS.
+//
+// Binary layout:
+//   [0..kInvertedIndexFileHeaderSize) File header
+//   [kInvertedIndexFileHeaderSize..)  nr_sections (uint32_t)
+//   Then section headers.
+//   At section[0].offset: encoding_type (uint32_t)
+static std::optional<sparse::inverted::InvertedIndexEncoding>
+peek_encoding_type_from_index_data(const uint8_t* data, size_t size) {
+    using sparse::inverted::InvertedIndexEncoding;
+    using sparse::inverted::InvertedIndexSectionHeader;
+    using sparse::inverted::InvertedIndexSectionType;
+    using sparse::inverted::kInvertedIndexFileHeaderSize;
+    using sparse::inverted::kInvertedIndexSectionCountSize;
+
+    constexpr size_t kMinHeaderSize =
+        kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize + sizeof(InvertedIndexSectionHeader);
+    if (size < kMinHeaderSize) {
+        return std::nullopt;
+    }
+
+    uint32_t nr_sections = 0;
+    memcpy(&nr_sections, data + kInvertedIndexFileHeaderSize, sizeof(uint32_t));
+    if (nr_sections == 0) {
+        return std::nullopt;
+    }
+
+    InvertedIndexSectionHeader first_section{};
+    memcpy(&first_section, data + kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize,
+           sizeof(InvertedIndexSectionHeader));
+
+    if (first_section.type != InvertedIndexSectionType::POSTING_LISTS) {
+        return std::nullopt;
+    }
+
+    // encoding_type is the first uint32_t at the section's data offset
+    if (first_section.offset > size || sizeof(uint32_t) > size - first_section.offset) {
+        return std::nullopt;
+    }
+
+    uint32_t encoding_type_raw = 0;
+    memcpy(&encoding_type_raw, data + first_section.offset, sizeof(uint32_t));
+
+    return static_cast<InvertedIndexEncoding>(encoding_type_raw);
+}
+
 // Inverted Index impl for sparse vectors.
 //
 // Not overriding RangeSearch, will use the default implementation in IndexNode.
@@ -64,9 +110,9 @@ class SparseInvertedIndexNode : public IndexNode {
 
     Status
     FinalizeIdMap() override {
-        if (index_ != nullptr) {
+        if (auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(index_.get())) {
             std::shared_ptr<const void> payload = binary_ ? std::shared_ptr<const void>(binary_) : mmap_guard_;
-            RETURN_IF_ERROR(index_->finalize_id_map(this->GetIdMap(), payload));
+            RETURN_IF_ERROR(order->finalize_id_map(this->GetIdMap(), payload));
         }
         return IndexNode::FinalizeIdMap();
     }
@@ -207,17 +253,10 @@ class SparseInvertedIndexNode : public IndexNode {
     }
 
     Status
-    ResolveDeserializeConfig(const uint8_t* data, size_t size, SparseInvertedIndexConfig& cfg,
-                             std::optional<sparse::inverted::InvertedIndexEncoding>& encoding) const {
+    ResolveQuantTypeForDeserialize(const uint8_t* data, size_t size, SparseInvertedIndexConfig& cfg) const {
         if (version_use_raw_data()) {
             // The raw-data format has no posting-type header.
             return cfg.ValidateQuantType(nullptr);
-        }
-
-        if (!sparse::inverted::peek_section_prefix(
-                data, size, sparse::inverted::InvertedIndexSectionType::POSTING_LISTS, encoding) ||
-            !encoding) {
-            return Status::invalid_serialized_index_type;
         }
 
         using sparse::inverted::InvertedIndexQuantType;
@@ -488,25 +527,37 @@ class SparseInvertedIndexNode : public IndexNode {
         return Status::success;
     }
 
-    // Kept separate from Deserialize so callers can skip fetching a nullable sidecar.
-    // Full payload validation still happens in Deserialize.
     expected<LoadRequirements>
     InspectLoadRequirements(const BinarySet& binset, std::shared_ptr<Config>) override {
+        using namespace sparse::inverted;
         if (version_use_raw_data()) {
             return LoadRequirements{};
         }
         const auto binary = binset.GetByName(Type());
-        if (binary == nullptr || binary->data == nullptr ||
-            binary->size < static_cast<int64_t>(sparse::inverted::kInvertedIndexFileHeaderSize)) {
+        if (!binary || !binary->data || binary->size < static_cast<int64_t>(first_section_offset(0))) {
             return expected<LoadRequirements>::Err(Status::invalid_binary_set, "missing sparse index header");
         }
-        std::optional<sparse::inverted::SindiDocOrderHeader> order;
-        if (!sparse::inverted::peek_section_prefix(
-                binary->data.get(), binary->size, sparse::inverted::InvertedIndexSectionType::SINDI_DOC_ORDER, order)) {
-            return expected<LoadRequirements>::Err(Status::invalid_serialized_index_type,
-                                                   "invalid sparse index header");
+        MemoryIOReader reader(binary->data.get(), binary->size);
+        uint32_t version, count;
+        reader.read(&version, sizeof(version));
+        reader.seekg(kInvertedIndexFileHeaderSize);
+        reader.read(&count, sizeof(count));
+        if (version != kInvertedIndexFileFormatVersion || count == 0 || first_section_offset(count) > reader.total_) {
+            return expected<LoadRequirements>::Err(Status::invalid_serialized_index_type, "invalid section directory");
         }
-        return LoadRequirements{.needs_external_validity = !order || order->public_row_count == 0};
+        const auto sections = read_section_headers(reader, count);
+        const auto* section = find_section_header(sections, InvertedIndexSectionType::SINDI_DOC_ORDER);
+        if (!section) {
+            return LoadRequirements{};
+        }
+        SindiDocOrderHeader header;
+        if (section->size < sizeof(header) || section->offset < first_section_offset(count) ||
+            section->offset > reader.total_ || section->size > reader.total_ - section->offset) {
+            return expected<LoadRequirements>::Err(Status::invalid_serialized_index_type, "invalid SINDI doc order");
+        }
+        reader.seekg(section->offset);
+        reader.read(&header, sizeof(header));
+        return LoadRequirements{.needs_external_validity = header.public_row_count == 0};
     }
 
     Status
@@ -520,8 +571,16 @@ class SparseInvertedIndexNode : public IndexNode {
             return Status::invalid_binary_set;
         }
 
-        std::optional<sparse::inverted::InvertedIndexEncoding> encoding;
-        RETURN_IF_ERROR(ResolveDeserializeConfig(binary->data.get(), binary->size, cfg, encoding));
+        // Detect encoding_type from the serialized data (only for non-raw-data versions)
+        std::optional<sparse::inverted::InvertedIndexEncoding> encoding = std::nullopt;
+        if (!this->version_use_raw_data()) {
+            encoding = peek_encoding_type_from_index_data(binary->data.get(), binary->size);
+            if (encoding.has_value()) {
+                LOG_KNOWHERE_INFO_ << "Detected encoding_type=" << static_cast<uint32_t>(encoding.value())
+                                   << " from serialized index data";
+            }
+        }
+        RETURN_IF_ERROR(ResolveQuantTypeForDeserialize(binary->data.get(), binary->size, cfg));
 
         // create or recreate index
         if (index_ != nullptr) {
@@ -535,19 +594,34 @@ class SparseInvertedIndexNode : public IndexNode {
             return index_or.error();
         }
 
-        auto candidate = std::move(index_or.value());
+        // Validate the SINDI payload before releasing the current document order.
+        if (!version_use_raw_data() && dynamic_cast<sparse::inverted::SindiDocOrder*>(index_or.value().get())) {
+            auto candidate = std::move(index_or.value());
+            MemoryIOReader packed_reader(binary->data.get(), binary->size);
+
+            const auto status = candidate->deserialize(packed_reader);
+            if (status != Status::success) {
+                return status;
+            }
+
+            ReplaceIndex(std::move(candidate));
+            binary_ = binary;
+
+            return Status::success;
+        }
+
+        ReplaceIndex(std::move(index_or.value()));
+
+        // deserialize index from binary
         MemoryIOReader reader(binary->data.get(), binary->size);
+
         if (this->version_use_raw_data()) {
             LOG_KNOWHERE_INFO_ << "raw data will be used, rebuild index from raw data";
-            RETURN_IF_ERROR(candidate->build_from_raw_data(reader, false, ""));
+            return index_->build_from_raw_data(reader, false, "");
         } else {
-            RETURN_IF_ERROR(candidate->deserialize(reader));
+            binary_ = binary;
+            return index_->deserialize(reader);
         }
-        ReplaceIndex(std::move(candidate));
-        if (!version_use_raw_data()) {
-            binary_ = std::move(binary);
-        }
-        return Status::success;
     }
 
     Status
@@ -570,8 +644,16 @@ class SparseInvertedIndexNode : public IndexNode {
         }
         auto mmap_guard = std::make_shared<MmapGuard>(map_size, filename, mapped_memory);
 
-        std::optional<sparse::inverted::InvertedIndexEncoding> encoding;
-        RETURN_IF_ERROR(ResolveDeserializeConfig(static_cast<const uint8_t*>(mapped_memory), map_size, cfg, encoding));
+        // Detect encoding_type from the mapped data (only for non-raw-data versions)
+        std::optional<sparse::inverted::InvertedIndexEncoding> encoding = std::nullopt;
+        if (!this->version_use_raw_data()) {
+            encoding = peek_encoding_type_from_index_data(reinterpret_cast<const uint8_t*>(mapped_memory), map_size);
+            if (encoding.has_value()) {
+                LOG_KNOWHERE_INFO_ << "Detected encoding_type=" << static_cast<uint32_t>(encoding.value())
+                                   << " from index file " << filename;
+            }
+        }
+        RETURN_IF_ERROR(ResolveQuantTypeForDeserialize(reinterpret_cast<const uint8_t*>(mapped_memory), map_size, cfg));
 
         // create or recreate index
         if (index_ != nullptr) {
@@ -584,17 +666,34 @@ class SparseInvertedIndexNode : public IndexNode {
             return index_or.error();
         }
 
-        auto candidate = std::move(index_or.value());
+        // Validate the SINDI payload before releasing the current document order.
+        if (!version_use_raw_data() && dynamic_cast<sparse::inverted::SindiDocOrder*>(index_or.value().get())) {
+            auto candidate = std::move(index_or.value());
+            MemoryIOReader packed_reader(reinterpret_cast<uint8_t*>(mapped_memory), map_size);
+
+            const auto status = candidate->deserialize(packed_reader);
+            if (status != Status::success) {
+                return status;
+            }
+
+            ReplaceIndex(std::move(candidate));
+            this->mmap_guard_ = std::move(mmap_guard);
+
+            return Status::success;
+        }
+
+        ReplaceIndex(std::move(index_or.value()));
+
+        // deserialize index from mapped memory
         MemoryIOReader map_reader(reinterpret_cast<uint8_t*>(mapped_memory), map_size);
+
         if (this->version_use_raw_data()) {
             auto supplement_target_filename = filename + ".knowhere_sparse_index_supplement";
-            RETURN_IF_ERROR(candidate->build_from_raw_data(map_reader, true, supplement_target_filename));
+            return index_->build_from_raw_data(map_reader, true, supplement_target_filename);
         } else {
-            RETURN_IF_ERROR(candidate->deserialize(map_reader));
+            this->mmap_guard_ = std::move(mmap_guard);
+            return index_->deserialize(map_reader);
         }
-        ReplaceIndex(std::move(candidate));
-        this->mmap_guard_ = std::move(mmap_guard);
-        return Status::success;
     }
 
     static std::unique_ptr<BaseConfig>
@@ -633,8 +732,8 @@ class SparseInvertedIndexNode : public IndexNode {
 
     void
     ReplaceIndex(std::unique_ptr<sparse::inverted::InvertedIndex<value_type>> candidate) {
-        if (index_ != nullptr) {
-            index_->release_id_map(this->GetIdMap());
+        if (auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(index_.get())) {
+            order->release_id_map(this->GetIdMap());
         }
         index_ = std::move(candidate);
         binary_.reset();
@@ -890,7 +989,7 @@ class SparseInvertedIndexNode : public IndexNode {
         if (const auto reorder = cfg.sindi_doc_reorder.value_or("none"); reorder != "none") {
             const bool ip = IsMetricType(cfg.metric_type.value(), metric::IP);
             // IP defaults to SINDI from version 10; BM25 defaults to DAAT_MAXSCORE.
-            if (reorder != "bp_kmeans" || index_version_ < kSindiDocReorderMinVersion ||
+            if (reorder != "bp_kmeans" || index_version_ < 11 ||
                 NormalizeInvertedIndexAlgo(cfg.inverted_index_algo.value_or(ip ? "SINDI" : "DAAT_MAXSCORE")) !=
                     "SINDI") {
                 return expected<std::unique_ptr<sparse::inverted::InvertedIndex<value_type>>>::Err(
@@ -1030,7 +1129,6 @@ class SparseInvertedIndexNode : public IndexNode {
     static constexpr int32_t kBm25AutoU8MinVersion = 11;
     static constexpr int32_t kBlockAdaptiveDefaultMinVersion = 11;
     static constexpr int32_t kSindiMphfSectionMinVersion = 11;
-    static constexpr int32_t kSindiDocReorderMinVersion = 11;
 
     /**
      * @brief Prepare search parameters

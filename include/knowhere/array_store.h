@@ -41,7 +41,8 @@ struct ArrayData {
     explicit ArrayData(size_t size) : size(size), data(std::make_unique<T[]>(size)) {
     }
 
-    ArrayData(const T* view_data, size_t size) : size(size), view_data(view_data) {
+    ArrayData(const T* view, size_t size, std::shared_ptr<const void> owner = {})
+        : size(size), view_data(std::move(owner), view) {
     }
 
     ArrayData(size_t size, const std::string& filepath)
@@ -59,13 +60,13 @@ struct ArrayData {
     const T*
     data_ptr() const {
         if (view_data != nullptr) {
-            return view_data;
+            return view_data.get();
         }
         return mmap_region == nullptr ? data.get() : static_cast<const T*>(mmap_region->data());
     }
 
     size_t size;
-    const T* view_data = nullptr;
+    std::shared_ptr<const T> view_data;
     std::unique_ptr<T[]> data;
     std::shared_ptr<MmapRegion> mmap_region;
 };
@@ -214,13 +215,7 @@ class ArrayStore {
         if (count == 0) {
             return;
         }
-        if (owner) {
-            // Snapshots share the control block and keep the source bytes alive.
-            array_ = std::shared_ptr<ArrayData<T>>(new ArrayData<T>(data, count),
-                                                   [owner = std::move(owner)](ArrayData<T>* view) { delete view; });
-        } else {
-            array_ = std::make_shared<ArrayData<T>>(data, count);
-        }
+        array_ = std::make_shared<ArrayData<T>>(data, count, std::move(owner));
     }
 
     void
