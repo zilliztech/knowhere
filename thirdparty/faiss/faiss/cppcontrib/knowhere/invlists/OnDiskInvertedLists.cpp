@@ -11,6 +11,7 @@
 
 #include <pthread.h>
 
+#include <cerrno>
 #include <unordered_set>
 
 #include <sys/mman.h>
