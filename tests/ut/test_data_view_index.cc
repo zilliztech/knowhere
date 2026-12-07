@@ -9,16 +9,24 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <algorithm>
+#include <atomic>
 #include <numeric>
+#include <utility>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "faiss/impl/AuxIndexStructures.h"
+#include "faiss/utils/distances.h"
+#include "folly/CancellationToken.h"
+#include "folly/ScopeGuard.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/knowhere_check.h"
 #include "knowhere/comp/knowhere_config.h"
+#include "knowhere/context.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/log.h"
 #include "knowhere/object.h"
@@ -183,6 +191,129 @@ TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
             }
         }
     }
+}
+
+TEST_CASE("SCANN_DVR observes cancellation requested during base search", "[dvr_base_search][cancel]") {
+    using namespace knowhere;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+
+    constexpr int64_t dim = 16;
+    const auto data = GenDataSet(128, dim);
+    const auto* vectors = static_cast<const float*>(data->GetTensor());
+    std::atomic<size_t> refine_reads{0};
+    ViewDataOp view = [&](size_t row) {
+        ++refine_reads;
+        return vectors + row * dim;
+    };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_SCANN_DVR, version, Pack(view)).value();
+    const Json config = {{"metric_type", metric::IP}, {"dim", dim}, {"nlist", 2}, {"nprobe", 2}, {"k", 1}};
+    REQUIRE(index.Build(data, config) == Status::success);
+    const auto query = knowhere::GenDataSet(1, dim, vectors);
+    refine_reads = 0;
+    REQUIRE(index.Search(query, config, nullptr).has_value());
+    REQUIRE(refine_reads.load() > 0);
+
+    struct CancelInQuantizer final : faiss::InterruptCallback {
+        folly::CancellationSource source;
+        bool
+        want_interrupt() override {
+            source.requestCancellation();
+            return false;  // Let Faiss finish normally so only the OpContext can cancel the DVR search.
+        }
+    };
+    auto callback = std::make_unique<CancelInQuantizer>();
+    milvus::OpContext context(callback->source.getToken());
+    // The coarse quantizer polls the Faiss callback on its BLAS path, inside the base search worker.
+    auto saved_callback = std::exchange(faiss::InterruptCallback::instance, std::move(callback));
+    const auto saved_threshold = std::exchange(faiss::distance_compute_blas_threshold, 0);
+    auto restore = folly::makeGuard([&] {
+        faiss::distance_compute_blas_threshold = saved_threshold;
+        faiss::InterruptCallback::instance = std::move(saved_callback);
+    });
+
+    refine_reads = 0;
+    expected<DataSetPtr> result;
+    SECTION("public search") {
+        result = index.Search(query, config, nullptr, &context);
+    }
+    SECTION("direct node search") {
+        auto cfg = index.Node()->CreateConfig();
+        REQUIRE(Config::Load(*cfg, config, PARAM_TYPE::SEARCH) == Status::success);
+        result = index.Node()->Search(query, std::move(cfg), nullptr, &context);
+    }
+    REQUIRE(context.cancellation_token.isCancellationRequested());
+    CAPTURE(result.error(), refine_reads.load());
+    REQUIRE(result.error() == Status::cancelled);
+    REQUIRE(refine_reads.load() == 0);
+}
+
+TEST_CASE("DVR cancels while refining dense search candidates", "[dvr_refinement][cancel]") {
+    using namespace knowhere;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+    const auto type = IndexEnum::INDEX_FAISS_SCANN_DVR;
+    constexpr int64_t dim = 16, rows = 1024;
+    std::vector<float> vectors(rows * dim, 1.0f);
+    std::vector<int64_t> ids(rows);
+    std::iota(ids.begin(), ids.end(), 0);
+    for (auto id : ids) {
+        vectors[id * dim] = static_cast<float>(id);
+    }
+
+    enum class OnRead { no_context, keep_running, cancel, throw_cancel };
+    const auto [action, cancel_at] = GENERATE_COPY(table<OnRead, int64_t>({
+        {OnRead::no_context, 0},
+        {OnRead::keep_running, 0},
+        {OnRead::cancel, 1},
+        {OnRead::cancel, rows},
+        {OnRead::throw_cancel, 1},
+    }));
+    const bool by_id = GENERATE(false, true);
+    CAPTURE(type, by_id, action, cancel_at);
+
+    folly::CancellationSource source;
+    milvus::OpContext context(source.getToken());
+    milvus::OpContext* query_context = nullptr;
+    std::atomic<int64_t> reads{0};
+    ViewDataOp view = [&](size_t id) {
+        if (query_context && ++reads == cancel_at) {
+            source.requestCancellation();
+            if (action == OnRead::throw_cancel) {
+                checkCancellation(query_context);
+            }
+        }
+        return vectors.data() + id * dim;
+    };
+    auto index =
+        IndexFactory::Instance().Create<fp32>(type, Version::GetCurrentVersion().VersionNumber(), Pack(view)).value();
+    const Json config = {{"metric_type", metric::L2}, {"dim", dim}, {"nlist", 1}, {"nprobe", 1}, {"k", rows}};
+    REQUIRE(index.Build(knowhere::GenDataSet(rows, dim, vectors.data()), config) == Status::success);
+
+    query_context = action == OnRead::no_context ? nullptr : &context;
+    const auto query = knowhere::GenDataSet(1, dim, vectors.data());
+    const auto result = by_id ? index.CalcDistByIDs(query, nullptr, ids.data(), ids.size(), false, query_context)
+                              : index.Search(query, config, nullptr, query_context);
+    if (cancel_at > 0) {
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error() == Status::cancelled);
+        REQUIRE(reads.load() >= cancel_at);
+        if (cancel_at < rows) {
+            REQUIRE(reads.load() < rows);
+        }
+        return;
+    }
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetRows() == 1);
+    REQUIRE(result.value()->GetDim() == rows);
+    if (!by_id) {
+        REQUIRE(std::equal(ids.begin(), ids.end(), result.value()->GetIds()));
+    }
+    REQUIRE(std::equal(ids.begin(), ids.end(), result.value()->GetDistance(),
+                       [](int64_t id, float distance) { return distance == static_cast<float>(id * id); }));
 }
 
 TEST_CASE("Ensure topk test", "[float metrics]") {
