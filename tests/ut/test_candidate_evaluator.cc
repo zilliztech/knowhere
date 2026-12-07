@@ -125,11 +125,12 @@ class DeferredFakeIndexNode : public PlainFakeIndexNode {
 
     bool
     SupportsFilterStrategy(FilterStrategy strategy) const override {
-        if (strategy == FilterStrategy::Pre) {
-            return true;
-        }
-        return strategy == FilterStrategy::Iterative && GetIdMap().InToOutIds().empty() &&
-               GetIdMap().InToOutIds(IdMap::Domain::EMB_LIST).empty();
+        return strategy == FilterStrategy::Pre || strategy == FilterStrategy::Iterative;
+    }
+
+    void
+    SetEmbListOffset(std::shared_ptr<EmbListOffset> offset) {
+        emb_list_offset_ = std::move(offset);
     }
 
     expected<DataSetPtr>
@@ -234,6 +235,9 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
 
         bv.set_candidate_evaluator(nullptr);
         REQUIRE(bv.is_bitmap());
+        REQUIRE(bv.empty());
+        REQUIRE(bv.num_bits() == 0);
+        REQUIRE(bv.size() == 0);
         REQUIRE(bv.filter_strategy() == FilterStrategy::Pre);
 
         REQUIRE_THROWS_AS(bv.set_candidate_evaluator(&view, FilterStrategy::Pre), std::invalid_argument);
@@ -336,6 +340,17 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
         REQUIRE(obs.calls == 3);
         REQUIRE(obs.bitset_num_bits == 6);
         REQUIRE(obs.bitset_count == 2);  // mandatory_bits={0,2}, both valid in valid_bits
+
+        // EmbList layout is rejected centrally by Index::SupportsFilterStrategy and PrepareBitset
+        auto* deferred_node = dynamic_cast<DeferredFakeIndexNode*>(raw_node);
+        REQUIRE(deferred_node != nullptr);
+        deferred_node->SetEmbListOffset(std::make_shared<EmbListOffset>(std::vector<size_t>{0, 3, 6}));
+        REQUIRE_FALSE(idx.SupportsFilterStrategy(FilterStrategy::Iterative));
+        REQUIRE(idx.SupportsFilterStrategy(FilterStrategy::Pre));
+        auto emb_list_res = idx.Search(query_ds, ok_cfg, mandatory_bv);
+        REQUIRE_FALSE(emb_list_res.has_value());
+        REQUIRE(emb_list_res.error() == Status::not_implemented);
+        deferred_node->SetEmbListOffset(nullptr);
 
         // Un-lowered InToOutIds map causes SupportsFilterStrategy / PrepareBitset to reject with not_implemented
         raw_node->GetIdMap().FinalizeVectorIds();

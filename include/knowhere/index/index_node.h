@@ -332,6 +332,15 @@ class IndexNode : public Object {
         return strategy == FilterStrategy::Pre;
     }
 
+    // Checks base-class row-domain invariants required before a backend can
+    // evaluate segment row offsets directly without EmbList or IdMap relayout.
+    bool
+    CanPrepareDeferredFilter() const {
+        const auto& id_map = GetIdMap();
+        return emb_list_offset_ == nullptr && id_map.InToOutIds().empty() &&
+               id_map.InToOutIds(IdMap::Domain::EMB_LIST).empty();
+    }
+
     // Projects a public-id bitset to the backend id domain.
     virtual expected<PreparedBitset>
     PrepareBitset(BitsetView bitset) const {
@@ -348,9 +357,7 @@ class IndexNode : public Object {
             // 2) CandidateEvaluatorView evaluates segment row offsets directly, so
             //    only native 1:1 row-addressed indexes (without emb_list, id_map
             //    relayout, or id_offset windows) are permitted.
-            if (emb_list_offset_ != nullptr || !id_map.InToOutIds().empty() ||
-                !id_map.InToOutIds(IdMap::Domain::EMB_LIST).empty() || bitset.has_out_ids() ||
-                bitset.id_offset() != 0) {
+            if (!CanPrepareDeferredFilter() || bitset.has_out_ids() || bitset.id_offset() != 0) {
                 return expected<PreparedBitset>::Err(Status::not_implemented,
                                                      "Deferred filter requires native row-level index");
             }

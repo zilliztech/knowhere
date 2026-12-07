@@ -60,6 +60,9 @@ class BitsetView {
         if (evaluator == nullptr) {
             candidate_evaluator_ = nullptr;
             filter_strategy_ = FilterStrategy::Pre;
+            if (num_bits_ == 0) {
+                vector_count_ = 0;
+            }
             return;
         }
         if (!evaluator->valid() || strategy == FilterStrategy::Pre) {

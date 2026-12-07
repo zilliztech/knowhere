@@ -726,7 +726,15 @@ Index<T>::IsIndexRefineEnabled() const noexcept {
 template <typename T>
 inline bool
 Index<T>::SupportsFilterStrategy(FilterStrategy strategy) const noexcept {
-    return GuardedCall([&]() { return this->node != nullptr && this->node->SupportsFilterStrategy(strategy); });
+    return GuardedCall([&]() {
+        if (this->node == nullptr) {
+            return false;
+        }
+        if (strategy != FilterStrategy::Pre && !this->node->CanPrepareDeferredFilter()) {
+            return false;
+        }
+        return this->node->SupportsFilterStrategy(strategy);
+    });
 }
 
 template <typename T>
