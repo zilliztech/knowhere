@@ -16,6 +16,7 @@
 #endif
 
 #include "boost/dynamic_bitset.hpp"
+#include "folly/ScopeGuard.h"
 #include "diskann/aisaq_utils.h"
 #include "diskann/aux_utils.h"
 #include "diskann/cached_io.h"
@@ -484,7 +485,7 @@ namespace diskann {
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build, double sampling_rate,
       double ram_budget, std::string mem_index_path, std::string medoids_file,
-      std::string centroids_file) {
+      std::string centroids_file, const std::function<void()>& check_graph_cancellation) {
     size_t base_num, base_dim;
     uint32_t shard_r = 2*R/3;
     diskann::get_bin_metadata(base_file, base_num, base_dim);
@@ -516,6 +517,7 @@ namespace diskann {
           << full_index_ram / (1024 * 1024 * 1024)
           << " GiBs, so building in one shot";
       diskann::Parameters paras;
+      paras.Set("check_graph_cancellation", check_graph_cancellation);
       paras.Set<unsigned>("L", (unsigned) L);
       paras.Set<unsigned>("R", (unsigned) R);
       paras.Set<unsigned>("C", 750);
@@ -589,6 +591,13 @@ namespace diskann {
       });
     };
     std::vector<folly::Future<folly::Unit>> next_shard;
+    // Prefetch writes into the build directory. Join it before the caller
+    // can remove staging on cancellation or another build failure.
+    auto join_prefetch = folly::makeGuard([&] {
+      for (auto& task : next_shard) {
+        if (task.valid()) task.wait();
+      }
+    });
     if (num_parts > 0) {
       next_shard.emplace_back(extract_shard(0));
     }
@@ -606,6 +615,7 @@ namespace diskann {
           merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
 
       diskann::Parameters paras;
+      paras.Set("check_graph_cancellation", check_graph_cancellation);
       paras.Set<unsigned>("L", L);
       paras.Set<unsigned>("R", shard_r);
       paras.Set<unsigned>("C", 750);
@@ -1761,7 +1771,7 @@ template<typename T>
     auto vamana_index = diskann::build_merged_vamana_index<T>(
         data_file_to_use.c_str(), ip_prepared, diskann::Metric::L2, L, R,
         config.accelerate_build, config.shuffle_build, p_val, indexing_ram_budget, mem_index_path,
-        medoids_path, centroids_path);
+        medoids_path, centroids_path, config.check_graph_cancellation);
     auto graph_e = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> graph_diff = graph_e - graph_s;
     LOG_KNOWHERE_INFO_ << "Training graph cost: " << graph_diff.count() << "s";
@@ -1937,31 +1947,31 @@ template<typename T>
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file, const std::function<void()>&);
   template std::unique_ptr<diskann::Index<float>>
   build_merged_vamana_index<float>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file, const std::function<void()>&);
   template std::unique_ptr<diskann::Index<uint8_t>>
   build_merged_vamana_index<uint8_t>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file, const std::function<void()>&);
   template std::unique_ptr<diskann::Index<knowhere::fp16>>
   build_merged_vamana_index<knowhere::fp16>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file, const std::function<void()>&);
   template std::unique_ptr<diskann::Index<knowhere::bf16>>
   build_merged_vamana_index<knowhere::bf16>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file, const std::function<void()>&);
 
   template void generate_cache_list_from_graph<int8_t>(
       _u64 num_nodes_to_cache, unsigned R, const diskann::Metric compare_metric,

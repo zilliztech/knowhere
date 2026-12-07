@@ -308,6 +308,41 @@ TEST_CASE("Build forwards OpContext to the node", "[build_context]") {
     REQUIRE(node->build_context == context.get());
 }
 
+#ifdef KNOWHERE_WITH_CARDINAL
+TEST_CASE("Task cancellation reaches the synchronous DISKANN interrupt", "[build-cancellation]") {
+    class DiskNode : public BaseFlatIndexNode<fp32> {
+     public:
+        using BaseFlatIndexNode<fp32>::BaseFlatIndexNode;
+
+        std::string
+        Type() const override {
+            return IndexEnum::INDEX_DISKANN;
+        }
+
+        Status
+        BuildAsync(const DataSetPtr, std::shared_ptr<Config>, const Interrupt* interrupt, milvus::OpContext*) override {
+            if (interrupt == nullptr || interrupt->Flag())
+                return Status::internal_error;
+            source.requestCancellation();
+            observed_stop = interrupt->Flag();
+            return result;
+        }
+
+        folly::CancellationSource source;
+        bool observed_stop = false;
+        Status result = Status::timeout;
+    };
+    auto backend = Index<DiskNode>::Create(Version::GetCurrentVersion().VersionNumber(), nullptr);
+    Index<IndexNode> index = backend;
+    auto* node = backend.Node();
+    node->result = GENERATE(Status::timeout, Status::disk_file_error);
+    milvus::OpContext context(node->source.getToken());
+    auto status = index.Build(nullptr, {{meta::DIM, 4}, {meta::METRIC_TYPE, metric::L2}}, true, {}, &context);
+    REQUIRE(node->observed_stop);
+    REQUIRE(status == (node->result == Status::timeout ? Status::cancelled : node->result));
+}
+#endif
+
 TEST_CASE("Build wrappers forward reservations to the build node", "[build_admission][mrl]") {
     const bool mock = GENERATE(false, true);
     const bool mrl = GENERATE(false, true);

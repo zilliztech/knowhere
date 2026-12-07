@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -84,10 +85,10 @@ namespace diskann {
    * parameter cannot be generated successfully, it is set to -1.*/
   template<typename T>
   std::unique_ptr<diskann::Index<T>> build_merged_vamana_index(
-      std::string base_file, diskann::Metric _compareMetric, unsigned L,
+      std::string base_file, bool ip_prepared, diskann::Metric _compareMetric, unsigned L,
       unsigned R, bool accelerate_build, bool shuffle_build, double sampling_rate,
       double ram_budget, std::string mem_index_path, std::string medoids_file,
-      std::string centroids_file);
+      std::string centroids_file, const std::function<void()>& check_graph_cancellation);
 
   template<typename T>
   void generate_cache_list_from_graph(
@@ -130,6 +131,7 @@ namespace diskann {
     uint32_t inline_pq = 0;
     bool rearrange = false;
     int num_entry_points = 0;
+    std::function<void()> check_graph_cancellation{};
   };
 
   template<typename T>

@@ -932,6 +932,12 @@ class IndexNode : public Object {
     virtual Status
     BulidAsyncEmbListIfNeed(const DataSetPtr dataset, std::shared_ptr<Config> cfg, const Interrupt* interrupt = nullptr,
                             milvus::OpContext* op_context = nullptr) {
+        // An ordinary DISKANN node may implement the interrupt-aware BuildAsync
+        // directly. Embedding-list backends retain their own build dispatch.
+        if (interrupt && Type() == IndexEnum::INDEX_DISKANN &&
+            !get_el_metric_type(static_cast<BaseConfig&>(*cfg).metric_type.value()).has_value()) {
+            return BuildAsync(dataset, std::move(cfg), interrupt, op_context);
+        }
         return BuildEmbListIfNeed(dataset, std::move(cfg), true, op_context);
     }
 

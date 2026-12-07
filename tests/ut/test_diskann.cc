@@ -35,6 +35,7 @@
 #include "index/diskann/pq_navigation_config.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/knowhere_check.h"
+#include "knowhere/context.h"
 #include "knowhere/expected.h"
 #include "knowhere/feder/DiskANN.h"
 #include "knowhere/index/index_factory.h"
@@ -2743,6 +2744,38 @@ class RawBuildNavigation final : public diskann::NavigationStore {
     size_t count_ = 0, dimension_ = 0;
 };
 }  // namespace
+
+TEST_CASE("Vamana cancellation unwinds an active CPU graph build", "[diskann][build-cancellation]") {
+    PQNavigationTestDirectory directory("graph_cancel");
+    constexpr size_t rows = 512, dim = 8;
+    auto dataset = GenDataSet(rows, dim, 123);
+    diskann::BuildConfig config;
+    config.data_file_path = (directory.path / "base.bin").string();
+    config.index_file_path = (directory.path / "index").string();
+    // This degree selects the CPU graph builder even in a GPU build.
+    config.max_degree = 16;
+    config.search_list_size = 64;
+    config.index_mem_gb = 1;
+    diskann::save_bin<const float>(config.data_file_path, static_cast<const float*>(dataset->GetTensor()), rows, dim);
+
+    folly::CancellationSource source;
+    milvus::OpContext context(source.getToken());
+    size_t batches = 0;
+    config.check_graph_cancellation = [&] {
+        if (++batches == 3)
+            source.requestCancellation();
+        knowhere::checkCancellation(&context);
+    };
+    RawBuildNavigation navigation(false);
+    REQUIRE_THROWS_AS(diskann::build_disk_index<float>(config, navigation), folly::FutureCancellation);
+    REQUIRE(batches == 3);
+    REQUIRE_FALSE(fs::exists(diskann::get_disk_index_filename(config.index_file_path)));
+
+    config.check_graph_cancellation = {};
+    RawBuildNavigation retry(false);
+    REQUIRE(diskann::build_disk_index<float>(config, retry) == 0);
+    REQUIRE(fs::exists(diskann::get_disk_index_filename(config.index_file_path)));
+}
 
 TEST_CASE("DiskANN build and cache do not require navigation PQ", "[diskann][navigation][navigation-build]") {
     const auto metric = GENERATE(diskann::Metric::L2, diskann::Metric::INNER_PRODUCT, diskann::Metric::COSINE);

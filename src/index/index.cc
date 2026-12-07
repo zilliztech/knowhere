@@ -463,18 +463,34 @@ Index<T>::Build(const DataSetPtr dataset, const Json& json, bool use_knowhere_bu
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Build index", 2);
-        auto res = this->node->BuildEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool, op_context);
+#endif
+        auto build = [&]() -> Status {
+#ifdef KNOWHERE_WITH_CARDINAL
+            // Supply the interrupt accepted by Cardinal's build API. Keep the node call
+            // inline so the reservation and input outlive every build thread.
+            if (op_context && op_context->cancellation_token.canBeCancelled() && use_knowhere_build_pool &&
+                node->Type() == IndexEnum::INDEX_DISKANN) {
+                Interrupt interrupt(std::chrono::seconds::max());
+                folly::CancellationCallback cancel(op_context->cancellation_token, [&] { interrupt.Stop(); });
+                if (interrupt.Flag())
+                    return Status::cancelled;
+                const auto status = node->BulidAsyncEmbListIfNeed(dataset, std::move(cfg), &interrupt, op_context);
+                // With no deadline configured, timeout after Stop denotes a requested interrupt.
+                if (status == Status::timeout && interrupt.Flag())
+                    return Status::cancelled;
+                return status;
+            }
+#endif
+            return node->BuildEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool, op_context);
+        };
+        auto res = build();
         if (res == Status::success) {
             res = this->node->FinalizeIdMap();
         }
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         auto time = rc.ElapseFromBegin("done");
         time *= 0.000001;  // convert to s
         this->node->GetBuildLatencyMetric().Observe(time);
-#else
-        auto res = this->node->BuildEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool, op_context);
-        if (res == Status::success) {
-            res = this->node->FinalizeIdMap();
-        }
 #endif
         return res;
     });

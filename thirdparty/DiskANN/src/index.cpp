@@ -6,6 +6,7 @@
 // CHECK FOR FLOAT, INT8 and UINT8
 
 #include <fcntl.h>
+#include <functional>
 #include <unordered_map>
 #include <set>
 #include <shared_mutex>
@@ -1324,6 +1325,7 @@ namespace diskann {
    */
   template<typename T, typename TagT>
   void Index<T, TagT>::link(Parameters &parameters) {
+    const auto check_cancel = parameters.Get<std::function<void()>>("check_graph_cancellation", {});
     uint32_t num_syncs = (unsigned) DIV_ROUND_UP(_nd + _num_frozen_pts, 8192);
     if (num_syncs < 40)
       num_syncs = 40;
@@ -1443,6 +1445,8 @@ namespace diskann {
         std::shuffle(shuffle_batch_ids.begin(), shuffle_batch_ids.end(), urng);
       }
       for (uint32_t sync_num = 0; sync_num < round_num_syncs; sync_num++) {
+        // The previous batch has joined. It is safe to unwind the graph here.
+        if (check_cancel) check_cancel();
         size_t start_id = (shuffle_build ? shuffle_batch_ids[sync_num] : sync_num) * round_size;
         size_t end_id =
             (std::min)(_nd + _num_frozen_pts, ((shuffle_build ? shuffle_batch_ids[sync_num] : sync_num) + 1) * round_size);
@@ -1599,6 +1603,7 @@ namespace diskann {
       }
     }
 
+    if (check_cancel) check_cancel();
     if (_nd > 0) {
       LOG_KNOWHERE_DEBUG_ << "Starting final cleanup..";
     }
@@ -1631,6 +1636,7 @@ namespace diskann {
       }
     }
     knowhere::WaitAllSuccess(futures);
+    if (check_cancel) check_cancel();
     if (_nd > 0) {
       LOG_KNOWHERE_DEBUG_ << "final cleanup done. Link time: "
                           << ((double) link_timer.elapsed() / (double) 1000000)
