@@ -21,6 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -142,9 +143,27 @@ class IdMap {
         mmap_configured_ = true;
     }
 
-    // An owner lets sealed maps borrow immutable ID input for the lifetime of any snapshot.
     void
-    AddFromData(const IdMapData& data, std::shared_ptr<const void> ids_owner = {}) {
+    AddFromData(const IdMapData& data) {
+        AddFromData(data, nullptr);
+    }
+
+    // The backend persists this storage-to-public permutation. Keep the same array
+    // for search and derive validity without retaining a reverse lookup table.
+    void
+    SetEmbeddedIds(const IdArray& ids, size_t out_count) {
+        SetType(Type::SEALED);
+        AddFromData(IdMapData::FromIds(ids.data(), ids.size(), out_count), &ids);
+    }
+
+    bool
+    HasEmbeddedIds() const {
+        return has_embedded_ids_;
+    }
+
+ private:
+    void
+    AddFromData(const IdMapData& data, const IdArray* embedded_ids) {
         if (!IsEnabled()) {
             throw std::runtime_error("id map data requires enabled id map storage");
         }
@@ -165,7 +184,6 @@ class IdMap {
                 const auto in_id_begin = type_ == Type::GROWING ? old_valid_count : 0;
                 CheckPublicDomain(old_out_count, data.out_count);
 
-                std::vector<int32_t> ids(data.in_count);
                 std::vector<uint8_t> bitmap(BitmapByteSize(data.out_count), 0);
                 for (size_t i = 0; i < data.in_count; ++i) {
                     if (data.out_ids[i] < 0) {
@@ -178,27 +196,35 @@ class IdMap {
                     if (PackedBit(bitmap.data(), local_out_id)) {
                         throw std::runtime_error("id map ids contain duplicate public id");
                     }
-                    ids[i] = static_cast<int32_t>(old_out_count + local_out_id);
                     SetPackedBit(bitmap, local_out_id);
                 }
 
                 if (type_ == Type::GROWING) {
+                    std::vector<int32_t> ids(data.in_count);
+                    for (size_t i = 0; i < ids.size(); ++i) {
+                        ids[i] = static_cast<int32_t>(old_out_count + data.out_ids[i]);
+                    }
                     valid_bitmap_.Append(bitmap.data(), data.out_count);
                     in_to_out_ids_.Append(ids.data(), ids.size());
                     out_to_in_ids_.Append(ids.data(), ids.size(), old_out_count, data.out_count, in_id_begin);
                     PublishCounts(old_out_count + data.out_count, old_valid_count + ids.size());
                 } else {
-                    valid_bitmap_.Set(bitmap.data(), data.out_count);
-                    if (ids_owner && in_to_out_ids_mmap_file_paths_.empty()) {
-                        in_to_out_ids_.SetView(data.out_ids, data.in_count, std::move(ids_owner));
+                    IdArray forward;
+                    if (embedded_ids &&
+                        (in_to_out_ids_mmap_file_paths_.empty() || in_to_out_ids_.data() == embedded_ids->data())) {
+                        forward = *embedded_ids;
                     } else {
-                        in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
+                        forward.Set(data.out_ids, data.in_count, in_to_out_ids_mmap_file_paths_.Next(this));
                     }
+                    if (embedded_ids || data.in_count == 0) {
+                        out_to_in_ids_.Clear();
+                    } else {
+                        out_to_in_ids_.Set(data.out_ids, data.in_count, data.out_count);
+                    }
+                    in_to_out_ids_ = std::move(forward);
+                    valid_bitmap_.Set(bitmap.data(), data.out_count);
+                    has_embedded_ids_ = embedded_ids != nullptr;
                     PublishCounts(data.out_count, data.in_count);
-                    if (ids.empty()) {
-                        return;
-                    }
-                    out_to_in_ids_.Set(ids.data(), ids.size(), data.out_count);
                 }
                 return;
             }
@@ -276,6 +302,21 @@ class IdMap {
         }
     }
 
+ public:
+    std::vector<int32_t>
+    ValidPublicIds() const {
+        const auto out_count = OutCount();
+        std::vector<int32_t> ids;
+        ids.reserve(InCount());
+        CheckPublicDomain(0, out_count);
+        for (size_t out_id = 0; out_id < out_count; ++out_id) {
+            if (PackedBit(valid_bitmap_, out_id)) {
+                ids.push_back(static_cast<int32_t>(out_id));
+            }
+        }
+        return ids;
+    }
+
     void
     FinalizeVectorIds() {
         // Derives vector maps from public-id validity input.
@@ -291,14 +332,7 @@ class IdMap {
             return;
         }
 
-        std::vector<int32_t> ids;
-        ids.reserve(InCount());
-        CheckPublicDomain(0, out_count);
-        for (size_t out_id = 0; out_id < out_count; ++out_id) {
-            if (PackedBit(valid_bitmap_, out_id)) {
-                ids.push_back(static_cast<int32_t>(out_id));
-            }
-        }
+        const auto ids = ValidPublicIds();
         valid_count_.store(ids.size(), std::memory_order_release);
         if (ids.empty()) {
             return;
@@ -340,6 +374,7 @@ class IdMap {
 
     void
     ClearIds() {
+        has_embedded_ids_ = false;
         in_to_out_ids_.Clear();
         out_to_in_ids_.Clear();
     }
@@ -571,8 +606,22 @@ class IdMap {
         // pass storage ids and must not use this helper.
         compact_ids.clear();
         compact_ids.reserve(count);
+        // Scan the embedded order once for a batch and preserve the caller's order and duplicates.
+        std::unordered_map<int64_t, int64_t> requested;
+        if (has_embedded_ids_ && count > 1) {
+            for (size_t i = 0; i < count; ++i) {
+                requested.emplace(out_ids[i], kInvalidId);
+            }
+            const auto* ids = in_to_out_ids_.data();
+            const auto size = in_to_out_ids_.size();
+            for (size_t i = 0; i < size; ++i) {
+                if (auto it = requested.find(ids[i]); it != requested.end()) {
+                    it->second = i;
+                }
+            }
+        }
         for (size_t i = 0; i < count; ++i) {
-            const auto compact_id = MapOutToIn(out_ids[i]);
+            const auto compact_id = requested.empty() ? MapOutToIn(out_ids[i]) : requested.at(out_ids[i]);
             if (compact_id >= 0) {
                 compact_ids.push_back(compact_id);
             }
@@ -665,6 +714,15 @@ class IdMap {
         if (out_count != 0 && static_cast<size_t>(out_id) >= out_count) {
             return kInvalidId;
         }
+        if (has_embedded_ids_) {
+            if (!valid_bitmap_.Test(out_id)) {
+                return kInvalidId;
+            }
+            const auto* first = in_to_out_ids_.data();
+            const auto* end = first + in_to_out_ids_.size();
+            const auto* found = std::find(first, end, out_id);
+            return found == end ? kInvalidId : static_cast<int32_t>(found - first);
+        }
         return out_to_in_ids_.Get(static_cast<int32_t>(out_id));
     }
 
@@ -721,6 +779,7 @@ class IdMap {
         in_to_out_ids_mmap_file_paths_ = std::move(other.in_to_out_ids_mmap_file_paths_);
         in_to_out_ebl_ids_mmap_file_paths_ = std::move(other.in_to_out_ebl_ids_mmap_file_paths_);
         mmap_configured_ = other.mmap_configured_;
+        has_embedded_ids_ = other.has_embedded_ids_;
     }
 
     Type type_ = Type::DISABLED;
@@ -741,6 +800,7 @@ class IdMap {
     MmapFilePathGenerator in_to_out_ids_mmap_file_paths_;
     MmapFilePathGenerator in_to_out_ebl_ids_mmap_file_paths_;
     bool mmap_configured_ = false;
+    bool has_embedded_ids_ = false;
 };
 
 }  // namespace knowhere

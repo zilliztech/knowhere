@@ -179,6 +179,11 @@ class IndexNodeDataMockWrapper : public IndexNode {
     }
 
     Status
+    FinalizeIdMapFromIndex(const IdMapMmapOptions& mmap) override {
+        return index_node_->FinalizeIdMapFromIndex(mmap);
+    }
+
+    Status
     FinalizeIdMap() override {
         return index_node_->FinalizeIdMap();
     }

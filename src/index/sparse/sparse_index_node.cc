@@ -109,6 +109,19 @@ class SparseInvertedIndexNode : public IndexNode {
     }
 
     Status
+    FinalizeIdMapFromIndex(const IdMapMmapOptions& mmap) override {
+        auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(index_.get());
+        if (order && order->stores_public_ids()) {
+            // Only the incoming payload determines the nullable row domain on this load.
+            auto& map = this->GetIdMap();
+            map = IdMap{};
+            map.SetType(IdMap::Type::SEALED);
+            map.ConfigureMmap(mmap);
+        }
+        return FinalizeIdMap();
+    }
+
+    Status
     FinalizeIdMap() override {
         if (auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(index_.get())) {
             std::shared_ptr<const void> payload = binary_ ? std::shared_ptr<const void>(binary_) : mmap_guard_;

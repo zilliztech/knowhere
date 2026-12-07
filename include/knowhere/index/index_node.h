@@ -471,6 +471,12 @@ class IndexNode : public Object {
         return GetIdMap().CompactOutToIn(out_ids, count, compact_ids);
     }
 
+    // A backend with embedded public IDs can restore its own map on a load without a sidecar.
+    virtual Status
+    FinalizeIdMapFromIndex(const IdMapMmapOptions&) {
+        return FinalizeIdMap();
+    }
+
     /**
      * Finalizes derived id maps after backend layout is available.
      *

@@ -50,9 +50,14 @@ class SindiDocOrder {
         return {doc_order_ids_.data(), doc_order_ids_.size()};
     }
 
+    bool
+    stores_public_ids() const {
+        return public_row_count_ != 0;
+    }
+
     Status
     finalize_id_map(IdMap& map, std::shared_ptr<const void> payload) {
-        auto order = doc_order();
+        const auto order = doc_order();
         const auto validity = map.ValidBitmap();
         if (order.empty() || (public_row_count_ == 0 && validity.empty())) {
             return Status::success;
@@ -61,47 +66,42 @@ class SindiDocOrder {
             return public_row_count_ == 0 ? Status::success : Status::invalid_args;
         }
         try {
+            IdArray ids = doc_order_ids_;
             if (public_row_count_ == 0) {
-                map.FinalizeVectorIds();
                 const auto input = map.InToOutIds();
-                if (input.size() != order.size()) {
+                const auto from_bitmap = input.empty() ? map.ValidPublicIds() : std::vector<int32_t>{};
+                const std::span<const int32_t> public_ids =
+                    input.empty() ? std::span<const int32_t>{from_bitmap} : std::span{input.data(), input.size()};
+                if (public_ids.size() != order.size()) {
                     return Status::invalid_args;
                 }
                 auto composed = std::make_shared<std::vector<int32_t>>();
                 composed->reserve(order.size());
                 for (auto id : order) {
-                    composed->push_back(input[id]);
+                    composed->push_back(public_ids[id]);
                 }
-                order = *composed;
-                payload = std::move(composed);
+                ids.SetView(composed->data(), composed->size(), composed);
             } else {
-                const bool installed = !published_validity_.empty();
-                if (installed && validity.data() == published_validity_.data() &&
-                    map.InToOutIds().data() == order.data()) {
-                    return Status::success;
-                }
-                if (!validity.empty() &&
+                if (validity.data() != published_validity_.data() && !validity.empty() &&
                     (map.InCount() != order.size() ||
                      !std::all_of(order.begin(), order.end(), [&](int32_t id) { return validity.Test(id); }))) {
-                    if (installed) {
-                        // ImportValidity staged a conflicting bitmap on the live index.
+                    if (!published_validity_.empty()) {
                         map.AddFromData(IdMapData::FromValidBitmap(published_validity_.data(), public_row_count_));
                         published_validity_ = map.ValidBitmap();
                     }
                     return Status::invalid_args;
                 }
-                if (installed) {
-                    // The current IDs can also be owned by the IdMap or its mmap.
-                    payload.reset();
-                    if (map.InToOutIds().data() == order.data() && map.OutCount() == public_row_count_) {
-                        published_validity_ = validity;
-                        return Status::success;
-                    }
+                if (map.HasEmbeddedIds() && map.InToOutIds().data() == order.data() &&
+                    map.OutCount() == public_row_count_) {
+                    published_validity_ = validity;
+                    return Status::success;
+                }
+                if (published_validity_.empty()) {
+                    ids.SetView(order.data(), order.size(), std::move(payload));
                 }
             }
             const auto out_count = std::max(public_row_count_, map.OutCount());
-            map.SetType(IdMap::Type::SEALED);
-            map.AddFromData(IdMapData::FromIds(order.data(), order.size(), out_count), std::move(payload));
+            map.SetEmbeddedIds(ids, out_count);
             doc_order_ids_ = map.InToOutIds();
             doc_order_span_ = {};
             public_row_count_ = out_count;

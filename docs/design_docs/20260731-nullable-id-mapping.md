@@ -229,9 +229,9 @@ These ids must be translated before crossing back into common `IndexNode` behavi
 
 Composite nodes must apply the selected id-map type to every child that may consume nullable input. The outer node is still the public mapping boundary; child-specific maps are implementation details of that composite node.
 
-For sealed SINDI with BP-kmeans reordering, build composes the storage-to-input permutation with the input-to-public IDs. The index and the nullable `IdMap` share this forward map.
+For sealed SINDI with BP-kmeans reordering, build composes the storage-to-input permutation with the input-to-public IDs. The index and the nullable `IdMap` share this forward map. The embedded IDs supply the runtime validity bitmap. Single public-to-storage lookups scan the forward map, and batched lookups scan it once for the requested IDs.
 
-The file and `SINDI_DOC_ORDER` section both use version 1. The section stores the method, logical public row count (including trailing NULLs), and one `int32_t` ID per storage row. Load restores public IDs directly. A zero logical count denotes a compact permutation that can be combined with external validity.
+The file and `SINDI_DOC_ORDER` section both use version 1. The section stores the method, logical public row count (including trailing NULLs), and one `int32_t` ID per storage row. Load restores public IDs directly. A zero logical count denotes a compact permutation that can be combined with external validity. When the section contains public IDs, `ExportValidity()` skips the external sidecar. Callers can still query or intersect runtime validity. An identity reorder or an all-NULL index retains external validity.
 
 ## 10. Mmap
 
@@ -255,7 +255,7 @@ On load, the owner configures mmap options before restoring nullable input. Fina
 - Empty `valid_bitmap_` means identity/non-nullable mapping.
 - Non-empty `valid_bitmap_` is addressed over `[0, out_count_)`.
 - `valid_count_` is the compact backend count represented by the map.
-- `in_to_out_ids_` and `out_to_in_ids_` must describe the same compact layout.
+- When both directions are materialized, `in_to_out_ids_` and `out_to_in_ids_` describe the same compact layout.
 - `in_to_out_ebl_ids_` maps base-vector ids to public list ids and must not be used as a vector result map.
 - `BitsetView::num_bits()` is public-domain size; `size()` and `count()` are backend-domain counts.
 - Unknown filtered count is `std::nullopt`; known zero filtered count is `0`.
