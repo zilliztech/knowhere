@@ -569,6 +569,10 @@ class IndexNode : public Object {
         if (!out_ids.empty()) {
             prepared.bitset.set_id_offset(0);
             prepared.bitset.set_out_ids(out_ids, out_ids.size());
+            // A mapped public id can lie beyond a short, all-zero bitmap.
+            if (prepared.bitset.num_bits() < id_map.OutCount()) {
+                prepared.bitset.set_require_id_boundary(true);
+            }
         }
     }
 

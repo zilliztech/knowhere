@@ -205,7 +205,7 @@ class ArrayStore {
     }
 
     void
-    SetView(const T* data, size_t count) {
+    SetView(const T* data, size_t count, std::shared_ptr<const void> owner = {}) {
         if (count != 0 && data == nullptr) {
             throw std::runtime_error("array store view data is null");
         }
@@ -214,7 +214,13 @@ class ArrayStore {
         if (count == 0) {
             return;
         }
-        array_ = std::make_shared<ArrayData<T>>(data, count);
+        if (owner) {
+            // Snapshots share the control block and keep the source bytes alive.
+            array_ = std::shared_ptr<ArrayData<T>>(new ArrayData<T>(data, count),
+                                                   [owner = std::move(owner)](ArrayData<T>* view) { delete view; });
+        } else {
+            array_ = std::make_shared<ArrayData<T>>(data, count);
+        }
     }
 
     void

@@ -28,6 +28,7 @@
 #include "io/memory_io.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/expected.h"
+#include "knowhere/id_map.h"
 #include "knowhere/log.h"
 #include "knowhere/operands.h"
 #include "knowhere/prometheus_client.h"
@@ -43,17 +44,6 @@ enum class InvertedIndexAlgo : uint32_t {
     BLOCK_MAX_MAXSCORE = 3,
     BLOCK_MAX_WAND = 4,
     SINDI = 5,
-};
-
-enum class InvertedIndexEncoding : uint32_t {
-    FLAT = 0,
-    BLOCK_STREAMVBYTE = 1,
-    BLOCK_MASKEDVBYTE = 2,
-    FIXED_DOCID_WINDOWS = 3,
-    BLOCK_ADAPTIVE = 4,
-    FIXED_DOCID_WINDOWS_U12_E5M7 = 5,
-    FIXED_DOCID_WINDOWS_U12_U4_LUT = 6,
-    FIXED_DOCID_WINDOWS_U16_U4_LUT = 7,
 };
 
 enum class InvertedIndexPrometheusBuildStats : uint32_t { DATASET_NNZ_STATS = 0, POSTING_LIST_LENGTH_STATS = 1 };
@@ -214,6 +204,19 @@ class InvertedIndex {
     virtual bool
     refinement_enabled() const noexcept {
         return false;
+    }
+
+    // Called once the backend layout and the public nullable map are available.
+    // A backend may compose its reorder map into the shared IdMap and then
+    // consume filters / return results exclusively in storage-id order.
+    virtual Status
+    finalize_id_map(IdMap&, const std::shared_ptr<const void>&) {
+        return Status::success;
+    }
+
+    // Release mappings owned by this payload before replacing it on reload.
+    virtual void
+    release_id_map(IdMap&) {
     }
 
     /**

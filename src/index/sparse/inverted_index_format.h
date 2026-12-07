@@ -18,9 +18,6 @@
 namespace knowhere::sparse::inverted {
 
 inline constexpr uint32_t kInvertedIndexFileFormatVersion = 1;
-// SINDI files that carry a SINDI_DOC_ORDER section use this version, so readers without
-// document-order support reject them instead of returning internal ids.
-inline constexpr uint32_t kInvertedIndexFileFormatVersionDocOrder = 2;
 inline constexpr size_t kInvertedIndexHeaderReservedBytes = 12;
 inline constexpr size_t kInvertedIndexFileHeaderSize = sizeof(uint32_t) * 5 + kInvertedIndexHeaderReservedBytes;
 inline constexpr size_t kInvertedIndexSectionCountSize = sizeof(uint32_t);
@@ -97,6 +94,69 @@ struct InvertedIndexSectionHeader {
     uint64_t offset;
     uint64_t size;
 };
+
+enum class InvertedIndexEncoding : uint32_t {
+    FLAT = 0,
+    BLOCK_STREAMVBYTE = 1,
+    BLOCK_MASKEDVBYTE = 2,
+    FIXED_DOCID_WINDOWS = 3,
+    BLOCK_ADAPTIVE = 4,
+    FIXED_DOCID_WINDOWS_U12_E5M7 = 5,
+    FIXED_DOCID_WINDOWS_U12_U4_LUT = 6,
+    FIXED_DOCID_WINDOWS_U16_U4_LUT = 7,
+};
+
+// Reordered postings require a reader that maps storage IDs through SINDI_DOC_ORDER.
+// Older readers check the whole posting encoding, so they reject either marked layout.
+enum class SindiDocOrder : uint32_t { None = 0, CompactIds = 1u << 30, PublicIds = 1u << 31 };
+inline constexpr uint32_t kSindiDocOrderMask =
+    static_cast<uint32_t>(SindiDocOrder::CompactIds) | static_cast<uint32_t>(SindiDocOrder::PublicIds);
+
+struct InvertedIndexPostingLayout {
+    InvertedIndexEncoding encoding;
+    SindiDocOrder doc_order;
+};
+
+inline std::optional<InvertedIndexPostingLayout>
+peek_posting_layout(const uint8_t* data, size_t size) {
+    constexpr size_t directory = kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize;
+    if (data == nullptr || size < directory) {
+        return std::nullopt;
+    }
+    uint32_t version, count;
+    std::memcpy(&version, data, sizeof(version));
+    std::memcpy(&count, data + kInvertedIndexFileHeaderSize, sizeof(count));
+    if (version != kInvertedIndexFileFormatVersion || count > (size - directory) / sizeof(InvertedIndexSectionHeader)) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        InvertedIndexSectionHeader section;
+        std::memcpy(&section, data + directory + i * sizeof(section), sizeof(section));
+        if (section.type != InvertedIndexSectionType::POSTING_LISTS) {
+            continue;
+        }
+        uint32_t word;
+        if (section.offset < directory + count * sizeof(section) || section.offset > size ||
+            section.size < sizeof(word) || section.size > size - section.offset) {
+            return std::nullopt;
+        }
+        std::memcpy(&word, data + section.offset, sizeof(word));
+        const auto flags = word & kSindiDocOrderMask;
+        if (flags == kSindiDocOrderMask) {
+            return std::nullopt;
+        }
+        const auto order = static_cast<SindiDocOrder>(flags);
+        const auto encoding = static_cast<InvertedIndexEncoding>(word & ~kSindiDocOrderMask);
+        if (order != SindiDocOrder::None && encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS &&
+            encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS_U12_E5M7 &&
+            encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS_U12_U4_LUT &&
+            encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS_U16_U4_LUT) {
+            return std::nullopt;
+        }
+        return InvertedIndexPostingLayout{encoding, order};
+    }
+    return std::nullopt;
+}
 
 inline uint64_t
 first_section_offset(uint32_t nr_sections) {

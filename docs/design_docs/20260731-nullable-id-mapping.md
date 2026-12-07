@@ -140,7 +140,7 @@ Search visibility is still controlled by the caller's published public-id prefix
 
 ### 5.3 Deserialize And File Load
 
-`IdMap` is not serialized as a standalone index payload. The owner of the index restores nullable validity or compact id data around load, and `FinalizeIdMap()` reconstructs the derived maps after backend data and EmbList offsets are available.
+`IdMap` is not serialized as a standalone index payload. Normally, the owner of the index restores nullable validity or compact id data around load, and `FinalizeIdMap()` reconstructs the derived maps after backend data and EmbList offsets are available. A backend that persists its final storage-id -> public-id map can restore it directly; SINDI document reordering follows this model (section 9.1).
 
 This keeps the persisted backend index format focused on backend data. Nullable mapping is derived from the same public validity metadata used for build/add, so binary-set load and file load share the same mapping model.
 
@@ -155,7 +155,7 @@ For vector indexes, finalization derives:
 
 For EmbList indexes, finalization may also derive `in_to_out_ebl_ids_` after `emb_list_offset_` is available. That map is needed only when a base-vector backend evaluates filters in list/document space.
 
-Backend overrides may add one more derived map for backend-local ids. That map must remain inside the backend wrapper.
+Backend overrides may keep a separate backend-local map inside the wrapper, or compose their final storage layout into the shared `IdMap` as SINDI does in section 9.1. Filters and result mapping must agree on which layout the shared map describes.
 
 ## 6. Filtering
 
@@ -228,6 +228,24 @@ Examples:
 These ids must be translated before crossing back into common `IndexNode` behavior. Backend wrappers may install backend-local id -> public id arrays into `BitsetView`, or map local results to compact backend ids before using the common result mapper.
 
 Composite nodes must apply the selected id-map type to every child that may consume nullable input. The outer node is still the public mapping boundary; child-specific maps are implementation details of that composite node.
+
+### 9.1 SINDI Document Reordering
+
+For sealed SINDI with both `sindi_doc_reorder=bp_kmeans` and nullable input, finalization composes the two forward maps:
+
+```text
+reorder[storage_id] = compact_input_id
+nullable[compact_input_id] = public_id
+combined[storage_id] = nullable[reorder[storage_id]]
+```
+
+`IdMap::SetSealedIds()` adopts the combined `IdArray` and rebuilds public validity and reverse lookup. SINDI and `IdMap` share the array; explicit mapping-mmap options still determine the allocation. The backend consumes the prepared filter in storage-id order and returns storage ids. The common result boundary maps them to public ids exactly once. Iterator scores also remain in storage order. This removes one retained `int32_t` forward array and SINDI's per-query bitmap materialization for a nullable filter. Reverse lookup remains adaptive; the savings do not include construction scratch space.
+
+Sealed SINDI writes file format 1 for every row order. Reordering requires Knowhere index version 11 or later. The posting encoding marks which IDs the `SINDI_DOC_ORDER` section contains. Bit 30 identifies compact input IDs. Bit 31 identifies public IDs. Unreordered postings leave both bits clear. Readers that predate reordering reject the marked posting encoding.
+
+The section starts with two `uint32_t` fields, section version 1 and ordering method 1 (BP-kmeans). A compact permutation then stores one `int32_t` input ID per storage row. For public IDs, a `uint64_t` logical row count precedes the ID array and preserves trailing NULL rows. Load validates the IDs and restores the shared map directly, including for mmap. If external validity is also supplied, the sets of valid IDs must match. The longer logical extent preserves any additional trailing NULL rows.
+
+Loading a compact permutation with an external validity bitmap composes the two maps once. Growing SINDI keeps insertion order.
 
 ## 10. Mmap
 
