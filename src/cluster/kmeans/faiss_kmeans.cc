@@ -6,6 +6,8 @@
 #include <folly/ScopeGuard.h>
 #include <omp.h>
 
+#include <deque>
+
 #include "cluster/kmeans/kmeans_config.h"
 #include "common/metric.h"
 #include "faiss/Clustering.h"
@@ -56,9 +58,9 @@ class FaissKmeansClusterNode : public ClusterNode {
     Assign(const DataSet& dataset) override {
         size_t score;
         // The trained centroids are read-only during Assign.
-        // Keep counts per invocation so independent callers can assign concurrently.
-        std::vector<size_t> counts(clustering ? clustering->k : 0);
-        return AssignInternal(dataset, false, score, counts);
+        // Keep per-cluster counts per invocation so independent callers can assign concurrently.
+        std::vector<size_t> out_points_per_cluster;
+        return AssignInternal(dataset, false, score, out_points_per_cluster);
     }
 
     // return centroids, must be called after trained
@@ -87,7 +89,7 @@ class FaissKmeansClusterNode : public ClusterNode {
 
  private:
     expected<DataSetPtr>
-    AssignInternal(const DataSet& dataset, bool balance, size_t& score, std::vector<size_t>& counts);
+    AssignInternal(const DataSet& dataset, bool balance, size_t& score, std::vector<size_t>& out_points_per_cluster);
     std::shared_ptr<faiss::Clustering> clustering;
     std::unique_ptr<faiss::ProgressiveDimIndexFactory> index_factory;
     std::shared_ptr<ThreadPool> search_pool;
@@ -189,7 +191,7 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
 template <typename DataType>
 expected<DataSetPtr>
 FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool balance, size_t& score,
-                                                 std::vector<size_t>& counts) {
+                                                 std::vector<size_t>& out_points_per_cluster) {
     if (!clustering) {
         LOG_KNOWHERE_ERROR_ << "Kmeans not prepared";
         return expected<DataSetPtr>::Err(Status::empty_index, "kmeans not loaded");
@@ -206,7 +208,7 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
     size_t min_points_for_transfer = min_points_per_cluster * 10;
     size_t num_points_assigned_not_optimally = 0;
     std::vector<size_t> location_diff(num_rows, 0);
-    std::fill(counts.begin(), counts.end(), 0);
+    out_points_per_cluster.assign(clustering->k, 0);
     auto p_id = std::make_unique<uint32_t[]>(num_rows);
     std::unique_ptr<faiss::Index> index((*index_factory)(dataset.GetDim()));
     if (!index->is_trained) {
@@ -216,15 +218,22 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
     index->add(clustering->k, clustering->centroids.data());
 
     try {
-        std::vector<folly::Future<folly::Unit>> futs;
         const auto workers = std::max<int64_t>(1, search_pool->size());
-        const auto rows_per_task = num_rows / workers + (num_rows % workers != 0);
-        futs.reserve(std::min(num_rows, workers));
+        std::deque<folly::Future<folly::Unit>> in_flight;
+        folly::exception_wrapper first_error;
+        auto consume_one = [&] {
+            auto fut = std::move(in_flight.front());
+            in_flight.pop_front();
+            auto res = std::move(fut).getTry();
+            if (res.hasException() && !first_error) {
+                first_error = std::move(res.exception());
+            }
+        };
         auto drain = folly::makeGuard([&] {
-            for (auto& future : futs) {
-                if (future.valid()) {
-                    future.wait();
-                }
+            while (!in_flight.empty()) {
+                auto fut = std::move(in_flight.front());
+                in_flight.pop_front();
+                (void)std::move(fut).getTry();
             }
         });
 
@@ -232,21 +241,27 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
         // Keep the direct distance kernel used by single-row search. BLAS can round borderline distances differently.
         const auto batch_rows = std::max<int64_t>(
             1, (static_cast<int64_t>(faiss::distance_compute_blas_threshold) - 1) / std::max<int64_t>(1, dim));
-        for (int64_t begin = 0; begin < num_rows;) {
-            const auto end = begin + std::min(rows_per_task, num_rows - begin);
-            futs.emplace_back(search_pool->push([&, begin, end, dim, batch_rows] {
-                ThreadPool::ScopedSearchOmpSetter setter(1);
-                for (int64_t row = begin; row < end;) {
-                    const auto count = std::min(batch_rows, end - row);
-                    index->search(count, queries + row * dim, probes, dis.data() + row * probes,
-                                  idx.data() + row * probes);
-                    row += count;
+        for (int64_t row = 0; row < num_rows;) {
+            if (in_flight.size() >= static_cast<size_t>(workers)) {
+                consume_one();
+                if (first_error) {
+                    break;
                 }
+            }
+            const auto count = std::min(batch_rows, num_rows - row);
+            in_flight.emplace_back(search_pool->push([&, row, count, dim] {
+                ThreadPool::ScopedSearchOmpSetter setter(1);
+                index->search(count, queries + row * dim, probes, dis.data() + row * probes, idx.data() + row * probes);
             }));
-            begin = end;
+            row += count;
         }
-        WaitAllSuccess(futs);
+        while (!in_flight.empty()) {
+            consume_one();
+        }
         drain.dismiss();
+        if (first_error) {
+            first_error.throw_exception();
+        }
     } catch (const std::exception& e) {
         LOG_KNOWHERE_WARNING_ << "faiss inner error: " << e.what();
         return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
@@ -258,9 +273,9 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
         for (int i = 0; i < num_rows; i++) {
             for (size_t j = 0; j < clustering->k; j++) {
                 faiss::idx_t next_best = idx[i * clustering->k + j];
-                if (counts[next_best] < max_points_per_cluster) {
+                if (out_points_per_cluster[next_best] < max_points_per_cluster) {
                     p_id.get()[i] = next_best;
-                    counts[next_best]++;
+                    out_points_per_cluster[next_best]++;
                     if (j > 0) {
                         location_diff[i] = j;
                         num_points_assigned_not_optimally++;
@@ -273,20 +288,20 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
     } else {
         for (int i = 0; i < num_rows; i++) {
             p_id.get()[i] = idx[i];
-            counts[idx[i]]++;
+            out_points_per_cluster[idx[i]]++;
         }
     }
     size_t min_points = num_rows;
     size_t max_points = 0;
 
     for (size_t i = 0; i < clustering->k; i++) {
-        if (counts[i] < min_points) {
-            min_points = counts[i];
+        if (out_points_per_cluster[i] < min_points) {
+            min_points = out_points_per_cluster[i];
         }
-        if (counts[i] > max_points) {
-            max_points = counts[i];
+        if (out_points_per_cluster[i] > max_points) {
+            max_points = out_points_per_cluster[i];
         }
-        while (balance && counts[i] < min_points_per_cluster) {
+        while (balance && out_points_per_cluster[i] < min_points_per_cluster) {
             size_t best_row = clustering->k + 1;
             int selected_point = -1;
             for (int j = 0; j < num_rows; j++) {
@@ -295,7 +310,7 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
                     faiss::idx_t* row_selections = idx.data() + j * clustering->k;
                     for (size_t l = 1; l < clustering->k; l++) {
                         if (std::cmp_equal(row_selections[l], static_cast<faiss::idx_t>(i)) &&
-                            counts[row_selections[0]] > min_points_for_transfer) {
+                            out_points_per_cluster[row_selections[0]] > min_points_for_transfer) {
                             if (l < best_row) {
                                 best_row = l;
                                 selected_point = j;
@@ -313,8 +328,8 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
             }
             auto old_cluster = p_id.get()[selected_point];
             p_id.get()[selected_point] = i;
-            counts[i]++;
-            counts[old_cluster]--;
+            out_points_per_cluster[i]++;
+            out_points_per_cluster[old_cluster]--;
         }
     }
     LOG_KNOWHERE_INFO_ << "End assign: min points: " << min_points << " max points: " << max_points
