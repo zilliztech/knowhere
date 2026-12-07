@@ -214,12 +214,11 @@ class SparseInvertedIndexNode : public IndexNode {
             return cfg.ValidateQuantType(nullptr);
         }
 
-        const auto layout = sparse::inverted::peek_posting_layout(data, size);
-        if (!layout || (layout->doc_order != sparse::inverted::SindiDocOrder::None &&
-                        index_version_ < kSindiDocReorderMinVersion)) {
+        if (!sparse::inverted::peek_section_prefix(
+                data, size, sparse::inverted::InvertedIndexSectionType::POSTING_LISTS, encoding) ||
+            !encoding) {
             return Status::invalid_serialized_index_type;
         }
-        encoding = layout->encoding;
 
         using sparse::inverted::InvertedIndexQuantType;
         const auto posting_type = sparse::inverted::peek_quant_type_from_index_data(data, size);
@@ -501,12 +500,13 @@ class SparseInvertedIndexNode : public IndexNode {
             binary->size < static_cast<int64_t>(sparse::inverted::kInvertedIndexFileHeaderSize)) {
             return expected<LoadRequirements>::Err(Status::invalid_binary_set, "missing sparse index header");
         }
-        const auto layout = sparse::inverted::peek_posting_layout(binary->data.get(), binary->size);
-        if (!layout) {
-            return expected<LoadRequirements>::Err(Status::invalid_serialized_index_type, "invalid posting layout");
+        std::optional<sparse::inverted::SindiDocOrderHeader> order;
+        if (!sparse::inverted::peek_section_prefix(
+                binary->data.get(), binary->size, sparse::inverted::InvertedIndexSectionType::SINDI_DOC_ORDER, order)) {
+            return expected<LoadRequirements>::Err(Status::invalid_serialized_index_type,
+                                                   "invalid sparse index header");
         }
-        return LoadRequirements{.needs_external_validity =
-                                    layout->doc_order != sparse::inverted::SindiDocOrder::PublicIds};
+        return LoadRequirements{.needs_external_validity = !order || order->public_row_count == 0};
     }
 
     Status

@@ -241,9 +241,9 @@ combined[storage_id] = nullable[reorder[storage_id]]
 
 `IdMap::SetSealedIds()` adopts the combined `IdArray` and rebuilds public validity and reverse lookup. SINDI and `IdMap` share the array; explicit mapping-mmap options still determine the allocation. The backend consumes the prepared filter in storage-id order and returns storage ids. The common result boundary maps them to public ids exactly once. Iterator scores also remain in storage order. This removes one retained `int32_t` forward array and SINDI's per-query bitmap materialization for a nullable filter. Reverse lookup remains adaptive; the savings do not include construction scratch space.
 
-Sealed SINDI writes file format 1 for every row order. Reordering requires Knowhere index version 11 or later. The posting encoding marks which IDs the `SINDI_DOC_ORDER` section contains. Bit 30 identifies compact input IDs. Bit 31 identifies public IDs. Unreordered postings leave both bits clear. Readers that predate reordering reject the marked posting encoding.
+Sealed SINDI writes file format 1. Building a reordered index requires Knowhere index version 11 or later. A reordered index stores one `SINDI_DOC_ORDER` section. Its header contains the section version (1), the BP-kmeans method (1) and a `uint64_t` public row count. One `int32_t` ID per storage row follows the header.
 
-The section starts with two `uint32_t` fields, section version 1 and ordering method 1 (BP-kmeans). A compact permutation then stores one `int32_t` input ID per storage row. For public IDs, a `uint64_t` logical row count precedes the ID array and preserves trailing NULL rows. Load validates the IDs and restores the shared map directly, including for mmap. If external validity is also supplied, the sets of valid IDs must match. The longer logical extent preserves any additional trailing NULL rows.
+A zero public row count identifies a permutation of the input rows. A positive count identifies public IDs and includes trailing NULL rows. Load validates these IDs and restores the shared map directly from the section, including for mmap. If external validity is also supplied, the sets of valid IDs must match. The longer logical extent preserves any additional trailing NULL rows.
 
 Loading a compact permutation with an external validity bitmap composes the two maps once. Growing SINDI keeps insertion order.
 

@@ -93,69 +93,52 @@ struct InvertedIndexSectionHeader {
     InvertedIndexSectionType type;
     uint64_t offset;
     uint64_t size;
+
+    bool
+    fits_in(uint64_t data_begin, uint64_t file_size) const {
+        return offset >= data_begin && offset <= file_size && size <= file_size - offset;
+    }
 };
 
-enum class InvertedIndexEncoding : uint32_t {
-    FLAT = 0,
-    BLOCK_STREAMVBYTE = 1,
-    BLOCK_MASKEDVBYTE = 2,
-    FIXED_DOCID_WINDOWS = 3,
-    BLOCK_ADAPTIVE = 4,
-    FIXED_DOCID_WINDOWS_U12_E5M7 = 5,
-    FIXED_DOCID_WINDOWS_U12_U4_LUT = 6,
-    FIXED_DOCID_WINDOWS_U16_U4_LUT = 7,
+struct SindiDocOrderHeader {
+    uint32_t version = 1;
+    uint32_t method = 1;            // BP-kmeans
+    uint64_t public_row_count = 0;  // Zero for a permutation of the input rows.
 };
+static_assert(sizeof(SindiDocOrderHeader) == 16);
 
-// Reordered postings require a reader that maps storage IDs through SINDI_DOC_ORDER.
-// Older readers check the whole posting encoding, so they reject either marked layout.
-enum class SindiDocOrder : uint32_t { None = 0, CompactIds = 1u << 30, PublicIds = 1u << 31 };
-inline constexpr uint32_t kSindiDocOrderMask =
-    static_cast<uint32_t>(SindiDocOrder::CompactIds) | static_cast<uint32_t>(SindiDocOrder::PublicIds);
-
-struct InvertedIndexPostingLayout {
-    InvertedIndexEncoding encoding;
-    SindiDocOrder doc_order;
-};
-
-inline std::optional<InvertedIndexPostingLayout>
-peek_posting_layout(const uint8_t* data, size_t size) {
+// A missing section leaves the prefix empty. Malformed headers return false.
+template <typename T>
+bool
+peek_section_prefix(const uint8_t* data, size_t size, InvertedIndexSectionType type, std::optional<T>& prefix) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    prefix.reset();
     constexpr size_t directory = kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize;
     if (data == nullptr || size < directory) {
-        return std::nullopt;
+        return false;
     }
     uint32_t version, count;
     std::memcpy(&version, data, sizeof(version));
     std::memcpy(&count, data + kInvertedIndexFileHeaderSize, sizeof(count));
-    if (version != kInvertedIndexFileFormatVersion || count > (size - directory) / sizeof(InvertedIndexSectionHeader)) {
-        return std::nullopt;
+    if (version != kInvertedIndexFileFormatVersion || count == 0 ||
+        count > (size - directory) / sizeof(InvertedIndexSectionHeader)) {
+        return false;
     }
     for (size_t i = 0; i < count; ++i) {
         InvertedIndexSectionHeader section;
         std::memcpy(&section, data + directory + i * sizeof(section), sizeof(section));
-        if (section.type != InvertedIndexSectionType::POSTING_LISTS) {
+        if (section.type != type) {
             continue;
         }
-        uint32_t word;
-        if (section.offset < directory + count * sizeof(section) || section.offset > size ||
-            section.size < sizeof(word) || section.size > size - section.offset) {
-            return std::nullopt;
+        if (!section.fits_in(directory + count * sizeof(section), size) || section.size < sizeof(T)) {
+            return false;
         }
-        std::memcpy(&word, data + section.offset, sizeof(word));
-        const auto flags = word & kSindiDocOrderMask;
-        if (flags == kSindiDocOrderMask) {
-            return std::nullopt;
-        }
-        const auto order = static_cast<SindiDocOrder>(flags);
-        const auto encoding = static_cast<InvertedIndexEncoding>(word & ~kSindiDocOrderMask);
-        if (order != SindiDocOrder::None && encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS &&
-            encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS_U12_E5M7 &&
-            encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS_U12_U4_LUT &&
-            encoding != InvertedIndexEncoding::FIXED_DOCID_WINDOWS_U16_U4_LUT) {
-            return std::nullopt;
-        }
-        return InvertedIndexPostingLayout{encoding, order};
+        T value;
+        std::memcpy(&value, data + section.offset, sizeof(value));
+        prefix = value;
+        return true;
     }
-    return std::nullopt;
+    return true;
 }
 
 inline uint64_t

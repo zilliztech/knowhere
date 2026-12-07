@@ -32,6 +32,7 @@
 namespace {
 
 using knowhere::sparse::inverted::InvertedIndexSectionType;
+using knowhere::sparse::inverted::SindiDocOrderHeader;
 
 constexpr int32_t kVersion = 11;
 
@@ -84,6 +85,11 @@ ReadU32(const knowhere::BinaryPtr& binary, size_t offset = 0) {
     uint32_t word;
     std::memcpy(&word, binary->data.get() + offset, sizeof(word));
     return word;
+}
+
+uint32_t
+PostingEncoding(const knowhere::BinaryPtr& binary) {
+    return ReadU32(binary, FindSection(binary, InvertedIndexSectionType::POSTING_LISTS).value().offset);
 }
 
 // Every nonzero score per query from an index's iterator, keyed by row id.
@@ -262,6 +268,8 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     REQUIRE(ReadU32(base_bs.GetByName(type)) == 1);
     REQUIRE(ReadU32(bs.GetByName(type)) == 1);
     REQUIRE(ReadU32(bs.GetByName(type), order->offset) == 1);
+    REQUIRE(order->size == sizeof(SindiDocOrderHeader) + nb * sizeof(int32_t));
+    REQUIRE(PostingEncoding(base_bs.GetByName(type)) == PostingEncoding(bs.GetByName(type)));
     REQUIRE(base.InspectLoadRequirements(base_bs, build).value().needs_external_validity);
     REQUIRE(idx.InspectLoadRequirements(bs, build).value().needs_external_validity);
 
@@ -383,32 +391,10 @@ TEST_CASE("SINDI doc reorder corrupt order section is rejected", "[sparse][sindi
     REQUIRE(idx.Serialize(bs) == knowhere::Status::success);
     auto binary = bs.GetByName(type);
 
-    knowhere::MemoryIOReader reader(binary->data.get(), binary->size);
-    reader.advance(knowhere::sparse::inverted::kInvertedIndexFileHeaderSize);
-    uint32_t nr_sections = 0;
-    reader.read(&nr_sections, sizeof(uint32_t));
-    const auto headers = knowhere::sparse::inverted::read_section_headers(reader, nr_sections);
-    const auto* order =
-        knowhere::sparse::inverted::find_section_header(headers, InvertedIndexSectionType::SINDI_DOC_ORDER);
-    REQUIRE(order != nullptr);
+    const auto order = FindSection(binary, InvertedIndexSectionType::SINDI_DOC_ORDER).value();
 
     auto loaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
     REQUIRE(loaded.Deserialize(bs, build) == knowhere::Status::success);
-
-    SECTION("unmarked postings with a doc-order section") {
-        const auto posting = FindSection(binary, InvertedIndexSectionType::POSTING_LISTS).value();
-        const auto encoding = ReadU32(binary, posting.offset) & ~knowhere::sparse::inverted::kSindiDocOrderMask;
-        std::memcpy(binary->data.get() + posting.offset, &encoding, sizeof(encoding));
-        REQUIRE(loaded.Deserialize(bs, build) != knowhere::Status::success);
-    }
-
-    SECTION("marked postings require a doc-order section") {
-        const size_t header_offset = knowhere::sparse::inverted::kInvertedIndexFileHeaderSize + sizeof(nr_sections) +
-                                     (order - headers.data()) * sizeof(*order);
-        const uint32_t unknown_type = UINT32_MAX;
-        std::memcpy(binary->data.get() + header_offset, &unknown_type, sizeof(unknown_type));
-        REQUIRE(loaded.Deserialize(bs, build) != knowhere::Status::success);
-    }
 
     SECTION("an unsupported file version") {
         const uint32_t unknown_version = 99;
@@ -417,14 +403,14 @@ TEST_CASE("SINDI doc reorder corrupt order section is rejected", "[sparse][sindi
         REQUIRE(loaded.Deserialize(bs, build) != knowhere::Status::success);
     }
 
-    SECTION("engine version 10 also checks the layout when no reorder option is supplied") {
-        build.erase("sindi_doc_reorder");
-        auto old = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, 10).value();
-        REQUIRE(old.Deserialize(bs, build) == knowhere::Status::invalid_serialized_index_type);
+    SECTION("the public row count must cover the stored rows") {
+        const SindiDocOrderHeader header{.public_row_count = static_cast<uint64_t>(nb - 1)};
+        std::memcpy(binary->data.get() + order.offset, &header, sizeof(header));
+        REQUIRE(loaded.Deserialize(bs, build) == knowhere::Status::invalid_serialized_index_type);
     }
 
     SECTION("an order that is not a permutation") {
-        auto* ids = reinterpret_cast<int32_t*>(binary->data.get() + order->offset + 2 * sizeof(uint32_t));
+        auto* ids = reinterpret_cast<int32_t*>(binary->data.get() + order.offset + sizeof(SindiDocOrderHeader));
         ids[1] = ids[0];
         auto rejected = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
         REQUIRE(rejected.Deserialize(bs, build) != knowhere::Status::success);
@@ -534,7 +520,7 @@ TEST_CASE("SINDI composes nullable public ids with document order", "[sparse][si
     const auto public_order = FindSection(binary.GetByName(type), InvertedIndexSectionType::SINDI_DOC_ORDER);
     REQUIRE(public_order);
     REQUIRE(ReadU32(binary.GetByName(type), public_order->offset) == 1);
-    const auto public_ids_offset = public_order->offset + 2 * sizeof(uint32_t) + sizeof(uint64_t);
+    const auto public_ids_offset = public_order->offset + sizeof(SindiDocOrderHeader);
     REQUIRE_FALSE(index.InspectLoadRequirements(binary, build).value().needs_external_validity);
     auto validity = index.ExportValidity().value().value();
     const knowhere::LoadOptions options{.validity = knowhere::ValidityView{validity.packed_bits.data(),
@@ -584,6 +570,9 @@ TEST_CASE("SINDI composes nullable public ids with document order", "[sparse][si
     };
 
     SECTION("build and reload with or without external validity") {
+        knowhere::BinarySet plain;
+        REQUIRE(base.Serialize(plain) == knowhere::Status::success);
+        REQUIRE(PostingEncoding(plain.GetByName(type)) == PostingEncoding(binary.GetByName(type)));
         check(base, index);
         for (const bool with_validity : {false, true}) {
             auto loaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
