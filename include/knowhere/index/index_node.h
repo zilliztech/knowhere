@@ -367,6 +367,16 @@ class IndexNode : public Object {
         return false;
     }
 
+    virtual bool
+    CanBuildClusterLayout() const {
+        return false;
+    }
+
+    virtual bool
+    HasClusterSearchLayout() const {
+        return false;
+    }
+
     /**
      * @unused Not every index implementation supports this optional metadata path.
      */

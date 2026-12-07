@@ -20,6 +20,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -75,8 +76,14 @@ class IdMapData {
 };
 
 class DataSet : public std::enable_shared_from_this<const DataSet> {
+    struct TypedTensor {
+        const void* data;
+        void (*delete_array)(const void*) noexcept;
+    };
+
  public:
-    using Var = std::variant<const float*, const size_t*, const int64_t*, const void*, int64_t, std::string, std::any>;
+    using Var = std::variant<const float*, const size_t*, const int64_t*, const void*, int64_t, std::string, std::any,
+                             TypedTensor>;
     DataSet() = default;
     void
     SetClusterData(ClusterData clusters) {
@@ -165,6 +172,9 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
                     }
                 }
             }
+            if (auto typed = std::get_if<TypedTensor>(&x.second)) {
+                typed->delete_array(typed->data);
+            }
             {
                 auto any_ptr = std::get_if<6>(&x.second);
                 if (any_ptr != nullptr) {
@@ -243,14 +253,21 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     SetTensor(const void* tensor) {
         std::unique_lock lock(mutex_);
-        this->data_[meta::TENSOR] = Var(std::in_place_index<3>, tensor);
+        SetTensorLocked({tensor, nullptr}, true);
     }
 
     template <typename T>
     void
     SetTensor(std::unique_ptr<T[]>&& tensor) {
         std::unique_lock lock(mutex_);
-        this->data_[meta::TENSOR] = Var(std::in_place_index<3>, tensor.release());
+        if constexpr (std::is_pointer_v<T>) {
+            // Chunk tables follow the raw tensor ownership and replacement contract.
+            SetTensorLocked({tensor.get(), nullptr}, false);
+        } else {
+            SetTensorLocked({tensor.get(), [](const void* data) noexcept { delete[] static_cast<const T*>(data); }},
+                            false);
+        }
+        tensor.release();  // The map operation succeeded and the DataSet now holds the array.
     }
 
     void
@@ -368,8 +385,12 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         std::shared_lock lock(mutex_);
         auto it = this->data_.find(meta::TENSOR);
         if (it != this->data_.end()) {
-            const void* res = *std::get_if<3>(&it->second);
-            return res;
+            if (auto raw = std::get_if<const void*>(&it->second)) {
+                return *raw;
+            }
+            if (auto typed = std::get_if<TypedTensor>(&it->second)) {
+                return typed->data;
+            }
         }
         return nullptr;
     }
@@ -416,6 +437,12 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
             return res;
         }
         return "";
+    }
+
+    bool
+    GetIsOwner() const {
+        std::shared_lock lock(mutex_);
+        return is_owner;
     }
 
     void
@@ -471,12 +498,28 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         return 0;
     }
 
+    bool
+    HasEmbListMetadata() const {
+        std::shared_lock lock(mutex_);
+        return data_.find(meta::EMB_LIST_OFFSET) != data_.end() || data_.find(meta::EMB_LIST_COUNT) != data_.end();
+    }
+
     // deprecated API
     template <typename T>
     void
     Set(const std::string& k, T&& v) {
         std::unique_lock lock(mutex_);
-        data_[k] = Var(std::in_place_type<std::any>, std::forward<T>(v));
+        using Decayed = std::decay_t<T>;
+        const void* incoming_ptr = nullptr;
+        if constexpr (std::is_pointer_v<Decayed> && !std::is_function_v<std::remove_pointer_t<Decayed>>) {
+            incoming_ptr = static_cast<const void*>(v);
+        }
+        Var replacement(std::in_place_type<std::any>, std::forward<T>(v));
+        auto& slot = data_[k];
+        if (auto typed = std::get_if<TypedTensor>(&slot); is_owner && typed && incoming_ptr != typed->data) {
+            typed->delete_array(typed->data);
+        }
+        slot = std::move(replacement);
     }
 
     template <typename T>
@@ -491,6 +534,24 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     }
 
  private:
+    void
+    SetTensorLocked(TypedTensor next, bool from_raw) {
+        auto& slot = data_[meta::TENSOR];
+        if (auto old = std::get_if<TypedTensor>(&slot)) {
+            if (from_raw && is_owner && old->data == next.data) {
+                return;  // Keep the element type when a caller sets the same owned address through the raw overload.
+            }
+            if (is_owner && old->data != next.data) {
+                old->delete_array(old->data);
+            }
+        }
+        if (next.delete_array) {
+            slot.emplace<TypedTensor>(next);
+        } else {
+            slot.emplace<const void*>(next.data);
+        }
+    }
+
     mutable std::shared_mutex mutex_;
     std::map<std::string, Var> data_;
     bool is_owner = true;
