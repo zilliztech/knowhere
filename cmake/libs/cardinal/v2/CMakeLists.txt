@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.26.4 FATAL_ERROR)
 project(knowhere CXX C)
 
-# Use short SHA1 as version
-# currenly checkout a commit for cardinal v2. TODO: need a tag here
-set(CARDINAL_VERSION 50b3e746bb84ea78556eac49dab9454950fac394 )
+# Track the remote branch so checkout uses its latest fetched commit.
+set(CARDINAL_VERSION origin/codex/shared-admission-async-load)
 set(CARDINAL_REPO_URL "https://github.com/zilliztech/cardinal.git")
 
 set(CARDINAL_ROOT  "${KNOWHERE_THRID_ROOT}/cardinalv2")
