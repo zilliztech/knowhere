@@ -229,8 +229,7 @@ class SparseInvertedIndexNode : public IndexNode {
             }
 
             index_ = std::move(candidate.value());
-            binary_.reset();
-            mmap_guard_.reset();
+            backing_.reset();
 
             return Status::success;
         } catch (const std::exception& e) {
@@ -270,8 +269,7 @@ class SparseInvertedIndexNode : public IndexNode {
                 << " index has already been created, Train() will delete the old index and recreate a new one";
         }
         index_ = std::move(index_or.value());
-        binary_.reset();
-        mmap_guard_.reset();
+        backing_.reset();
 
         return Status::success;
     }
@@ -543,11 +541,8 @@ class SparseInvertedIndexNode : public IndexNode {
         const auto* result_id_map = public_ids ? nullptr : this->SearchResultIdMap(id_map);
         try {
             for (int i = 0; i < nq; ++i) {
-                // Heavy computations with `compute_dist_func` will be deferred until the first call to
-                // 'Iterator->Next()'.
-                // The posting spans and their row order must survive a reload before the first Next().
-                auto compute_dist_func = [=, index = index_, binary = binary_,
-                                          mmap = mmap_guard_]() -> std::vector<DistId> {
+                // Keep the postings and their row order alive until the first Next().
+                auto compute_dist_func = [=, index = index_, backing = backing_]() -> std::vector<DistId> {
                     auto queries = static_cast<const sparse::SparseRow<value_type>*>(dataset->GetTensor());
                     std::vector<float> distances = index->get_all_distances(queries[i], bitset, search_params);
                     std::vector<DistId> distances_ids;
@@ -618,97 +613,42 @@ class SparseInvertedIndexNode : public IndexNode {
 
     Status
     Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
-        auto cfg = static_cast<const SparseInvertedIndexConfig&>(*config);
-
-        // get binary data first so we can peek encoding before creating index
-        auto binary = binset.GetByName(Type());
-        if (binary == nullptr) {
-            LOG_KNOWHERE_ERROR_ << "Cannot get binary from BinarySet with name " << Type();
+        const auto binary = binset.GetByName(Type());
+        if (!binary) {
             return Status::invalid_binary_set;
         }
-
-        // Detect encoding_type from the serialized data (only for non-raw-data versions)
-        std::optional<sparse::inverted::InvertedIndexEncoding> encoding = std::nullopt;
-        if (!this->version_use_raw_data()) {
-            encoding = peek_encoding_type_from_index_data(binary->data.get(), binary->size);
-            if (encoding.has_value()) {
-                LOG_KNOWHERE_INFO_ << "Detected encoding_type=" << static_cast<uint32_t>(encoding.value())
-                                   << " from serialized index data";
-            }
-        }
-        RETURN_IF_ERROR(ResolveQuantTypeForDeserialize(binary->data.get(), binary->size, cfg));
-
-        // create or recreate index
-        if (index_ != nullptr) {
-            LOG_KNOWHERE_WARNING_
-                << Type()
-                << " index has already been created, Deserialize() will delete the old index and recreate a new one";
-        }
-        auto index_or = CreateIndex(cfg, false, encoding);
-        if (!index_or.has_value()) {
-            LOG_KNOWHERE_ERROR_ << "Failed to create index from BinarySet with name " << Type();
-            return index_or.error();
-        }
-
         MemoryIOReader reader(binary->data.get(), binary->size);
-        RETURN_IF_ERROR(LoadIndex(std::move(index_or.value()), reader, *config, binary));
-        binary_ = this->version_use_raw_data() ? nullptr : binary;
-        mmap_guard_.reset();
-        return Status::success;
+        return LoadIndex(reader, static_cast<const SparseInvertedIndexConfig&>(*config), binary);
     }
 
     Status
     DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
-        auto cfg = static_cast<const SparseInvertedIndexConfig&>(*config);
-
-        // mmap the file first so we can peek encoding before creating index
-        auto file_reader = knowhere::FileReader(filename);
-        size_t map_size = file_reader.size();
-        int map_flags = MAP_SHARED;
+        const auto& cfg = static_cast<const SparseInvertedIndexConfig&>(*config);
+        FileReader file(filename);
+        const auto size = file.size();
+        int flags = MAP_SHARED;
 #ifdef MAP_POPULATE
-        if (cfg.enable_mmap_pop.has_value() && cfg.enable_mmap_pop.value()) {
-            map_flags |= MAP_POPULATE;
+        if (cfg.enable_mmap_pop.value_or(false)) {
+            flags |= MAP_POPULATE;
         }
 #endif
-        void* mapped_memory = mmap(nullptr, map_size, PROT_READ, map_flags, file_reader.descriptor(), 0);
-        if (mapped_memory == MAP_FAILED) {
+        void* data = mmap(nullptr, size, PROT_READ, flags, file.descriptor(), 0);
+        if (data == MAP_FAILED) {
             LOG_KNOWHERE_ERROR_ << "Failed to mmap file " << filename << ": " << strerror(errno);
             return Status::disk_file_error;
         }
-        auto mmap_guard = std::make_shared<MmapGuard>(map_size, filename, mapped_memory);
-
-        // Detect encoding_type from the mapped data (only for non-raw-data versions)
-        std::optional<sparse::inverted::InvertedIndexEncoding> encoding = std::nullopt;
-        if (!this->version_use_raw_data()) {
-            encoding = peek_encoding_type_from_index_data(reinterpret_cast<const uint8_t*>(mapped_memory), map_size);
-            if (encoding.has_value()) {
-                LOG_KNOWHERE_INFO_ << "Detected encoding_type=" << static_cast<uint32_t>(encoding.value())
-                                   << " from index file " << filename;
+        std::shared_ptr<void> backing(data, [size, filename](void* addr) {
+            if (munmap(addr, size) != 0) {
+                LOG_KNOWHERE_ERROR_ << "Failed to munmap file " << filename << ": " << strerror(errno);
             }
-        }
-        RETURN_IF_ERROR(ResolveQuantTypeForDeserialize(reinterpret_cast<const uint8_t*>(mapped_memory), map_size, cfg));
-
-        // create or recreate index
-        if (index_ != nullptr) {
-            LOG_KNOWHERE_WARNING_ << Type()
-                                  << " index has already been created, DeserializeFromFile() will delete the old index "
-                                     "and recreate a new one";
-        }
-        auto index_or = CreateIndex(cfg, false, encoding);
-        if (!index_or.has_value()) {
-            return index_or.error();
-        }
-
-        MemoryIOReader reader(reinterpret_cast<uint8_t*>(mapped_memory), map_size);
-        RETURN_IF_ERROR(LoadIndex(std::move(index_or.value()), reader, *config, mmap_guard, filename));
-        mmap_guard_ = this->version_use_raw_data() ? nullptr : std::move(mmap_guard);
-        binary_.reset();
-        return Status::success;
+        });
+        MemoryIOReader reader(static_cast<uint8_t*>(data), size);
+        return LoadIndex(reader, cfg, std::move(backing), filename);
     }
 
     static std::unique_ptr<BaseConfig>
     StaticCreateConfig() {
-        return std::make_unique<NativeSparseIndexConfig>();
+        return std::make_unique<SparseInvertedIndexConfig>();
     }
 
     [[nodiscard]] std::unique_ptr<BaseConfig>
@@ -748,32 +688,47 @@ class SparseInvertedIndexNode : public IndexNode {
 
     // Decode and validate the candidate before replacing either half of the active index.
     Status
-    LoadIndex(std::shared_ptr<sparse::inverted::InvertedIndex<value_type>> candidate, MemoryIOReader& reader,
-              const Config& config, std::shared_ptr<const void> backing, const std::string& filename = {}) {
-        if (this->version_use_raw_data()) {
+    LoadIndex(MemoryIOReader& reader, SparseInvertedIndexConfig cfg, std::shared_ptr<const void> backing,
+              const std::string& filename = {}) {
+        const bool raw = this->version_use_raw_data();
+        const auto encoding = raw ? std::nullopt : peek_encoding_type_from_index_data(reader.data(), reader.total_);
+        RETURN_IF_ERROR(ResolveQuantTypeForDeserialize(reader.data(), reader.total_, cfg));
+        auto result = CreateIndex(cfg, false, encoding);
+        if (!result.has_value()) {
+            return result.error();
+        }
+        decltype(index_) candidate = std::move(result.value());
+        if (raw) {
             const auto supplement = filename.empty() ? std::string{} : filename + ".knowhere_sparse_index_supplement";
             RETURN_IF_ERROR(candidate->build_from_raw_data(reader, !filename.empty(), supplement));
         } else {
             RETURN_IF_ERROR(candidate->deserialize(reader));
         }
-        if (const auto* cfg = dynamic_cast<const NativeSparseIndexConfig*>(&config); cfg && cfg->load_id_map) {
-            // A caller can attach an explicit map to an empty handle before its first load.
-            const bool preloaded = !index_ && !cfg->load_id_map->IsEnabled() && this->GetIdMap().HasVectorMap();
-            auto& map = preloaded ? this->GetIdMap() : *cfg->load_id_map;
+
+        if (cfg.load_options) {
+            const auto& options = *cfg.load_options;
+            IdMap incoming;
+            const bool preloaded = !index_ && !options.validity && this->GetIdMap().HasVectorMap();
+            auto& map = preloaded ? this->GetIdMap() : incoming;
+            if (options.validity) {
+                map.SetType(IdMap::Type::SEALED);
+                map.ConfigureMmap({options.mmap.search_ids, options.mmap.retrieval_ids, options.mmap.directory});
+                map.AddFromData(
+                    IdMapData::FromValidBitmap(options.validity->data, options.validity->logical_row_count));
+            }
             if (auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(candidate.get())) {
-                // A file payload is already mapped. An explicitly preattached map may have its own mmap options.
-                if (preloaded && filename.empty() && cfg->load_search_ids_mmap_dir.empty()) {
-                    backing.reset();
-                }
-                RETURN_IF_ERROR(
-                    order->finalize_id_map(map, candidate->nr_rows(), std::move(backing),
-                                           filename.empty() ? cfg->load_search_ids_mmap_dir : std::string{}));
+                const bool mmap_ids = filename.empty() && options.mmap.search_ids;
+                const bool use_preloaded_mmap = preloaded && filename.empty() && !mmap_ids;
+                RETURN_IF_ERROR(order->finalize_id_map(map, candidate->nr_rows(),
+                                                       use_preloaded_mmap ? nullptr : backing,
+                                                       mmap_ids ? options.mmap.directory : std::string{}));
             }
             if (!preloaded) {
-                this->GetIdMap() = std::move(map);
+                this->GetIdMap() = std::move(incoming);
             }
         }
         index_ = std::move(candidate);
+        backing_ = raw ? nullptr : std::move(backing);
         return Status::success;
     }
 
@@ -1334,26 +1289,7 @@ class SparseInvertedIndexNode : public IndexNode {
         return index_version_ >= kBlockAdaptiveDefaultMinVersion ? "block_adaptive" : "block_streamvbyte";
     }
 
-    // used to load index
-    BinaryPtr binary_;
-
-    struct MmapGuard {
-        size_t map_size;
-        std::string filename;
-        void* map_addr;
-
-        MmapGuard(size_t size, const std::string& fname, void* addr) : map_size(size), filename(fname), map_addr(addr) {
-        }
-
-        ~MmapGuard() {
-            if (munmap(map_addr, map_size) != 0) {
-                LOG_KNOWHERE_ERROR_ << "Failed to munmap file " << filename << ": " << strerror(errno);
-            }
-        }
-    };
-
-    std::shared_ptr<MmapGuard> mmap_guard_;
-
+    std::shared_ptr<const void> backing_;
     std::shared_ptr<knowhere::ThreadPool> search_pool_;
     std::shared_ptr<knowhere::ThreadPool> build_pool_;
     const int32_t index_version_;

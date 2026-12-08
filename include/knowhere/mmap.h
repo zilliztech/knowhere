@@ -16,10 +16,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -36,7 +36,7 @@ namespace knowhere {
 class MmapRegion {
  public:
     static std::shared_ptr<MmapRegion>
-    Create(const std::string& filepath, size_t byte_size) {
+    Create(std::string filepath, size_t byte_size) {
         if (filepath.empty()) {
             throw std::runtime_error("mmap region filepath is empty");
         }
@@ -48,7 +48,12 @@ class MmapRegion {
             std::filesystem::create_directories(parent_path);
         }
 
-        const int fd = ::open(filepath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        int fd = ::open(filepath.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 && errno == EEXIST) {
+            // An older mapping can still own this path after a reload.
+            filepath += ".XXXXXX";
+            fd = ::mkstemp(filepath.data());
+        }
         if (fd < 0) {
             throw std::runtime_error(std::string("failed to create mmap region file: ") + std::strerror(errno));
         }
@@ -105,11 +110,6 @@ class MmapFilePathGenerator {
     MmapFilePathGenerator() = default;
 
     explicit MmapFilePathGenerator(std::string prefix) : prefix_(std::move(prefix)) {
-        // A retained array may outlive its IdMap and a later load may reuse the same owner address.
-        if (!prefix_.empty()) {
-            static std::atomic<size_t> next_id{0};
-            prefix_ += "." + std::to_string(next_id.fetch_add(1, std::memory_order_relaxed));
-        }
     }
 
     bool

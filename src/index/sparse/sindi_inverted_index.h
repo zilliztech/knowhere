@@ -72,7 +72,8 @@ class SindiDocOrder {
                 // ImportValidity can replace the bitmap of a live index. Its IDs and logical extent are fixed.
                 map.ClearIds();
                 if (validity.size() != public_row_count_ ||
-                    std::memcmp(validity.data(), published_validity_.data(), (public_row_count_ + 7) / 8) != 0) {
+                    (validity.data() != published_validity_.data() &&
+                     std::memcmp(validity.data(), published_validity_.data(), (public_row_count_ + 7) / 8) != 0)) {
                     map.AddFromData(IdMapData::FromValidBitmap(published_validity_.data(), public_row_count_));
                     published_validity_ = map.ValidBitmap();
                     return Status::invalid_args;
@@ -102,8 +103,8 @@ class SindiDocOrder {
                 if (mmap_dir.empty()) {
                     doc_order_ids_.SetView(order.data(), rows, std::move(backing));
                 } else {
-                    MmapFilePathGenerator paths((std::filesystem::path(mmap_dir) / "in_to_out_ids").string());
-                    doc_order_ids_.Set(order.data(), rows, paths.Next(this));
+                    doc_order_ids_.Set(order.data(), rows,
+                                       (std::filesystem::path(mmap_dir) / "in_to_out_ids.sindi").string());
                 }
                 map.ClearIds();
                 published_validity_ = map.ValidBitmap();

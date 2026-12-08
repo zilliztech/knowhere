@@ -15,6 +15,7 @@
 #include <limits>
 #include <numeric>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -110,21 +111,19 @@ NeedsElementValidity(const LoadOptions& input, const std::string& metric_type) {
 
 Status
 PrepareNullableLoad(IndexNode* node, const LoadOptions& input, BaseConfig* config = nullptr) {
-    // Sparse loaders publish the decoded index and its mapping together, after both validate.
-    auto* sparse = dynamic_cast<NativeSparseIndexConfig*>(config);
-    if (sparse) {
-        sparse->load_id_map = std::make_unique<IdMap>();
-        if (input.mmap.search_ids) {
-            sparse->load_search_ids_mmap_dir = input.mmap.directory;
+    const bool element_validity = config && NeedsElementValidity(input, config->metric_type.value());
+    // Cardinal's tiered config inherits the sparse tuning fields and uses the common validity loader.
+    if (config && typeid(*config) == typeid(SparseInvertedIndexConfig)) {
+        auto& options = static_cast<SparseInvertedIndexConfig&>(*config).load_options;
+        options = input;
+        if (element_validity) {
+            options->validity.reset();
         }
+        return Status::success;
     }
-    if (input.validity && !(config && NeedsElementValidity(input, config->metric_type.value()))) {
-        auto& map = sparse ? *sparse->load_id_map : node->GetIdMap();
-        if (sparse) {
-            map.SetType(IdMap::Type::SEALED);
-        } else {
-            node->SetIdMapType(IdMap::Type::SEALED);
-        }
+    if (input.validity && !element_validity) {
+        auto& map = node->GetIdMap();
+        node->SetIdMapType(IdMap::Type::SEALED);
         map.ConfigureMmap({.enable_in_to_out_ids = input.mmap.search_ids,
                            .enable_out_to_in_ids = input.mmap.retrieval_ids,
                            .mmap_dir_path = input.mmap.directory});
