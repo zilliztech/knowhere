@@ -111,7 +111,7 @@ class SparseInvertedIndexNode : public IndexNode {
     Status
     FinalizeIdMap() override {
         if (auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(index_.get())) {
-            RETURN_IF_ERROR(order->finalize_id_map(this->GetIdMap()));
+            RETURN_IF_ERROR(order->finalize_id_map(this->GetIdMap(), index_->nr_rows()));
         }
         return IndexNode::FinalizeIdMap();
     }
@@ -134,10 +134,22 @@ class SparseInvertedIndexNode : public IndexNode {
     Build(const DataSetPtr dataset, std::shared_ptr<Config> config, bool use_knowhere_build_pool,
           milvus::OpContext* op_context) override {
         const auto& cfg = static_cast<const SparseInvertedIndexConfig&>(*config);
-        if (!IsBm25U4QuantType(cfg.quant_type.value_or(""))) {
-            return IndexNode::Build(dataset, std::move(config), use_knowhere_build_pool, op_context);
+        const bool bitmap_rebuild = index_ && dataset && dataset->HasIdMapData() &&
+                                    this->GetIdMap().type() == IdMap::Type::SEALED &&
+                                    dataset->GetIdMapData().format != IdMapData::Format::IDS;
+        if (IsBm25U4QuantType(cfg.quant_type.value_or(""))) {
+            RETURN_IF_ERROR(BuildCompact(dataset, cfg));
+        } else {
+            RETURN_IF_ERROR(IndexNode::Build(dataset, std::move(config), use_knowhere_build_pool, op_context));
         }
+        if (bitmap_rebuild) {
+            this->GetIdMap().ClearIds();
+        }
+        return Status::success;
+    }
 
+    Status
+    BuildCompact(const DataSetPtr& dataset, const SparseInvertedIndexConfig& cfg) {
         // Sealed compact builds publish only after validation, fitting and packing.
         if (Type() != IndexEnum::INDEX_SPARSE_INVERTED_INDEX || !dataset || !cfg.bm25_k1.has_value() ||
             !cfg.bm25_b.has_value() || !cfg.bm25_avgdl.has_value()) {
@@ -157,7 +169,9 @@ class SparseInvertedIndexNode : public IndexNode {
                 return status;
             }
 
-            ReplaceIndex(std::move(candidate.value()));
+            index_ = std::move(candidate.value());
+            binary_.reset();
+            mmap_guard_.reset();
 
             return Status::success;
         } catch (const std::exception& e) {
@@ -196,7 +210,9 @@ class SparseInvertedIndexNode : public IndexNode {
                 << Type()
                 << " index has already been created, Train() will delete the old index and recreate a new one";
         }
-        ReplaceIndex(std::move(index_or.value()));
+        index_ = std::move(index_or.value());
+        binary_.reset();
+        mmap_guard_.reset();
 
         return Status::success;
     }
@@ -570,37 +586,11 @@ class SparseInvertedIndexNode : public IndexNode {
             return index_or.error();
         }
 
-        // Compact formats load into a candidate so failures preserve the current index.
-        if (IsBm25U4QuantType(cfg.quant_type.value_or("")) || cfg.quant_type.value_or("") == "e5m7") {
-            // yes, process a special case
-            auto candidate = std::move(index_or.value());
-            MemoryIOReader packed_reader(binary->data.get(), binary->size);
-
-            const auto status = candidate->deserialize(packed_reader);
-            if (status != Status::success) {
-                return status;
-            }
-
-            ReplaceIndex(std::move(candidate));
-            binary_ = binary;
-
-            return Status::success;
-        }
-
-        // no, process a regular case
-
-        ReplaceIndex(std::move(index_or.value()));
-
-        // deserialize index from binary
         MemoryIOReader reader(binary->data.get(), binary->size);
-
-        if (this->version_use_raw_data()) {
-            LOG_KNOWHERE_INFO_ << "raw data will be used, rebuild index from raw data";
-            return index_->build_from_raw_data(reader, false, "");
-        } else {
-            binary_ = binary;
-            return index_->deserialize(reader);
-        }
+        RETURN_IF_ERROR(LoadIndex(std::move(index_or.value()), reader, *config));
+        binary_ = this->version_use_raw_data() ? nullptr : binary;
+        mmap_guard_.reset();
+        return Status::success;
     }
 
     Status
@@ -645,42 +635,16 @@ class SparseInvertedIndexNode : public IndexNode {
             return index_or.error();
         }
 
-        // Compact formats load into a candidate so failures preserve the current index.
-        if (IsBm25U4QuantType(cfg.quant_type.value_or("")) || cfg.quant_type.value_or("") == "e5m7") {
-            // yes, process a special case
-            auto candidate = std::move(index_or.value());
-            MemoryIOReader packed_reader(reinterpret_cast<uint8_t*>(mapped_memory), map_size);
-
-            const auto status = candidate->deserialize(packed_reader);
-            if (status != Status::success) {
-                return status;
-            }
-
-            ReplaceIndex(std::move(candidate));
-            this->mmap_guard_ = std::move(mmap_guard);
-
-            return Status::success;
-        }
-
-        // no, process a regular case
-
-        ReplaceIndex(std::move(index_or.value()));
-
-        // deserialize index from mapped memory
-        MemoryIOReader map_reader(reinterpret_cast<uint8_t*>(mapped_memory), map_size);
-
-        if (this->version_use_raw_data()) {
-            auto supplement_target_filename = filename + ".knowhere_sparse_index_supplement";
-            return index_->build_from_raw_data(map_reader, true, supplement_target_filename);
-        } else {
-            this->mmap_guard_ = std::move(mmap_guard);
-            return index_->deserialize(map_reader);
-        }
+        MemoryIOReader reader(reinterpret_cast<uint8_t*>(mapped_memory), map_size);
+        RETURN_IF_ERROR(LoadIndex(std::move(index_or.value()), reader, *config, filename));
+        mmap_guard_ = this->version_use_raw_data() ? nullptr : std::move(mmap_guard);
+        binary_.reset();
+        return Status::success;
     }
 
     static std::unique_ptr<BaseConfig>
     StaticCreateConfig() {
-        return std::make_unique<SparseInvertedIndexConfig>();
+        return std::make_unique<NativeSparseIndexConfig>();
     }
 
     [[nodiscard]] std::unique_ptr<BaseConfig>
@@ -712,14 +676,29 @@ class SparseInvertedIndexNode : public IndexNode {
  protected:
     std::unique_ptr<sparse::inverted::InvertedIndex<value_type>> index_;
 
-    void
-    ReplaceIndex(std::unique_ptr<sparse::inverted::InvertedIndex<value_type>> candidate) {
-        if (auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(index_.get())) {
-            order->release_id_map(this->GetIdMap());
+    // Decode and validate the candidate before replacing either half of the active index.
+    Status
+    LoadIndex(std::unique_ptr<sparse::inverted::InvertedIndex<value_type>> candidate, MemoryIOReader& reader,
+              const Config& config, const std::string& filename = {}) {
+        if (this->version_use_raw_data()) {
+            const auto supplement = filename.empty() ? std::string{} : filename + ".knowhere_sparse_index_supplement";
+            RETURN_IF_ERROR(candidate->build_from_raw_data(reader, !filename.empty(), supplement));
+        } else {
+            RETURN_IF_ERROR(candidate->deserialize(reader));
+        }
+        if (const auto* cfg = dynamic_cast<const NativeSparseIndexConfig*>(&config); cfg && cfg->load_id_map) {
+            // A caller can attach an explicit map to an empty handle before its first load.
+            const bool preloaded = !index_ && !cfg->load_id_map->IsEnabled() && this->GetIdMap().HasVectorMap();
+            auto& map = preloaded ? this->GetIdMap() : *cfg->load_id_map;
+            if (auto* order = dynamic_cast<sparse::inverted::SindiDocOrder*>(candidate.get())) {
+                RETURN_IF_ERROR(order->finalize_id_map(map, candidate->nr_rows()));
+            }
+            if (!preloaded) {
+                this->GetIdMap() = std::move(map);
+            }
         }
         index_ = std::move(candidate);
-        binary_.reset();
-        mmap_guard_.reset();
+        return Status::success;
     }
 
     Status

@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <string>
 
 // Compile-time option: index versions below this threshold use raw data format; others use codec.
@@ -32,6 +33,7 @@
 
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "knowhere/id_map.h"
 
 namespace knowhere {
 
@@ -298,6 +300,11 @@ class SparseInvertedIndexConfig : public BaseConfig {
         return Status::success;
     }
 };  // class SparseInvertedIndexConfig
+
+// Only the native sparse loader publishes its new IdMap together with the decoded index.
+struct NativeSparseIndexConfig final : SparseInvertedIndexConfig {
+    std::unique_ptr<IdMap> load_id_map;
+};
 
 }  // namespace knowhere
 

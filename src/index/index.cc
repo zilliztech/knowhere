@@ -20,6 +20,7 @@
 
 #include "folly/ScopeGuard.h"
 #include "folly/futures/Future.h"
+#include "index/sparse/sparse_index_config.h"
 #include "knowhere/comp/time_recorder.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
@@ -102,11 +103,25 @@ ValidateValidityInput(const LoadOptions& input) {
     return Status::success;
 }
 
+bool
+NeedsElementValidity(const LoadOptions& input, const std::string& metric_type) {
+    return input.embedding_list && input.validity.has_value() && !get_el_metric_type(metric_type).has_value();
+}
+
 Status
-PrepareNullableLoad(IndexNode* node, const LoadOptions& input) {
-    if (input.validity.has_value()) {
-        auto& map = node->GetIdMap();
-        node->SetIdMapType(IdMap::Type::SEALED);
+PrepareNullableLoad(IndexNode* node, const LoadOptions& input, BaseConfig* config = nullptr) {
+    // Sparse loaders publish the decoded index and its mapping together, after both validate.
+    auto* sparse = dynamic_cast<NativeSparseIndexConfig*>(config);
+    if (sparse) {
+        sparse->load_id_map = std::make_unique<IdMap>();
+    }
+    if (input.validity && !(config && NeedsElementValidity(input, config->metric_type.value()))) {
+        auto& map = sparse ? *sparse->load_id_map : node->GetIdMap();
+        if (sparse) {
+            map.SetType(IdMap::Type::SEALED);
+        } else {
+            node->SetIdMapType(IdMap::Type::SEALED);
+        }
         map.ConfigureMmap({.enable_in_to_out_ids = input.mmap.search_ids,
                            .enable_out_to_in_ids = input.mmap.retrieval_ids,
                            .mmap_dir_path = input.mmap.directory});
@@ -114,11 +129,6 @@ PrepareNullableLoad(IndexNode* node, const LoadOptions& input) {
         map.AddFromData(IdMapData::FromValidBitmap(validity.data, validity.logical_row_count));
     }
     return Status::success;
-}
-
-bool
-NeedsElementValidity(const LoadOptions& input, const std::string& metric_type) {
-    return input.embedding_list && input.validity.has_value() && !get_el_metric_type(metric_type).has_value();
 }
 
 Status
@@ -771,9 +781,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        if (!NeedsElementValidity(options, metric_type)) {
-            RETURN_IF_ERROR(PrepareNullableLoad(node, options));
-        }
+        RETURN_IF_ERROR(PrepareNullableLoad(node, options, cfg.get()));
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index", 2);
@@ -815,9 +823,7 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        if (!NeedsElementValidity(options, metric_type)) {
-            RETURN_IF_ERROR(PrepareNullableLoad(node, options));
-        }
+        RETURN_IF_ERROR(PrepareNullableLoad(node, options, cfg.get()));
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index from file", 2);

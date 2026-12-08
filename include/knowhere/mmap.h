@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -104,6 +105,11 @@ class MmapFilePathGenerator {
     MmapFilePathGenerator() = default;
 
     explicit MmapFilePathGenerator(std::string prefix) : prefix_(std::move(prefix)) {
+        // A retained array may outlive its IdMap and a later load may reuse the same owner address.
+        if (!prefix_.empty()) {
+            static std::atomic<size_t> next_id{0};
+            prefix_ += "." + std::to_string(next_id.fetch_add(1, std::memory_order_relaxed));
+        }
     }
 
     bool

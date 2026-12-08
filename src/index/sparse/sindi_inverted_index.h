@@ -51,49 +51,56 @@ class SindiDocOrder {
     }
 
     Status
-    finalize_id_map(IdMap& map) {
+    finalize_id_map(IdMap& map, size_t rows) {
         auto order = doc_order();
         const auto validity = map.ValidBitmap();
-        if (order.empty() || (public_row_count_ == 0 && validity.empty())) {
+        if ((order.empty() && !doc_reorder_) || (public_row_count_ == 0 && !map.IsEnabled()) || rows == 0) {
             return Status::success;
         }
         if (map.type() == IdMap::Type::GROWING) {
             return public_row_count_ == 0 ? Status::success : Status::invalid_args;
         }
         try {
-            std::vector<int32_t> composed;
+            if (!published_validity_.empty()) {
+                // ImportValidity can replace the bitmap of a live index. Its IDs and logical extent are fixed.
+                if (validity.size() != public_row_count_ ||
+                    std::memcmp(validity.data(), published_validity_.data(), (public_row_count_ + 7) / 8) != 0) {
+                    map.AddFromData(IdMapData::FromValidBitmap(published_validity_.data(), public_row_count_));
+                    published_validity_ = map.ValidBitmap();
+                    return Status::invalid_args;
+                }
+                published_validity_ = validity;
+                return Status::success;
+            }
+            if (!validity.empty() && map.InCount() != rows) {
+                return Status::invalid_args;
+            }
             if (public_row_count_ == 0) {
                 map.FinalizeVectorIds();
                 const auto input = map.InToOutIds();
-                if (input.size() != order.size()) {
+                if (input.size() != rows) {
                     return Status::invalid_args;
                 }
-                composed.reserve(order.size());
-                for (auto id : order) {
-                    composed.push_back(input[id]);
-                }
-                order = composed;
-            } else {
-                if (!validity.empty() && validity.data() != published_validity_.data() &&
-                    (map.InCount() != order.size() ||
-                     !std::all_of(order.begin(), order.end(), [&](int32_t id) { return validity.Test(id); }))) {
-                    if (!published_validity_.empty()) {
-                        map.AddFromData(IdMapData::FromValidBitmap(published_validity_.data(), public_row_count_));
-                        published_validity_ = map.ValidBitmap();
+                // An identity BP-kmeans order already has the right map, including nonmonotonic input IDs.
+                if (!order.empty()) {
+                    std::vector<int32_t> composed;
+                    composed.reserve(rows);
+                    for (auto id : order) {
+                        composed.push_back(input[id]);
                     }
+                    map.AddFromData(IdMapData::FromIds(composed.data(), rows, map.OutCount()));
+                }
+                public_row_count_ = map.OutCount();
+            } else {
+                if (map.IsEnabled() &&
+                    (validity.size() != public_row_count_ ||
+                     !std::all_of(order.begin(), order.end(), [&](int32_t id) { return validity.Test(id); }))) {
                     return Status::invalid_args;
                 }
-                if (map.InToOutIds().data() == order.data() && map.OutCount() == public_row_count_) {
-                    published_validity_ = validity;
-                    return Status::success;
-                }
+                map.SetType(IdMap::Type::SEALED);
+                map.AddFromData(IdMapData::FromIds(order.data(), rows, public_row_count_));
             }
-            const auto out_count = std::max(public_row_count_, map.OutCount());
-            map.SetType(IdMap::Type::SEALED);
-            map.AddFromData(IdMapData::FromIds(order.data(), order.size(), out_count));
             doc_order_ids_ = map.InToOutIds();
-            doc_order_span_ = {};
-            public_row_count_ = out_count;
             published_validity_ = map.ValidBitmap();
             return Status::success;
         } catch (const std::exception& e) {
@@ -102,24 +109,17 @@ class SindiDocOrder {
         }
     }
 
-    void
-    release_id_map(IdMap& map) {
-        if (!published_validity_.empty()) {
-            if (map.ValidBitmap().data() == published_validity_.data()) {
-                map = IdMap{};
-            } else if (map.InToOutIds().data() == doc_order_ids_.data()) {
-                // A new sidecar supplies validity for the next index.
-                map.ClearIds();
-            }
-        }
+ protected:
+    // Once the outer IdMap takes over, SINDI returns storage IDs and receives a mapped bitset.
+    [[nodiscard]] std::span<const int32_t>
+    query_doc_order() const noexcept {
+        return published_validity_.empty() ? doc_order() : std::span<const int32_t>{};
     }
 
- protected:
     IdArray doc_order_ids_;
-    // Set while SINDI itself must translate query and result IDs.
-    std::span<const int32_t> doc_order_span_;
     size_t public_row_count_{0};
     BitmapArray published_validity_;
+    bool doc_reorder_{false};
 };
 
 /**
@@ -890,7 +890,6 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         }
         const std::vector<int32_t> ids(order.begin(), order.end());
         doc_order_ids_.Set(ids.data(), ids.size());
-        doc_order_span_ = doc_order();
         return status;
     }
 
@@ -1389,7 +1388,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             refinement_seek_.clear();
             public_row_count_ = 0;
             published_validity_.Clear();
-            doc_order_span_ = {};
+            doc_reorder_ = false;  // The file determines whether stored rows have a document order.
             doc_order_ids_.Clear();
             if (packed_ && !validate_packed_file(reader)) {
                 return Status::invalid_serialized_index_type;
@@ -1727,7 +1726,6 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                                 seen[order[i]] = true;
                             }
                             doc_order_ids_.SetView(order, rows);
-                            doc_order_span_ = doc_order();
                             public_row_count_ = header.public_row_count;
                             reader.advance(sizeof(int32_t) * rows);
                             break;
@@ -1834,10 +1832,10 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
             search_coarse(std::move(q_vec), k, distances, labels, internal_bitset, search_params, use_h2);
         }
 
-        if (!doc_order_span_.empty()) {
+        if (const auto order = query_doc_order(); !order.empty()) {
             for (size_t i = 0; i < k; ++i) {
                 if (labels[i] >= 0) {
-                    labels[i] = doc_order_span_[labels[i]];
+                    labels[i] = order[labels[i]];
                 }
             }
         }
@@ -1847,10 +1845,11 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
     // permutation as its id mapping; other forms are materialized into `storage`.
     BitsetView
     to_internal_bitset(const BitsetView& bitset, std::vector<uint8_t>& storage) const {
-        if (doc_order_span_.empty() || bitset.empty()) {
+        const auto order = query_doc_order();
+        if (order.empty() || bitset.empty()) {
             return bitset;
         }
-        const size_t rows = doc_order_span_.size();
+        const size_t rows = order.size();
         // A bitmap shorter than the index also filters the rows past its end; the id mapping
         // would hide that boundary, so such bitmaps are materialized below.
         if (bitset.is_bitmap() && !bitset.has_out_ids() && bitset.id_offset() == 0 &&
@@ -1862,7 +1861,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         storage.assign((rows + 7) / 8, 0);
         size_t filtered = 0;
         for (size_t i = 0; i < rows; ++i) {
-            if (bitset.test(doc_order_span_[i])) {
+            if (bitset.test(order[i])) {
                 storage[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
                 ++filtered;
             }
@@ -2349,10 +2348,10 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         }
 
         // Scores of a reordered index are computed by internal id; return them by row id.
-        if (!doc_order_span_.empty()) {
+        if (const auto order = query_doc_order(); !order.empty()) {
             std::vector<float> by_row(std::max(distances.size(), public_row_count_), 0.0f);
-            for (size_t i = 0; i < doc_order_span_.size(); ++i) {
-                by_row[doc_order_span_[i]] = distances[i];
+            for (size_t i = 0; i < order.size(); ++i) {
+                by_row[order[i]] = distances[i];
             }
             distances.swap(by_row);
         }
@@ -2977,7 +2976,6 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
     std::vector<float> row_sums_;
     std::span<const float> row_sums_span_;
 
-    bool doc_reorder_{false};
     reorder::BpKmeansOptions doc_reorder_options_;
 
     bool

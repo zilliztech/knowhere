@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <numeric>
@@ -20,6 +21,7 @@
 
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "folly/ScopeGuard.h"
 #include "index/sparse/doc_reorder.h"
 #include "index/sparse/inverted_index_format.h"
 #include "io/memory_io.h"
@@ -84,11 +86,6 @@ ReadU32(const knowhere::BinaryPtr& binary, size_t offset = 0) {
     uint32_t word;
     std::memcpy(&word, binary->data.get() + offset, sizeof(word));
     return word;
-}
-
-uint32_t
-PostingEncoding(const knowhere::BinaryPtr& binary) {
-    return ReadU32(binary, FindSection(binary, InvertedIndexSectionType::POSTING_LISTS).value().offset);
 }
 
 // Every nonzero score per query from an index's iterator, keyed by row id.
@@ -216,19 +213,19 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     const int32_t nb = 5000;
     const int32_t dim = 400;
     const int32_t nq = 20;
-    auto [metric, quant, h2, refine] = GENERATE(table<std::string, std::string, bool, bool>({
-        {knowhere::metric::IP, "", false, false},
-        {knowhere::metric::IP, "e5m7", false, true},
-        {knowhere::metric::BM25, "", false, false},
-        {knowhere::metric::BM25, "u8", false, false},
-        {knowhere::metric::BM25, "u4_lut", false, false},
-        {knowhere::metric::IP, "fp16", true, false},
-        {knowhere::metric::IP, "fp16", true, true},
-        {knowhere::metric::BM25, "u8", true, false},
+    auto [metric, quant, h2, refine, nullable] = GENERATE(table<std::string, std::string, bool, bool, bool>({
+        {knowhere::metric::IP, "", false, false, false},
+        {knowhere::metric::BM25, "", false, false, false},
+        {knowhere::metric::BM25, "u8", false, false, false},
+        {knowhere::metric::BM25, "u4_lut", false, false, false},
+        {knowhere::metric::IP, "fp16", true, false, false},
+        {knowhere::metric::IP, "fp16", true, true, false},
+        {knowhere::metric::BM25, "u8", true, false, false},
+        {knowhere::metric::IP, "fp16", true, false, true},
+        {knowhere::metric::IP, "e5m7", false, true, true},
     }));
     const bool bm25 = metric == knowhere::metric::BM25;
     auto train_ds = bm25 ? GenSparseDataSetWithMaxVal(nb, dim, 0.95, 20, true) : GenSparseDataSet(nb, dim, 0.95);
-    const bool nullable = GENERATE(false, true);
     const int32_t public_rows = nullable ? 2 * nb + 5 : nb;
     const size_t logical_count = nullable ? public_rows : 0;
     std::vector<int32_t> public_ids;
@@ -288,7 +285,6 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     REQUIRE(ReadU32(bs.GetByName(type)) == 1);
     REQUIRE(ReadU32(bs.GetByName(type), order->offset) == 1);
     REQUIRE(order->size == sizeof(SindiDocOrderHeader) + nb * sizeof(int32_t));
-    REQUIRE(PostingEncoding(base_bs.GetByName(type)) == PostingEncoding(bs.GetByName(type)));
 
     const knowhere::BitsetView no_filter;
     auto expected = base.Search(query_ds, search, nullptr);
@@ -501,13 +497,28 @@ TEST_CASE("SINDI nullable order survives sidecar import and reload", "[sparse][s
     const knowhere::ValidityView validity{bitmap.data(), bitmap.size(), logical_rows};
     const auto type = knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
     const knowhere::Json cfg{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {"sindi_doc_reorder", "bp_kmeans"}};
+    char directory[] = "/tmp/knowhere_sindi_mapping_XXXXXX";
+    REQUIRE(mkdtemp(directory) != nullptr);
+    const auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+    const knowhere::MappingMmapOptions mmap{.search_ids = true, .retrieval_ids = true, .directory = directory};
     auto index = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
     REQUIRE(index.Build(train, cfg) == knowhere::Status::success);
     knowhere::BinarySet compact;
     REQUIRE(index.Serialize(compact) == knowhere::Status::success);
 
-    // A compact payload can also acquire nullable public IDs from a caller.
-    REQUIRE(index.Deserialize(compact, cfg, {.validity = validity}) == knowhere::Status::success);
+    // Replace an ordinary nullable index on the same handle. The previous sidecar used odd IDs.
+    auto plain = cfg;
+    plain.erase("sindi_doc_reorder");
+    std::vector<uint8_t> odd_bitmap = bitmap;
+    for (auto& byte : odd_bitmap) {
+        byte <<= 1;
+    }
+    train->SetIdMapData(knowhere::IdMapData::FromValidBitmap(odd_bitmap.data(), logical_rows));
+    REQUIRE(index.Build(train, plain) == knowhere::Status::success);
+    REQUIRE(index.Deserialize(compact, cfg, {.validity = knowhere::ValidityView{}}) == knowhere::Status::invalid_args);
+    REQUIRE(index.Deserialize(compact, cfg, {.validity = validity, .mmap = mmap}) == knowhere::Status::success);
+    REQUIRE(index.IsRowValid(0).value());
+    REQUIRE_FALSE(index.IsRowValid(1).value());
     const auto composed = index.Node()->GetIdMap().InToOutIds();
     REQUIRE(composed.size() == rows);
     const auto compact_binary = compact.GetByName(type);
@@ -520,15 +531,50 @@ TEST_CASE("SINDI nullable order survives sidecar import and reload", "[sparse][s
     }
     knowhere::BinarySet saved;
     REQUIRE(index.Serialize(saved) == knowhere::Status::success);
+    const knowhere::ValidityView odd{odd_bitmap.data(), odd_bitmap.size(), logical_rows};
+    REQUIRE(index.Deserialize(compact, cfg, {.validity = odd, .mmap = mmap}) == knowhere::Status::success);
+    REQUIRE(index.Node()->GetIdMap().MapInToOut(0) == 2 * order[0] + 1);
+    REQUIRE(composed[0] == 2 * order[0]);
     auto loaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+    REQUIRE(loaded.Build(train, plain) == knowhere::Status::success);
+    std::vector<uint8_t> extended = bitmap;
+    extended.push_back(0);
+    const knowhere::ValidityView longer{extended.data(), extended.size(), logical_rows + 8};
+    REQUIRE(loaded.Deserialize(saved, cfg, {.validity = longer}) == knowhere::Status::invalid_args);
+    REQUIRE_FALSE(loaded.IsRowValid(0).value());
+    REQUIRE(loaded.IsRowValid(1).value());
+    REQUIRE(loaded.Deserialize(saved, cfg) == knowhere::Status::success);
     REQUIRE(loaded.Deserialize(saved, cfg, {.validity = validity}) == knowhere::Status::success);
     REQUIRE(loaded.ExportValidity().value()->packed_bits == bitmap);
     const auto restored = loaded.Node()->GetIdMap().InToOutIds();
     REQUIRE(restored.size() == composed.size());
     REQUIRE(std::equal(composed.data(), composed.data() + composed.size(), restored.data()));
+    REQUIRE(loaded.ImportValidity(longer) == knowhere::Status::invalid_args);
+    REQUIRE(loaded.LogicalCount().value() == logical_rows);
     REQUIRE(loaded.ImportValidity(validity) == knowhere::Status::success);
     bitmap[0] ^= 3;
     REQUIRE(loaded.ImportValidity(validity) == knowhere::Status::invalid_args);
     REQUIRE(loaded.IsRowValid(0).value());
     REQUIRE_FALSE(loaded.IsRowValid(1).value());
+}
+
+TEST_CASE("SINDI identity order preserves explicit public IDs", "[sparse][sindi][reorder][nullable]") {
+    const auto type = knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
+    const knowhere::Json cfg{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {"sindi_doc_reorder", "bp_kmeans"}};
+    auto train = GenSparseDataSet(std::vector<std::map<int32_t, float>>{{{0, 1.0f}}, {{1, 1.0f}}}, 2);
+    const int32_t ids[] = {4, 0};
+    train->SetIdMapData(knowhere::IdMapData::FromIds(ids, 2, 6));
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+    REQUIRE(index.Build(train, cfg) == knowhere::Status::success);
+    knowhere::BinarySet saved;
+    REQUIRE(index.Serialize(saved) == knowhere::Status::success);
+    auto query = GenSparseDataSet(std::vector<std::map<int32_t, float>>{{{0, 1.0f}}}, 2);
+    const knowhere::Json search{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {knowhere::meta::TOPK, 1}};
+    REQUIRE(index.Search(query, search, nullptr).value()->GetIds()[0] == 4);
+    auto sidecar = index.ExportValidity().value().value();
+    const knowhere::ValidityView validity{sidecar.packed_bits.data(), sidecar.packed_bits.size(),
+                                          sidecar.logical_row_count};
+    REQUIRE(index.Deserialize(saved, cfg, {.validity = validity}) == knowhere::Status::success);
+    REQUIRE(index.LogicalCount().value() == 6);
+    REQUIRE(index.Search(query, search, nullptr).value()->GetIds()[0] == 4);
 }

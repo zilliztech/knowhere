@@ -229,7 +229,7 @@ These ids must be translated before crossing back into common `IndexNode` behavi
 
 Composite nodes must apply the selected id-map type to every child that may consume nullable input. The outer node is still the public mapping boundary; child-specific maps are implementation details of that composite node.
 
-Sealed SINDI composes the BP-kmeans storage-to-input permutation with the input-to-public IDs during build. Its version 1 `SINDI_DOC_ORDER` section stores the public row count (including trailing NULL rows) and one ID per storage row. A zero public row count denotes a compact permutation. On load, SINDI passes the stored public IDs to the existing sealed `IdMap`, which provides forward lookup, reverse lookup, and validity. Nullable callers use the usual external validity bitmap.
+Sealed SINDI composes the BP-kmeans storage-to-input permutation with the input-to-public IDs during build. Its version 1 `SINDI_DOC_ORDER` section stores the public row count (including trailing NULL rows) and one ID per storage row. A zero public row count denotes a compact permutation. On load, SINDI passes the stored public IDs to the existing sealed `IdMap`, which provides forward lookup, reverse lookup, and validity. The stored IDs also preserve an explicit input order when BP-kmeans returns the identity permutation. An external validity bitmap must match both the valid rows and the stored public row count.
 
 ## 10. Mmap
 
