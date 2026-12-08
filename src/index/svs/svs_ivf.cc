@@ -210,7 +210,7 @@ class SvsIvfIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context = nullptr) override {
         auto binary = binset.GetByNames({Type()});
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Invalid binary set.";

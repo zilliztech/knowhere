@@ -96,7 +96,7 @@ class NullableFakeIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet&, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet&, std::shared_ptr<Config>, milvus::OpContext* op_context = nullptr) override {
         ++loads;
         if (throw_on_load) {
             throw std::bad_alloc();

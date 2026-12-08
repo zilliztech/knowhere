@@ -129,7 +129,8 @@ class NullableWrapperFakeIndexNode : public knowhere::IndexNode {
     }
 
     Status
-    Deserialize(const knowhere::BinarySet& binset, std::shared_ptr<knowhere::Config> config) override {
+    Deserialize(const knowhere::BinarySet& binset, std::shared_ptr<knowhere::Config> config,
+                milvus::OpContext* op_context = nullptr) override {
         return Status::success;
     }
 
@@ -274,7 +275,8 @@ class CapturingBitsetFakeIndexNode : public knowhere::IndexNode {
     }
 
     Status
-    Deserialize(const knowhere::BinarySet& binset, std::shared_ptr<knowhere::Config> config) override {
+    Deserialize(const knowhere::BinarySet& binset, std::shared_ptr<knowhere::Config> config,
+                milvus::OpContext* op_context = nullptr) override {
         return Status::success;
     }
 

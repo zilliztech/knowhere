@@ -775,7 +775,8 @@ Index<T>::InspectLoadRequirements(const BinarySet& binset, const Json& json) noe
 
 template <typename T>
 inline Status
-Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options) noexcept {
+Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options,
+                      milvus::OpContext* op_context) noexcept {
     return GuardedCall([&]() -> Status {
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
@@ -800,7 +801,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index", 2);
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg));
+        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), op_context);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
@@ -808,7 +809,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
         time *= 0.001;  // convert to ms
         this->node->GetLoadLatencyMetric().Observe(time);
 #else
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg));
+        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), op_context);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }

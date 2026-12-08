@@ -604,7 +604,8 @@ IndexNode::SerializeEmbList(BinarySet& binset) const {
 }
 
 Status
-IndexNode::DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_ptr<Config> config) {
+IndexNode::DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_ptr<Config> config,
+                                           milvus::OpContext* op_context) {
     auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
 
     auto metric_info_or = ParseEmbListMetric(cfg);
@@ -614,7 +615,7 @@ IndexNode::DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_
     el_metric_type_ = metric_info_or.value().el_metric_type;
 
     cfg.metric_type = metric_info_or.value().sub_metric_type;
-    RETURN_IF_ERROR(Deserialize(binset, config));
+    RETURN_IF_ERROR(Deserialize(binset, config, op_context));
 
     try {
         auto meta_bin = binset.GetByName(meta::EMB_LIST_META);

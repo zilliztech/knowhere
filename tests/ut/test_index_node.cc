@@ -106,7 +106,9 @@ class BaseFlatIndexNode : public IndexNode {
     }
 
     virtual Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config,
+                milvus::OpContext* op_context = nullptr) override {
+        load_context = op_context;
         LOG_KNOWHERE_INFO_ << "BaseFlatIndexNode::Deserialize()";
         return Status::success;
     }
@@ -150,6 +152,7 @@ class BaseFlatIndexNode : public IndexNode {
     }
 
     milvus::OpContext* build_context = nullptr;
+    milvus::OpContext* load_context = nullptr;
     DataSetPtr build_dataset;
     std::shared_ptr<Config> build_config;
 };
@@ -466,4 +469,36 @@ TEST_CASE("Test index node") {
         REQUIRE(index.Type() == INDEX_BASE_FLAT);
     }
 #pragma GCC diagnostic pop
+}
+
+TEST_CASE("Deserialize forwards OpContext through index wrappers", "[load_context]") {
+    const std::string route = GENERATE("direct", "data-mock", "thread-pool", "mrl");
+    CAPTURE(route);
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    BaseFlatIndexNode<fp32>* node = nullptr;
+    auto index = [&]() -> Index<IndexNode> {
+        if (route == "data-mock" || route == "thread-pool") {
+            auto base = std::make_unique<BaseFlatIndexNode<fp32>>(version, nullptr);
+            node = base.get();
+            if (route == "data-mock") {
+                return Index<IndexNodeDataMockWrapper<fp16>>::Create(std::move(base));
+            }
+            return Index<IndexNodeThreadPoolWrapper>::Create(std::move(base), size_t{1});
+        }
+        auto base = Index<BaseFlatIndexNode<fp32>>::Create(version, nullptr);
+        node = base.Node();
+        if (route == "mrl") {
+            return CreateMRLIndex(std::move(base), 4, 2, DataFormatEnum::fp32, false, {});
+        }
+        return base;
+    }();
+    BinarySet binary;
+    REQUIRE(index.Serialize(binary) == Status::success);
+    Json config = {{meta::DIM, 4}, {meta::METRIC_TYPE, metric::L2}};
+    milvus::OpContext context;
+    context.runtime_load_priority = 1;
+    REQUIRE(index.Deserialize(binary, config, {}, &context) == Status::success);
+    REQUIRE(node->load_context == &context);
+    REQUIRE(index.Deserialize(binary, config) == Status::success);
+    REQUIRE(node->load_context == nullptr);
 }

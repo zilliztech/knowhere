@@ -93,8 +93,9 @@ class IndexNodeThreadPoolWrapper : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
-        return index_node_->Deserialize(binset, std::move(cfg));
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                milvus::OpContext* op_context = nullptr) override {
+        return index_node_->Deserialize(binset, std::move(cfg), op_context);
     }
 
     Status

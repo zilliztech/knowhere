@@ -437,7 +437,7 @@ class IndexNode : public Object {
      * its release.
      */
     virtual Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) = 0;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext* op_context = nullptr) = 0;
 
     /**
      * @brief Deserializes the index from a file.
@@ -997,15 +997,16 @@ class IndexNode : public Object {
      * @return Status indicating success or failure of the deserialization.
      */
     virtual Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config) {
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
+                             milvus::OpContext* op_context = nullptr) {
         auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
         auto el_metric_type_or = get_el_metric_type(cfg.metric_type.value());
         if (!el_metric_type_or.has_value()) {
             // not emb_list, use the default deserialize method
-            return Deserialize(binset, config);
+            return Deserialize(binset, config, op_context);
         }
 
-        return DeserializeEmbListFromBinarySet(binset, config);
+        return DeserializeEmbListFromBinarySet(binset, config, op_context);
     }
 
     virtual bool
@@ -1101,7 +1102,8 @@ class IndexNode : public Object {
      * @brief Deserialize emb_list: base index, strategy, and optional raw index from BinarySet.
      */
     Status
-    DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_ptr<Config> config);
+    DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_ptr<Config> config,
+                                    milvus::OpContext* op_context = nullptr);
 
     /**
      * @brief Deserialize emb_list: base index, strategy, and optional raw index from files.

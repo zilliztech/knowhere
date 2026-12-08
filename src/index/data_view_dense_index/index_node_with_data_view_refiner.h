@@ -149,7 +149,8 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                milvus::OpContext* op_context = nullptr) override {
         LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Deserialize";
         return Status::not_implemented;
     }

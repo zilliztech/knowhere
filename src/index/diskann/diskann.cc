@@ -166,10 +166,11 @@ class DiskANNIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context = nullptr) override;
 
     Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config) override;
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
+                             milvus::OpContext* op_context = nullptr) override;
 
     Status
     DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
@@ -638,7 +639,8 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
 
 template <typename DataType>
 Status
-DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                                        milvus::OpContext* op_context) {
     const auto& prep_conf = static_cast<const DiskANNConfig&>(*cfg);
     if (!CheckMetric(prep_conf.metric_type.value())) {
         return Status::invalid_metric_type;
@@ -848,13 +850,14 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
 
 template <typename DataType>
 Status
-DiskANNIndexNode<DataType>::DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+DiskANNIndexNode<DataType>::DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                                                     milvus::OpContext* op_context) {
     std::scoped_lock lock(preparation_lock_);
     auto& config = static_cast<BaseConfig&>(*cfg);
     auto el_metric_type_or = get_el_metric_type(config.metric_type.value());
     if (!el_metric_type_or.has_value()) {
         // If not emb_list metric type, use the default deserialize method
-        return Deserialize(binset, std::move(cfg));
+        return Deserialize(binset, std::move(cfg), op_context);
     }
 
     LOG_KNOWHERE_INFO_ << "Deserialize emb_list index and read emb_list offset from file.";
@@ -905,7 +908,7 @@ DiskANNIndexNode<DataType>::DeserializeEmbListIfNeed(const BinarySet& binset, st
 
     auto previous_el_metric_type = el_metric_type_;
     el_metric_type_ = el_metric_type_or.value();
-    const auto status = Deserialize(binset, cfg);
+    const auto status = Deserialize(binset, cfg, op_context);
     if (status != Status::success) {
         el_metric_type_ = std::move(previous_el_metric_type);
         return status;

@@ -368,7 +368,8 @@ class FaissIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> /*config*/) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> /*config*/,
+                milvus::OpContext* op_context = nullptr) override {
         auto bin = binset.GetByName(Type());
         if (bin == nullptr) {
             return Status::invalid_binary_set;

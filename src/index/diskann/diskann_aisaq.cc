@@ -100,7 +100,7 @@ class AisaqIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context = nullptr) override;
 
     Status
     DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
@@ -457,7 +457,8 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
 
 template <typename DataType>
 Status
-AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                                      milvus::OpContext* op_context) {
     const auto& prep_conf = static_cast<const AisaqConfig&>(*cfg);
     bool rearrange = prep_conf.rearrange.value();
     bool entry_points = prep_conf.num_entry_points.value() > 0;
