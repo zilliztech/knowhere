@@ -50,14 +50,9 @@ class SindiDocOrder {
         return {doc_order_ids_.data(), doc_order_ids_.size()};
     }
 
-    bool
-    stores_public_ids() const {
-        return public_row_count_ != 0;
-    }
-
     Status
-    finalize_id_map(IdMap& map, std::shared_ptr<const void> payload) {
-        const auto order = doc_order();
+    finalize_id_map(IdMap& map) {
+        auto order = doc_order();
         const auto validity = map.ValidBitmap();
         if (order.empty() || (public_row_count_ == 0 && validity.empty())) {
             return Status::success;
@@ -66,23 +61,20 @@ class SindiDocOrder {
             return public_row_count_ == 0 ? Status::success : Status::invalid_args;
         }
         try {
-            IdArray ids = doc_order_ids_;
+            std::vector<int32_t> composed;
             if (public_row_count_ == 0) {
+                map.FinalizeVectorIds();
                 const auto input = map.InToOutIds();
-                const auto from_bitmap = input.empty() ? map.ValidPublicIds() : std::vector<int32_t>{};
-                const std::span<const int32_t> public_ids =
-                    input.empty() ? std::span<const int32_t>{from_bitmap} : std::span{input.data(), input.size()};
-                if (public_ids.size() != order.size()) {
+                if (input.size() != order.size()) {
                     return Status::invalid_args;
                 }
-                auto composed = std::make_shared<std::vector<int32_t>>();
-                composed->reserve(order.size());
+                composed.reserve(order.size());
                 for (auto id : order) {
-                    composed->push_back(public_ids[id]);
+                    composed.push_back(input[id]);
                 }
-                ids.SetView(composed->data(), composed->size(), composed);
+                order = composed;
             } else {
-                if (validity.data() != published_validity_.data() && !validity.empty() &&
+                if (!validity.empty() && validity.data() != published_validity_.data() &&
                     (map.InCount() != order.size() ||
                      !std::all_of(order.begin(), order.end(), [&](int32_t id) { return validity.Test(id); }))) {
                     if (!published_validity_.empty()) {
@@ -91,17 +83,14 @@ class SindiDocOrder {
                     }
                     return Status::invalid_args;
                 }
-                if (map.HasEmbeddedIds() && map.InToOutIds().data() == order.data() &&
-                    map.OutCount() == public_row_count_) {
+                if (map.InToOutIds().data() == order.data() && map.OutCount() == public_row_count_) {
                     published_validity_ = validity;
                     return Status::success;
                 }
-                if (published_validity_.empty()) {
-                    ids.SetView(order.data(), order.size(), std::move(payload));
-                }
             }
             const auto out_count = std::max(public_row_count_, map.OutCount());
-            map.SetEmbeddedIds(ids, out_count);
+            map.SetType(IdMap::Type::SEALED);
+            map.AddFromData(IdMapData::FromIds(order.data(), order.size(), out_count));
             doc_order_ids_ = map.InToOutIds();
             doc_order_span_ = {};
             public_row_count_ = out_count;
@@ -899,8 +888,8 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
         if (status != Status::success) {
             return status;
         }
-        auto ids = std::make_shared<std::vector<int32_t>>(order.begin(), order.end());
-        doc_order_ids_.SetView(ids->data(), ids->size(), ids);
+        const std::vector<int32_t> ids(order.begin(), order.end());
+        doc_order_ids_.Set(ids.data(), ids.size());
         doc_order_span_ = doc_order();
         return status;
     }

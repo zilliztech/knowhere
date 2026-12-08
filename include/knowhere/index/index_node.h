@@ -471,12 +471,6 @@ class IndexNode : public Object {
         return GetIdMap().CompactOutToIn(out_ids, count, compact_ids);
     }
 
-    // A backend with embedded public IDs can restore its own map on a load without a sidecar.
-    virtual Status
-    FinalizeIdMapFromIndex(const IdMapMmapOptions&) {
-        return FinalizeIdMap();
-    }
-
     /**
      * Finalizes derived id maps after backend layout is available.
      *
@@ -575,10 +569,6 @@ class IndexNode : public Object {
         if (!out_ids.empty()) {
             prepared.bitset.set_id_offset(0);
             prepared.bitset.set_out_ids(out_ids, out_ids.size());
-            // A mapped public id can lie beyond a short, all-zero bitmap.
-            if (prepared.bitset.num_bits() < id_map.OutCount()) {
-                prepared.bitset.set_require_id_boundary(true);
-            }
         }
     }
 

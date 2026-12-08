@@ -49,7 +49,7 @@ CopyValidity(const IdMap& map) {
     // Export may run after a file-only Build, before its backend is loaded.
     // It must not query backend Count/Dim just to inspect nullable metadata.
     const auto bitmap = map.ValidBitmap();
-    if (map.HasEmbeddedIds() || bitmap.empty()) {
+    if (bitmap.empty()) {
         return std::nullopt;
     }
     ValidityData result;
@@ -123,10 +123,6 @@ NeedsElementValidity(const LoadOptions& input, const std::string& metric_type) {
 
 Status
 FinalizeNullableLoad(IndexNode* node, const LoadOptions& input, const std::string& metric_type) {
-    if (!input.validity) {
-        return node->FinalizeIdMapFromIndex(
-            {.enable_in_to_out_ids = input.mmap.search_ids, .mmap_dir_path = input.mmap.directory});
-    }
     if (NeedsElementValidity(input, metric_type)) {
         // Null/empty lists contribute no vectors; individual elements cannot be null.
         const auto count = node->Count();

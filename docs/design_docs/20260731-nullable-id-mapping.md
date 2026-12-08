@@ -140,7 +140,7 @@ Search visibility is still controlled by the caller's published public-id prefix
 
 ### 5.3 Deserialize And File Load
 
-`IdMap` is not serialized as a standalone index payload. For indexes with external mapping data, the owner restores nullable validity or compact ids around load, and `FinalizeIdMap()` reconstructs the derived maps after backend data and EmbList offsets are available.
+`IdMap` is not serialized as a standalone index payload. The owner of the index restores nullable validity or compact id data around load, and `FinalizeIdMap()` reconstructs the derived maps after backend data and EmbList offsets are available.
 
 This keeps the persisted backend index format focused on backend data. Nullable mapping is derived from the same public validity metadata used for build/add, so binary-set load and file load share the same mapping model.
 
@@ -155,7 +155,7 @@ For vector indexes, finalization derives:
 
 For EmbList indexes, finalization may also derive `in_to_out_ebl_ids_` after `emb_list_offset_` is available. That map is needed only when a base-vector backend evaluates filters in list/document space.
 
-Backend overrides may add one more derived map for backend-local ids. A backend can also publish its storage-to-public IDs through the shared forward map.
+Backend overrides may add one more derived map for backend-local ids. That map must remain inside the backend wrapper.
 
 ## 6. Filtering
 
@@ -229,9 +229,7 @@ These ids must be translated before crossing back into common `IndexNode` behavi
 
 Composite nodes must apply the selected id-map type to every child that may consume nullable input. The outer node is still the public mapping boundary; child-specific maps are implementation details of that composite node.
 
-For sealed SINDI with BP-kmeans reordering, build composes the storage-to-input permutation with the input-to-public IDs. The index and the nullable `IdMap` share this forward map. The embedded IDs supply the runtime validity bitmap. Single public-to-storage lookups scan the forward map, and batched lookups scan it once for the requested IDs.
-
-The file and `SINDI_DOC_ORDER` section both use version 1. The section stores the method, logical public row count (including trailing NULLs), and one `int32_t` ID per storage row. Load restores public IDs directly. A zero logical count denotes a compact permutation that can be combined with external validity. When the section contains public IDs, `ExportValidity()` skips the external sidecar. Callers can still query or intersect runtime validity. An identity reorder or an all-NULL index retains external validity.
+Sealed SINDI composes the BP-kmeans storage-to-input permutation with the input-to-public IDs during build. Its version 1 `SINDI_DOC_ORDER` section stores the public row count (including trailing NULL rows) and one ID per storage row. A zero public row count denotes a compact permutation. On load, SINDI passes the stored public IDs to the existing sealed `IdMap`, which provides forward lookup, reverse lookup, and validity. Nullable callers use the usual external validity bitmap.
 
 ## 10. Mmap
 
@@ -255,7 +253,7 @@ On load, the owner configures mmap options before restoring nullable input. Fina
 - Empty `valid_bitmap_` means identity/non-nullable mapping.
 - Non-empty `valid_bitmap_` is addressed over `[0, out_count_)`.
 - `valid_count_` is the compact backend count represented by the map.
-- When both directions are materialized, `in_to_out_ids_` and `out_to_in_ids_` describe the same compact layout.
+- `in_to_out_ids_` and `out_to_in_ids_` must describe the same compact layout.
 - `in_to_out_ebl_ids_` maps base-vector ids to public list ids and must not be used as a vector result map.
 - `BitsetView::num_bits()` is public-domain size; `size()` and `count()` are backend-domain counts.
 - Unknown filtered count is `std::nullopt`; known zero filtered count is `0`.

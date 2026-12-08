@@ -208,7 +208,6 @@ class Index {
     Status
     IntersectValidityAt(const int64_t* logical_offsets, size_t count, MutableBitmapView target) const noexcept;
 
-    // Sidecar export skips validity already persisted by the backend.
     // Exports the represented extent, not an independently known segment count.
     // Writers requiring the complete row domain must retain its original count
     // and zero-pad any omitted NULL tail. Build/Add retain complete batch counts.

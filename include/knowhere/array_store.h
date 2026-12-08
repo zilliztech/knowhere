@@ -41,8 +41,7 @@ struct ArrayData {
     explicit ArrayData(size_t size) : size(size), data(std::make_unique<T[]>(size)) {
     }
 
-    ArrayData(const T* view, size_t size, std::shared_ptr<const void> owner = {})
-        : size(size), view_data(std::move(owner), view) {
+    ArrayData(const T* view_data, size_t size) : size(size), view_data(view_data) {
     }
 
     ArrayData(size_t size, const std::string& filepath)
@@ -60,13 +59,13 @@ struct ArrayData {
     const T*
     data_ptr() const {
         if (view_data != nullptr) {
-            return view_data.get();
+            return view_data;
         }
         return mmap_region == nullptr ? data.get() : static_cast<const T*>(mmap_region->data());
     }
 
     size_t size;
-    std::shared_ptr<const T> view_data;
+    const T* view_data = nullptr;
     std::unique_ptr<T[]> data;
     std::shared_ptr<MmapRegion> mmap_region;
 };
@@ -206,7 +205,7 @@ class ArrayStore {
     }
 
     void
-    SetView(const T* data, size_t count, std::shared_ptr<const void> owner = {}) {
+    SetView(const T* data, size_t count) {
         if (count != 0 && data == nullptr) {
             throw std::runtime_error("array store view data is null");
         }
@@ -215,7 +214,7 @@ class ArrayStore {
         if (count == 0) {
             return;
         }
-        array_ = std::make_shared<ArrayData<T>>(data, count, std::move(owner));
+        array_ = std::make_shared<ArrayData<T>>(data, count);
     }
 
     void
