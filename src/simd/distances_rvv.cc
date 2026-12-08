@@ -599,8 +599,7 @@ int8_vec_inner_product_rvv(const int8_t* x, const int8_t* y, size_t d) {
         vacc = __riscv_vwadd_wv_i32m4(vacc, vmul, vl);
         i += vl;
     }
-    vint32m1_t vsum =
-        __riscv_vredsum_vs_i32m4_i32m1(vacc, __riscv_vmv_s_x_i32m1(0, 1), __riscv_vsetvlmax_e32m4());
+    vint32m1_t vsum = __riscv_vredsum_vs_i32m4_i32m1(vacc, __riscv_vmv_s_x_i32m1(0, 1), __riscv_vsetvlmax_e32m4());
     res = __riscv_vmv_x_s_i32m1_i32(vsum);
     return (float)res;
 }
@@ -616,8 +615,7 @@ int8_vec_L2sqr_rvv(const int8_t* x, const int8_t* y, size_t d) {
         vacc = __riscv_vwmacc_vv_i32m4(vacc, vdiff, vdiff, vl);
         i += vl;
     }
-    vint32m1_t vsum =
-        __riscv_vredsum_vs_i32m4_i32m1(vacc, __riscv_vmv_s_x_i32m1(0, 1), __riscv_vsetvlmax_e32m4());
+    vint32m1_t vsum = __riscv_vredsum_vs_i32m4_i32m1(vacc, __riscv_vmv_s_x_i32m1(0, 1), __riscv_vsetvlmax_e32m4());
     return (float)__riscv_vmv_x_s_i32m1_i32(vsum);
 }
 
@@ -631,8 +629,7 @@ int8_vec_norm_L2sqr_rvv(const int8_t* x, size_t d) {
         vacc = __riscv_vmacc_vv_i32m4(vacc, vx32, vx32, vl);
         i += vl;
     }
-    vint32m1_t vsum =
-        __riscv_vredsum_vs_i32m4_i32m1(vacc, __riscv_vmv_s_x_i32m1(0, 1), __riscv_vsetvlmax_e32m4());
+    vint32m1_t vsum = __riscv_vredsum_vs_i32m4_i32m1(vacc, __riscv_vmv_s_x_i32m1(0, 1), __riscv_vsetvlmax_e32m4());
     return (float)__riscv_vmv_x_s_i32m1_i32(vsum);
 }
 
