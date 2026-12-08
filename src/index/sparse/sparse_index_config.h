@@ -304,6 +304,7 @@ class SparseInvertedIndexConfig : public BaseConfig {
 // Only the native sparse loader publishes its new IdMap together with the decoded index.
 struct NativeSparseIndexConfig final : SparseInvertedIndexConfig {
     std::unique_ptr<IdMap> load_id_map;
+    std::string load_search_ids_mmap_dir;
 };
 
 }  // namespace knowhere

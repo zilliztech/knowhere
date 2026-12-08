@@ -114,6 +114,9 @@ PrepareNullableLoad(IndexNode* node, const LoadOptions& input, BaseConfig* confi
     auto* sparse = dynamic_cast<NativeSparseIndexConfig*>(config);
     if (sparse) {
         sparse->load_id_map = std::make_unique<IdMap>();
+        if (input.mmap.search_ids) {
+            sparse->load_search_ids_mmap_dir = input.mmap.directory;
+        }
     }
     if (input.validity && !(config && NeedsElementValidity(input, config->metric_type.value()))) {
         auto& map = sparse ? *sparse->load_id_map : node->GetIdMap();

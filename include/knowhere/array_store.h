@@ -206,6 +206,11 @@ class ArrayStore {
 
     void
     SetView(const T* data, size_t count) {
+        SetView(data, count, {});
+    }
+
+    void
+    SetView(const T* data, size_t count, std::shared_ptr<const void> owner) {
         if (count != 0 && data == nullptr) {
             throw std::runtime_error("array store view data is null");
         }
@@ -214,7 +219,14 @@ class ArrayStore {
         if (count == 0) {
             return;
         }
-        array_ = std::make_shared<ArrayData<T>>(data, count);
+        if (owner) {
+            struct OwnedView : ArrayData<T> {
+                std::shared_ptr<const void> owner;
+            };
+            array_ = std::make_shared<OwnedView>(OwnedView{{data, count}, std::move(owner)});
+        } else {
+            array_ = std::make_shared<ArrayData<T>>(data, count);
+        }
     }
 
     void
