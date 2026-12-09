@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <folly/ScopeGuard.h>
 
 #include "diskann/aisaq.h"
 #include "diskann/aux_utils.h"
@@ -268,17 +269,12 @@ GetOptionalFilenames(const std::string& prefix) {
 
 inline bool
 AnyIndexFileExist(const std::string& index_prefix, const diskann::NavigationStore& navigation) {
-    auto file_exist = [](std::vector<std::string> filenames) -> bool {
-        for (auto& filename : filenames) {
-            if (file_exists(filename)) {
-                return true;
-            }
+    for (const auto& filename : diskann::CollectAllBuildArtifacts(index_prefix, navigation)) {
+        if (file_exists(filename)) {
+            return true;
         }
-        return false;
-    };
-    return file_exist(
-               GetNecessaryFilenames(index_prefix, diskann::INNER_PRODUCT, true, true, false, false, navigation)) ||
-           file_exist(GetOptionalFilenames(index_prefix));
+    }
+    return false;
 }
 
 inline bool
@@ -349,17 +345,27 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
         return Status::invalid_param_in_json;
     }
     auto navigation = build_conf.navigation->CreateForBuild();
+    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+        return Status::cancelled;
+    }
     if (AnyIndexFileExist(build_conf.index_prefix.value(), *navigation)) {
         LOG_KNOWHERE_ERROR_ << "This index prefix already has index files.";
         return Status::disk_file_error;
     }
+    const auto index_prefix = build_conf.index_prefix.value();
+    auto cleanup_on_failure = folly::makeGuard([&]() {
+        diskann::CleanupBuildArtifacts(index_prefix, *navigation);
+    });
     if (!LoadFile(build_conf.data_path.value())) {
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building.";
         return Status::disk_file_error;
     }
+    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+        return Status::cancelled;
+    }
     auto data_path = build_conf.data_path.value();
 
-    index_prefix_ = build_conf.index_prefix.value();
+    index_prefix_ = index_prefix;
     size_t count;
     size_t dim;
     diskann::get_bin_metadata(build_conf.data_path.value(), count, dim);
@@ -445,6 +451,7 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
             return Status::disk_file_error;
         }
     }
+    cleanup_on_failure.dismiss();
     is_prepared_.store(false);
     return Status::success;
 }

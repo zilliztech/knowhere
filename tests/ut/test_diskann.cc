@@ -33,8 +33,10 @@
 #include "filemanager/impl/LocalFileManager.h"
 #include "index/diskann/diskann_config.h"
 #include "index/diskann/pq_navigation_config.h"
+#include <folly/ScopeGuard.h>
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/knowhere_check.h"
+#include "knowhere/comp/knowhere_config.h"
 #include "knowhere/expected.h"
 #include "knowhere/feder/DiskANN.h"
 #include "knowhere/index/index_factory.h"
@@ -2199,6 +2201,12 @@ TEST_CASE("Test DiskANN Search Cancellation", "[diskann][cancellation]") {
             return json;
         };
 
+        const auto prev_pool_size = knowhere::KnowhereConfig::GetBuildThreadPoolSize();
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(1);
+        auto restore_pool = folly::makeGuard([&]() {
+            knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
+        });
+
         // Pre-cancelled OpContext returns Status::cancelled and writes zero files.
         {
             folly::CancellationSource pre_cs;
@@ -2221,14 +2229,21 @@ TEST_CASE("Test DiskANN Search Cancellation", "[diskann][cancellation]") {
             std::thread build_thread([&]() {
                 status = idx.Build(ds_ptr, cancel_build_gen(), true, {}, &op_context);
             });
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             cs.requestCancellation();
             build_thread.join();
             REQUIRE((status == knowhere::Status::cancelled || status == knowhere::Status::success));
+            if (status == knowhere::Status::cancelled) {
+                diskann::PQNavigationStore nav;
+                for (const auto& artifact : diskann::CollectAllBuildArtifacts(cancel_prefix, nav)) {
+                    REQUIRE_FALSE(fs::exists(artifact));
+                }
+            }
         }
 
-        // Clean any completed files only if the tiny 1000-row dataset finished before the 20ms cancel sleep;
+        // Clean any completed files only if the tiny 1000-row dataset finished before the cancel sleep;
         // if cancelled, verify zero partial files block a retry on the exact same prefix!
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
         if (!fs::exists(cancel_prefix + "_disk.index")) {
             knowhere::DataSetPtr ds_ptr = nullptr;
             auto retry_idx =

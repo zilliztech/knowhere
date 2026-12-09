@@ -32,6 +32,7 @@ typedef int FileHandle;
 #include "ann_exception.h"
 #include "cached_io.h"
 #include "common_includes.h"
+#include "knowhere/context.h"
 #include "knowhere/thread_pool.h"
 #include "knowhere/operands.h"
 #include "knowhere/utils.h"
@@ -545,10 +546,12 @@ namespace diskann {
 
     template<typename T>
     float prepare_base_for_inner_products(const std::string in_file,
-                                          const std::string out_file) {
+                                          const std::string out_file,
+                                          const milvus::OpContext* op_context = nullptr) {
         static_assert(
                 knowhere::KnowhereFloatTypeCheck<T>::value,
                 "prepare_base_for_inner_products only support fp16, bf16, fp32.");
+        knowhere::checkCancellation(op_context);
         LOG_KNOWHERE_DEBUG_
                 << "Pre-processing base file by adding extra coordinate";
         std::ifstream in_reader(in_file.c_str(), std::ios::binary);
@@ -582,12 +585,16 @@ namespace diskann {
         std::vector<float> norms(npts, 0);
 
         for (_u64 b = 0; b < num_blocks; b++) {
+            knowhere::checkCancellation(op_context);
             _u64 start_id = b * block_size;
             _u64 end_id = (b + 1) * block_size < npts ? (b + 1) * block_size : npts;
             _u64 block_pts = end_id - start_id;
             in_reader.read((char*) in_block_data.get(),
                     block_pts * in_dims * sizeof (T));
             for (_u64 p = 0; p < block_pts; p++) {
+                if ((p & 0x1fff) == 0) {
+                    knowhere::checkCancellation(op_context);
+                }
                 for (_u64 j = 0; j < in_dims; j++) {
                     norms[start_id + p] +=
                             in_block_data[p * in_dims + j] * in_block_data[p * in_dims + j];
@@ -601,12 +608,16 @@ namespace diskann {
 
         in_reader.seekg(2 * sizeof (_u32), std::ios::beg);
         for (_u64 b = 0; b < num_blocks; b++) {
+            knowhere::checkCancellation(op_context);
             _u64 start_id = b * block_size;
             _u64 end_id = (b + 1) * block_size < npts ? (b + 1) * block_size : npts;
             _u64 block_pts = end_id - start_id;
             in_reader.read((char*) in_block_data.get(),
                     block_pts * in_dims * sizeof (T));
             for (_u64 p = 0; p < block_pts; p++) {
+                if ((p & 0x1fff) == 0) {
+                    knowhere::checkCancellation(op_context);
+                }
                 for (_u64 j = 0; j < in_dims; j++) {
                     out_block_data[p * out_dims + j] =
                             (T) (((float) in_block_data[p * in_dims + j]) / max_norm);
@@ -624,9 +635,11 @@ namespace diskann {
 
     template<typename T>
     std::vector<float> prepare_base_for_cosine(const std::string in_file,
-                                               const std::string out_file) {
+                                               const std::string out_file,
+                                               const milvus::OpContext* op_context = nullptr) {
         static_assert(knowhere::KnowhereFloatTypeCheck<T>::value,
                 "prepare_base_for_cosine only support fp16, bf16, fp32.");
+        knowhere::checkCancellation(op_context);
         LOG_KNOWHERE_DEBUG_ << "Pre-processing base file by normalizing";
         std::ifstream in_reader(in_file.c_str(), std::ios::binary);
         std::ofstream out_writer(out_file.c_str(), std::ios::binary);
@@ -658,12 +671,16 @@ namespace diskann {
         std::vector<float> norms(npts, 0);
 
         for (_u64 b = 0; b < num_blocks; b++) {
+            knowhere::checkCancellation(op_context);
             _u64 start_id = b * block_size;
             _u64 end_id = (b + 1) * block_size < npts ? (b + 1) * block_size : npts;
             _u64 block_pts = end_id - start_id;
             in_reader.read((char*) in_block_data.get(),
                     block_pts * in_dims * sizeof (T));
             for (_u64 p = 0; p < block_pts; p++) {
+                if ((p & 0x1fff) == 0) {
+                    knowhere::checkCancellation(op_context);
+                }
                 for (_u64 j = 0; j < in_dims; j++) {
                     norms[start_id + p] +=
                             in_block_data[p * in_dims + j] * in_block_data[p * in_dims + j];
@@ -677,12 +694,16 @@ namespace diskann {
 
         in_reader.seekg(2 * sizeof (_u32), std::ios::beg);
         for (_u64 b = 0; b < num_blocks; b++) {
+            knowhere::checkCancellation(op_context);
             _u64 start_id = b * block_size;
             _u64 end_id = (b + 1) * block_size < npts ? (b + 1) * block_size : npts;
             _u64 block_pts = end_id - start_id;
             in_reader.read((char*) in_block_data.get(),
                     block_pts * in_dims * sizeof (T));
             for (_u64 p = 0; p < block_pts; p++) {
+                if ((p & 0x1fff) == 0) {
+                    knowhere::checkCancellation(op_context);
+                }
                 for (_u64 j = 0; j < in_dims; j++) {
                     out_block_data[p * out_dims + j] =
                             (T) (((float) in_block_data[p * in_dims + j]) /

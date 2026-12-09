@@ -73,7 +73,8 @@ namespace diskann {
                    const std::string &idmaps_prefix,
                    const std::string &idmaps_suffix, const _u64 nshards,
                    unsigned max_degree, const std::string &output_vamana,
-                   const std::string &medoids_file);
+                   const std::string &medoids_file,
+                   const milvus::OpContext *op_context = nullptr);
 
   template<typename T>
   std::string preprocess_base_file(const std::string &infile,
@@ -135,6 +136,12 @@ namespace diskann {
     const milvus::OpContext *op_context = nullptr;
   };
 
+  std::vector<std::string> CollectAllBuildArtifacts(
+      const std::string &prefix, const NavigationStore &navigation);
+
+  void CleanupBuildArtifacts(const std::string &prefix,
+                             const NavigationStore &navigation);
+
   template<typename T>
   int build_disk_index(BuildConfig &config, NavigationStore &navigation);
 
@@ -142,16 +149,19 @@ namespace diskann {
   void create_aisaq_layout(const std::string base_file, const std::string mem_index_file, const std::string output_file,
                            const std::string reorder_data_file,
                            const std::string &index_prefix_path,
+                           const diskann::Metric metric,
                            int inline_pq /* control num of inline pq: -1=none, 0=auto, others: num of pq vectors <= R */,
-                           bool &rearrange /* enable vectors reaarangement */);
+                           bool &rearrange /* enable vectors reaarangement */,
+                           const milvus::OpContext *op_context = nullptr);
   
   template <typename T>
   void aisaq_calc_inline_layout(int inline_pq, uint32_t pq_compressed_nbytes, uint32_t max_degree, bool &rearrange,
                                 uint32_t &inline_pq_vectors, uint64_t &max_node_len);
 
-template<typename T>
-    void create_disk_layout(
+  template<typename T>
+  void create_disk_layout(
       const std::string base_file, const std::string mem_index_file,
       const std::string output_file,
-      const std::string reorder_data_file = std::string(""));
+      const std::string reorder_data_file = std::string(""),
+      const milvus::OpContext *op_context = nullptr);
 }  // namespace diskann

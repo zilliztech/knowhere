@@ -902,7 +902,9 @@ template<typename T>
 int shard_data_into_clusters_only_ids(const std::string data_file,
                                       float *pivots, const size_t num_centers,
                                       const size_t dim, const size_t k_base,
-                                      std::string prefix_path) {
+                                      std::string prefix_path,
+                                      const milvus::OpContext *op_context) {
+    knowhere::checkCancellation(op_context);
     size_t k_candidates = num_centers;
 
     if (k_base == 0 || k_base > k_candidates) {
@@ -949,6 +951,7 @@ int shard_data_into_clusters_only_ids(const std::string data_file,
     const double beta = 0.1;  // distance vs balance weight
 
     for (size_t block = 0; block < num_blocks; block++) {
+        knowhere::checkCancellation(op_context);
         size_t start_id = block * block_size;
         size_t end_id = std::min((block + 1) * block_size, num_points);
         size_t cur_blk_size = end_id - start_id;
@@ -973,8 +976,12 @@ int shard_data_into_clusters_only_ids(const std::string data_file,
 											dim, pivots, num_centers,
 											k_candidates, block_closest_centers.get());
 		}
+        knowhere::checkCancellation(op_context);
 
         for (size_t p = 0; p < cur_blk_size; p++) {
+            if ((p & 0xfff) == 0) {
+                knowhere::checkCancellation(op_context);
+            }
             size_t* cand = (size_t*)block_closest_centers.get() + p * k_candidates;
 
             diskann::MaybeVector<bool> used(k_candidates, false);
@@ -1027,7 +1034,9 @@ int shard_data_into_clusters_only_ids(const std::string data_file,
 template<typename T>
 int retrieve_shard_data_from_ids(const std::string data_file,
                                  std::string       idmap_filename,
-                                 std::string       data_filename) {
+                                 std::string       data_filename,
+                                 const milvus::OpContext *op_context) {
+  knowhere::checkCancellation(op_context);
   cached_ifstream base_reader(data_file, 2 * sizeof(uint32_t));
   _u32            npts32;
   _u32            basedim32;
@@ -1053,6 +1062,9 @@ int retrieve_shard_data_from_ids(const std::string data_file,
 
   std::unique_ptr<T[]> row = std::make_unique<T[]>(dim);
   for (; cur_pos < shard_size; cur_pos++) {
+    if ((cur_pos & 0xfff) == 0) {
+      knowhere::checkCancellation(op_context);
+    }
     const _u32 id = shard_ids[cur_pos];
     if (id >= num_points || (cur_pos > 0 && id <= shard_ids[cur_pos - 1]))
       break;
@@ -1140,7 +1152,10 @@ template<typename T>
 int partition_with_ram_budget(const std::string data_file,
                               const double sampling_rate, double ram_budget,
                               size_t            graph_degree,
-                              const std::string prefix_path, size_t k_base, bool use_gpu/*=false*/) {
+                              const std::string prefix_path, size_t k_base,
+                              bool use_gpu/*=false*/,
+                              const milvus::OpContext *op_context) {
+  knowhere::checkCancellation(op_context);
   size_t train_dim;
   size_t num_train;
   std::unique_ptr<float[]> train_data_float = nullptr;
@@ -1151,12 +1166,14 @@ int partition_with_ram_budget(const std::string data_file,
 
   gen_random_slice<T>(data_file, sampling_rate, train_data_float, num_train,
                       train_dim);
+  knowhere::checkCancellation(op_context);
 
   size_t test_dim;
   size_t num_test;
   std::unique_ptr<float[]> test_data_float = nullptr;
   gen_random_slice<T>(data_file, sampling_rate, test_data_float, num_test,
                       test_dim);
+  knowhere::checkCancellation(op_context);
   
   std::unique_ptr<float[]> pivot_data = nullptr;
   std::string cur_file = std::string(prefix_path);
@@ -1168,6 +1185,7 @@ int partition_with_ram_budget(const std::string data_file,
   output_file = cur_file + "_centroids.bin";
 
   while (!fit_in_ram) {
+    knowhere::checkCancellation(op_context);
     fit_in_ram = true;
 
     double max_ram_usage = 0;
@@ -1194,10 +1212,12 @@ int partition_with_ram_budget(const std::string data_file,
     if(!used_gpu) {
       kmeans::kmeanspp_selecting_pivots(train_data_float.get(), num_train, train_dim,
                                         pivot_data.get(), num_parts);
+      knowhere::checkCancellation(op_context);
 
       kmeans::run_lloyds(train_data_float.get(), num_train, train_dim, pivot_data.get(),
                          num_parts, max_k_means_reps, NULL, NULL);
     }
+    knowhere::checkCancellation(op_context);
 
     // now pivots are ready. need to stream base points and assign them to
     // closest clusters.
@@ -1226,12 +1246,14 @@ int partition_with_ram_budget(const std::string data_file,
     }
   }
 
+  knowhere::checkCancellation(op_context);
   LOG_KNOWHERE_DEBUG_ << "Saving global k-center pivots";
   diskann::save_bin<float>(output_file.c_str(), pivot_data.get(), (size_t) num_parts,
                            train_dim);
 
   shard_data_into_clusters_only_ids<T>(data_file, pivot_data.get(), num_parts,
-                                       train_dim, k_base, prefix_path);
+                                       train_dim, k_base, prefix_path,
+                                       op_context);
   return num_parts;
 }
 
@@ -1383,35 +1405,40 @@ template int partition<knowhere::bf16>(
 
 template int partition_with_ram_budget<int8_t>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base,bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<uint8_t>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base,bool use_gpu );
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<float>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base, bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<knowhere::fp16>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base, bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<knowhere::bf16>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base, bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 
-template int retrieve_shard_data_from_ids<float>(const std::string data_file,
-                                                 std::string idmap_filename,
-                                                 std::string data_filename);
-template int retrieve_shard_data_from_ids<uint8_t>(const std::string data_file,
-                                                   std::string idmap_filename,
-                                                   std::string data_filename);
-template int retrieve_shard_data_from_ids<int8_t>(const std::string data_file,
-                                                  std::string idmap_filename,
-                                                  std::string data_filename);
+template int retrieve_shard_data_from_ids<float>(
+    const std::string data_file, std::string idmap_filename,
+    std::string data_filename, const milvus::OpContext *op_context);
+template int retrieve_shard_data_from_ids<uint8_t>(
+    const std::string data_file, std::string idmap_filename,
+    std::string data_filename, const milvus::OpContext *op_context);
+template int retrieve_shard_data_from_ids<int8_t>(
+    const std::string data_file, std::string idmap_filename,
+    std::string data_filename, const milvus::OpContext *op_context);
 template int retrieve_shard_data_from_ids<knowhere::fp16>(
     const std::string data_file, std::string idmap_filename,
-    std::string data_filename);
+    std::string data_filename, const milvus::OpContext *op_context);
 template int retrieve_shard_data_from_ids<knowhere::bf16>(
     const std::string data_file, std::string idmap_filename,
-    std::string data_filename);
+    std::string data_filename, const milvus::OpContext *op_context);
 
 template int generate_pq_data_from_pivots<int8_t>(
     const std::string data_file, unsigned num_centers, unsigned num_pq_chunks,

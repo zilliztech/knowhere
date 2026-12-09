@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <unordered_set>
+#include <folly/ScopeGuard.h>
 
 #include "diskann/aux_utils.h"
 #include "diskann/linux_aligned_file_reader.h"
@@ -425,16 +426,12 @@ GetOptionalFilenames(const std::string& prefix) {
 
 inline bool
 AnyIndexFileExist(const std::string& index_prefix, const diskann::NavigationStore& navigation) {
-    auto file_exist = [](std::vector<std::string> filenames) -> bool {
-        for (auto& filename : filenames) {
-            if (file_exists(filename)) {
-                return true;
-            }
+    for (const auto& filename : diskann::CollectAllBuildArtifacts(index_prefix, navigation)) {
+        if (file_exists(filename)) {
+            return true;
         }
-        return false;
-    };
-    return file_exist(GetNecessaryFilenames(index_prefix, diskann::INNER_PRODUCT, true, true, navigation)) ||
-           file_exist(GetOptionalFilenames(index_prefix));
+    }
+    return false;
 }
 
 inline bool
@@ -478,6 +475,10 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
         LOG_KNOWHERE_ERROR_ << "This index prefix already has index files." << std::endl;
         return Status::disk_file_error;
     }
+    const auto index_prefix = build_conf.index_prefix.value();
+    auto cleanup_on_failure = folly::makeGuard([&]() {
+        diskann::CleanupBuildArtifacts(index_prefix, *navigation);
+    });
     if (!LoadFile(build_conf.data_path.value())) {
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building." << std::endl;
         return Status::disk_file_error;
@@ -487,7 +488,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
     }
     auto data_path = build_conf.data_path.value();
 
-    index_prefix_ = build_conf.index_prefix.value();
+    index_prefix_ = index_prefix;
 
     size_t count;
     size_t dim;
@@ -555,6 +556,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
         }
     }
 
+    cleanup_on_failure.dismiss();
     is_prepared_.store(false);
     return Status::success;
 }
@@ -617,6 +619,12 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
 
     // Save the emb_list offset information to the index file
     {
+        auto cleanup_emb_list_on_failure = folly::makeGuard([&]() {
+            diskann::CleanupBuildArtifacts(index_prefix_, *navigation);
+        });
+        if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+            return Status::cancelled;
+        }
         const auto output_file_path = diskann::get_emb_list_offset_file(index_prefix_);
         RETURN_IF_ERROR(WriteEmbListOffsetToFile(output_file_path, offset));
         // Add file to the file manager
@@ -624,6 +632,7 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
             LOG_KNOWHERE_ERROR_ << "Failed to add file " << output_file_path << ".";
             return Status::disk_file_error;
         }
+        cleanup_emb_list_on_failure.dismiss();
     }
 
     return Status::success;
