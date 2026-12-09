@@ -345,7 +345,7 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
         return Status::invalid_param_in_json;
     }
     auto navigation = build_conf.navigation->CreateForBuild();
-    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+    if (isCancelled(op_context)) {
         return Status::cancelled;
     }
     if (AnyIndexFileExist(build_conf.index_prefix.value(), *navigation)) {
@@ -360,7 +360,7 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building.";
         return Status::disk_file_error;
     }
-    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+    if (isCancelled(op_context)) {
         return Status::cancelled;
     }
     auto data_path = build_conf.data_path.value();

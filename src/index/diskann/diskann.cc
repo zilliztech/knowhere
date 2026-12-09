@@ -468,7 +468,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
     if (!navigation->IsCompatible(datatype_v<DataType>, false)) {
         return Status::invalid_args;
     }
-    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+    if (isCancelled(op_context)) {
         return Status::cancelled;
     }
     if (AnyIndexFileExist(build_conf.index_prefix.value(), *navigation)) {
@@ -483,7 +483,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building." << std::endl;
         return Status::disk_file_error;
     }
-    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+    if (isCancelled(op_context)) {
         return Status::cancelled;
     }
     auto data_path = build_conf.data_path.value();
@@ -622,7 +622,7 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
         auto cleanup_emb_list_on_failure = folly::makeGuard([&]() {
             diskann::CleanupBuildArtifacts(index_prefix_, *navigation);
         });
-        if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+        if (isCancelled(op_context)) {
             return Status::cancelled;
         }
         const auto output_file_path = diskann::get_emb_list_offset_file(index_prefix_);

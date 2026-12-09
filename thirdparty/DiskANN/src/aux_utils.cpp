@@ -1743,7 +1743,7 @@ template<typename T>
     std::string norm_file_path =
         get_disk_index_max_base_norm_file(disk_index_path);
     std::string entry_points_file_path =
-        index_prefix_path + "_disk.index_entry_points.bin";
+        get_index_entry_points_filename(index_prefix_path);
 
     knowhere::checkCancellation(config.op_context);
     auto cleanup_on_failure = folly::makeGuard([&]() {
@@ -1759,14 +1759,11 @@ template<typename T>
              "data into temp file. Please ensure there is additional "
              "(n*(d+1)*4) bytes for storing pre-processed base vectors, "
              "apart from the intermin indices and final index.";
-      std::string prepped_base = index_prefix_path + "_prepped_base.bin";
-      data_file_to_use = prepped_base;
-      data_file_to_save = prepped_base;
+      data_file_to_use = prepped_base_path;
+      data_file_to_save = prepped_base_path;
       float max_norm_of_base = diskann::prepare_base_for_inner_products<T>(
-          base_file, prepped_base, config.op_context);
-      std::string norm_file =
-          get_disk_index_max_base_norm_file(disk_index_path);
-      diskann::save_bin<float>(norm_file, &max_norm_of_base, 1, 1);
+          base_file, prepped_base_path, config.op_context);
+      diskann::save_bin<float>(norm_file_path, &max_norm_of_base, 1, 1);
       ip_prepared = true;
     }
     if (config.compare_metric == diskann::Metric::COSINE) {
@@ -1775,13 +1772,10 @@ template<typename T>
              "data into temp file. Please ensure there is additional "
              "(n*d*4) bytes for storing pre-processed base vectors, "
              "apart from the intermin indices and final index.";
-      std::string prepped_base = index_prefix_path + "_prepped_base.bin";
-      data_file_to_use = prepped_base;
+      data_file_to_use = prepped_base_path;
       auto norms_of_base = diskann::prepare_base_for_cosine<T>(
-          base_file, prepped_base, config.op_context);
-      std::string norm_file =
-          get_disk_index_max_base_norm_file(disk_index_path);
-      diskann::save_bin<float>(norm_file, norms_of_base.data(),
+          base_file, prepped_base_path, config.op_context);
+      diskann::save_bin<float>(norm_file_path, norms_of_base.data(),
                                norms_of_base.size(), 1);
     }
 
@@ -1898,12 +1892,11 @@ template<typename T>
                 << ", rearrange is " << rearrange << ", entry points: " << num_entry_points;
         if (num_entry_points > 0) {
             knowhere::checkCancellation(config.op_context);
-            std::string entry_points_path = index_prefix_path + "_disk.index_entry_points.bin";
-            LOG_KNOWHERE_INFO_ << "generating entry points file: " << entry_points_path;
-            if (file_exists(entry_points_path)) {
-                delete_file(entry_points_path);
+            LOG_KNOWHERE_INFO_ << "generating entry points file: " << entry_points_file_path;
+            if (file_exists(entry_points_file_path)) {
+                delete_file(entry_points_file_path);
             }
-            if (partition_calc_kmeans<T>(data_file_to_use, entry_points_path, num_entry_points) != 0) {
+            if (partition_calc_kmeans<T>(data_file_to_use, entry_points_file_path, num_entry_points) != 0) {
                 LOG_KNOWHERE_ERROR_ << "failed to generate entry points file";
                 return -1;
             }
