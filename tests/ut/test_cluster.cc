@@ -11,6 +11,7 @@
 
 #include <sys/stat.h>
 
+#include <thread>
 #include <unordered_set>
 
 #include "catch2/catch_approx.hpp"
@@ -244,5 +245,102 @@ TEST_CASE("SuperKMeans subsampled training matches explicitly sampled input", "[
     for (size_t i = 0; i < actual.iteration_stats.size(); ++i) {
         REQUIRE(std::isfinite(actual.iteration_stats[i].obj));
         REQUIRE(actual.iteration_stats[i].obj == Catch::Approx(reference.iteration_stats[i].obj).epsilon(1e-5));
+    }
+}
+
+TEST_CASE("FaissKmeans Assign matches single-row IndexFlat across row counts", "[cluster]") {
+    const int64_t num_rows = GENERATE(1, 3, 17, 250, 2500);
+    constexpr int64_t dim = 512;
+    constexpr int64_t k = 8;
+    CAPTURE(num_rows);
+
+    auto train_ds = GenDataSet(128, dim, 101);
+    auto query_ds = GenDataSet(num_rows, dim, 202);
+
+    auto cluster_res =
+        knowhere::ClusterFactory::Instance().Create<knowhere::fp32>(knowhere::ClusterEnum::CLUSTER_KMEANS);
+    REQUIRE(cluster_res.has_value());
+    auto cluster = cluster_res.value();
+
+    knowhere::Json cfg = {
+        {"num_clusters", k},
+        {"num_iter", 5},
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+    };
+    auto train_res = cluster.Train(*train_ds, cfg);
+    REQUIRE(train_res.has_value());
+
+    auto centroids_res = cluster.GetCentroids();
+    REQUIRE(centroids_res.has_value());
+    const auto* centroids = static_cast<const float*>(centroids_res.value()->GetTensor());
+
+    faiss::IndexFlatL2 ref_index(dim);
+    ref_index.add(k, centroids);
+
+    auto assign_res = cluster.Assign(*query_ds);
+    REQUIRE(assign_res.has_value());
+    REQUIRE(assign_res.value()->GetRows() == num_rows);
+    const auto* got_ids = static_cast<const uint32_t*>(assign_res.value()->GetTensor());
+    const auto* queries = static_cast<const float*>(query_ds->GetTensor());
+
+    for (int64_t i = 0; i < num_rows; ++i) {
+        float dis = 0.0f;
+        faiss::idx_t expected_id = -1;
+        ref_index.search(1, queries + i * dim, 1, &dis, &expected_id);
+        REQUIRE(static_cast<faiss::idx_t>(got_ids[i]) == expected_id);
+    }
+}
+
+TEST_CASE("FaissKmeans concurrent Assign calls are thread-safe and deterministic", "[cluster]") {
+    constexpr int64_t dim = 512;
+    constexpr int64_t k = 8;
+    constexpr int64_t num_rows = 2500;
+
+    auto train_ds = GenDataSet(128, dim, 303);
+    auto query_ds = GenDataSet(num_rows, dim, 404);
+
+    auto cluster_res =
+        knowhere::ClusterFactory::Instance().Create<knowhere::fp32>(knowhere::ClusterEnum::CLUSTER_KMEANS);
+    REQUIRE(cluster_res.has_value());
+    auto cluster = cluster_res.value();
+
+    knowhere::Json cfg = {
+        {"num_clusters", k},
+        {"num_iter", 5},
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+    };
+    REQUIRE(cluster.Train(*train_ds, cfg).has_value());
+
+    auto baseline_res = cluster.Assign(*query_ds);
+    REQUIRE(baseline_res.has_value());
+    const auto* baseline_ptr = static_cast<const uint32_t*>(baseline_res.value()->GetTensor());
+    std::vector<uint32_t> baseline(baseline_ptr, baseline_ptr + num_rows);
+
+    constexpr int kThreads = 8;
+    constexpr int kIters = 4;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    std::vector<std::vector<uint32_t>> outputs(kThreads * kIters);
+    std::vector<uint8_t> ok(kThreads * kIters, 0);
+
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int it = 0; it < kIters; ++it) {
+                auto res = cluster.Assign(*query_ds);
+                const int slot = t * kIters + it;
+                if (res.has_value() && res.value()->GetRows() == num_rows) {
+                    const auto* ptr = static_cast<const uint32_t*>(res.value()->GetTensor());
+                    outputs[slot].assign(ptr, ptr + num_rows);
+                    ok[slot] = 1;
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    for (int i = 0; i < kThreads * kIters; ++i) {
+        REQUIRE(ok[i] == 1);
+        REQUIRE(outputs[i] == baseline);
     }
 }
