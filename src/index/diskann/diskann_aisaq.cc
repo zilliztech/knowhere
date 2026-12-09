@@ -417,7 +417,8 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
                                                      true,
                                                      static_cast<uint32_t>(build_conf.inline_pq.value()),
                                                      rearrange,
-                                                     build_conf.num_entry_points.value()};
+                                                     build_conf.num_entry_points.value(),
+                                                     op_context};
     RETURN_IF_ERROR(TryDiskANNCall([&]() {
         int res = diskann::build_disk_index<DataType>(aisaq_internal_build_config, *navigation);
         if (res != 0)
@@ -425,8 +426,10 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
     }));
 
     navigation = std::make_unique<diskann::PQNavigationStore>(false, aisaq_internal_build_config.rearrange);
-    RETURN_IF_ERROR(
-        TryDiskANNCall([&]() { diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName()); }));
+    RETURN_IF_ERROR(TryDiskANNCall([&]() {
+        knowhere::checkCancellation(op_context);
+        diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName());
+    }));
     // Register navigation, graph and SSD files through one collected list.
     for (auto& filename :
          GetNecessaryFilenames(index_prefix_, need_norm, true, true, aisaq_internal_build_config.rearrange,

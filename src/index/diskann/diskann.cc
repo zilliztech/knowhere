@@ -471,6 +471,9 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
     if (!navigation->IsCompatible(datatype_v<DataType>, false)) {
         return Status::invalid_args;
     }
+    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+        return Status::cancelled;
+    }
     if (AnyIndexFileExist(build_conf.index_prefix.value(), *navigation)) {
         LOG_KNOWHERE_ERROR_ << "This index prefix already has index files." << std::endl;
         return Status::disk_file_error;
@@ -478,6 +481,9 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
     if (!LoadFile(build_conf.data_path.value())) {
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building." << std::endl;
         return Status::disk_file_error;
+    }
+    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
+        return Status::cancelled;
     }
     auto data_path = build_conf.data_path.value();
 
@@ -523,6 +529,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
                                                        build_conf.accelerate_build.value(),
                                                        static_cast<uint32_t>(num_nodes_to_cache),
                                                        build_conf.shuffle_build.value()};
+    diskann_internal_build_config.op_context = op_context;
     RETURN_IF_ERROR(TryDiskANNCall([&]() {
         int res = diskann::build_disk_index<DataType>(diskann_internal_build_config, *navigation);
         if (res != 0)
@@ -530,8 +537,10 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
                                         -1);
     }));
 
-    RETURN_IF_ERROR(
-        TryDiskANNCall([&]() { diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName()); }));
+    RETURN_IF_ERROR(TryDiskANNCall([&]() {
+        knowhere::checkCancellation(op_context);
+        diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName());
+    }));
     // Register navigation, graph and SSD files through one collected list.
     for (auto& filename : GetNecessaryFilenames(index_prefix_, need_norm, true, true, *navigation)) {
         if (!AddFile(filename)) {

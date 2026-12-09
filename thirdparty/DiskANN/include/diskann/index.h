@@ -34,6 +34,10 @@ namespace boost {
 #endif
 }  // namespace boost
 
+namespace milvus {
+struct OpContext;
+}  // namespace milvus
+
 namespace diskann {
   inline double estimate_ram_usage(_u64 size, _u32 dim, _u32 datasize,
                                    _u32 degree, bool is_gpu=false, double max_fraction=0.06) {
@@ -132,6 +136,10 @@ namespace diskann {
     size_t get_num_points();
 
     size_t return_max_points();
+
+    void set_op_context(const milvus::OpContext *op_context) noexcept {
+      _op_context = op_context;
+    }
 
     void build(const char *filename, const size_t num_points_to_load,
                Parameters              &parameters,
@@ -413,5 +421,6 @@ namespace diskann {
 
     std::shared_ptr<knowhere::ThreadPool> _build_thread_pool;
     std::shared_ptr<knowhere::ThreadPool> _search_thread_pool;
+    const milvus::OpContext              *_op_context = nullptr;
   };
 }  // namespace diskann

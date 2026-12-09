@@ -23,7 +23,9 @@
 #include "diskann/partition_and_pq.h"
 #include "diskann/percentile_stats.h"
 #include "diskann/ssd_graph_index.h"
+#include <folly/ScopeGuard.h>
 #include "knowhere/comp/task.h"
+#include "knowhere/context.h"
 #include "tsl/robin_set.h"
 #ifdef KNOWHERE_WITH_CUVS
 #include "diskann/diskann_gpu.h"
@@ -484,7 +486,15 @@ namespace diskann {
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build, double sampling_rate,
       double ram_budget, std::string mem_index_path, std::string medoids_file,
-      std::string centroids_file) {
+      std::string centroids_file, const milvus::OpContext *op_context) {
+    knowhere::checkCancellation(op_context);
+    auto cleanup_mem_index_on_failure = folly::makeGuard([&]() {
+      std::remove(mem_index_path.c_str());
+      std::string mem_index_data = mem_index_path + ".data";
+      std::remove(mem_index_data.c_str());
+      std::remove(medoids_file.c_str());
+      std::remove(centroids_file.c_str());
+    });
     size_t base_num, base_dim;
     uint32_t shard_r = 2*R/3;
     diskann::get_bin_metadata(base_file, base_num, base_dim);
@@ -529,6 +539,7 @@ namespace diskann {
       std::unique_ptr<diskann::Index<T>> _pvamanaIndex =
           std::unique_ptr<diskann::Index<T>>(new diskann::Index<T>(
               compareMetric, ip_prepared, base_dim, base_num, false, false));
+      _pvamanaIndex->set_op_context(op_context);
       bool built_with_gpu=false;
 #ifdef KNOWHERE_WITH_CUVS
        //currently cuvs vamana build only supports L2Expanded metric
@@ -568,14 +579,40 @@ namespace diskann {
 
       std::remove(medoids_file.c_str());
       std::remove(centroids_file.c_str());
+      cleanup_mem_index_on_failure.dismiss();
       return _pvamanaIndex;
     }
 
     std::string merged_index_prefix = mem_index_path + "_tempFiles";
+    int num_parts = 0;
+    std::vector<folly::Future<folly::Unit>> next_shard;
+    auto cleanup_shards = folly::makeGuard([&]() {
+      for (auto &f : next_shard) {
+        f.wait();
+      }
+      std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
+      std::remove(cur_centroid_filepath.c_str());
+      for (int p = 0; p < num_parts; p++) {
+        std::string shard_base_file =
+            merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
+        std::string shard_id_file =
+            merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
+        std::string shard_index_file =
+            merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
+        std::string shard_index_file_data = shard_index_file + ".data";
+        std::remove(shard_base_file.c_str());
+        std::remove(shard_id_file.c_str());
+        std::remove(shard_index_file.c_str());
+        std::remove(shard_index_file_data.c_str());
+      }
+      std::remove(medoids_file.c_str());
+      std::remove(centroids_file.c_str());
+    });
     sampling_rate = std::min(sampling_rate, (double)(ram_budget*1024*1024*1024)/full_index_ram);
-    int         num_parts =
+    num_parts =
         partition_with_ram_budget<T>(base_file, sampling_rate, ram_budget,
                                      shard_r, merged_index_prefix, 2, use_gpu);
+    knowhere::checkCancellation(op_context);
 
     std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
     std::rename(cur_centroid_filepath.c_str(), centroids_file.c_str());
@@ -584,20 +621,22 @@ namespace diskann {
     auto thread_pool = knowhere::ThreadPool::GetGlobalBuildThreadPool();
     auto extract_shard = [&](int p) {
       std::string shard_prefix = merged_index_prefix + "_subshard-" + std::to_string(p);
-      return thread_pool->push([base_file, shard_prefix] {
+      return thread_pool->push([base_file, shard_prefix, op_context] {
+        knowhere::checkCancellation(op_context);
         retrieve_shard_data_from_ids<T>(base_file, shard_prefix + "_ids_uint32.bin", shard_prefix + ".bin");
       });
     };
-    std::vector<folly::Future<folly::Unit>> next_shard;
     if (num_parts > 0) {
       next_shard.emplace_back(extract_shard(0));
     }
     for (int p = 0; p < num_parts; p++) {
+      knowhere::checkCancellation(op_context);
       std::string shard_base_file =
           merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
 
       knowhere::WaitAllSuccess(next_shard);
       next_shard.clear();
+      knowhere::checkCancellation(op_context);
       if (p + 1 < num_parts) {
         next_shard.emplace_back(extract_shard(p + 1));
       }
@@ -623,6 +662,7 @@ namespace diskann {
 			  std::unique_ptr<diskann::Index<T>>(
 				  new diskann::Index<T>(compareMetric, ip_prepared, shard_base_dim,
 										shard_base_pts, false));  // TODO: Single?
+      _pvamanaIndex->set_op_context(op_context);
 #ifdef KNOWHERE_WITH_CUVS
        //currently cuvs vamana build only supports L2Expanded metric
        LOG_KNOWHERE_INFO_ << "vamana_build_and_write: ";
@@ -658,27 +698,12 @@ namespace diskann {
       std::remove(shard_base_file.c_str());
     }
 
+    knowhere::checkCancellation(op_context);
     diskann::merge_shards(merged_index_prefix + "_subshard-", "_mem.index",
                           merged_index_prefix + "_subshard-", "_ids_uint32.bin",
                           num_parts, R, mem_index_path, medoids_file);
 
-    // delete tempFiles
-    for (int p = 0; p < num_parts; p++) {
-      std::string shard_base_file =
-          merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
-      std::string shard_id_file = merged_index_prefix + "_subshard-" +
-                                  std::to_string(p) + "_ids_uint32.bin";
-      std::string shard_index_file =
-          merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
-      std::string shard_index_file_data = shard_index_file + ".data";
-
-      std::remove(shard_base_file.c_str());
-      std::remove(shard_id_file.c_str());
-      std::remove(shard_index_file.c_str());
-      std::remove(shard_index_file_data.c_str());
-    }
-    std::remove(medoids_file.c_str());
-    std::remove(centroids_file.c_str());
+    cleanup_mem_index_on_failure.dismiss();
     if (get_file_size(mem_index_path) < ram_budget * 1024 * 1024 * 1024) {
       auto total_vamana_index =
           std::unique_ptr<diskann::Index<T>>(new diskann::Index<T>(
@@ -695,7 +720,9 @@ namespace diskann {
       const std::string &sample_file, const NavigationStore &navigation,
       const unsigned                            entry_point,
       const std::vector<std::vector<unsigned>> &graph,
-      const std::string                        &cache_file) {
+      const std::string                        &cache_file,
+      const milvus::OpContext                  *op_context) {
+    knowhere::checkCancellation(op_context);
     if (num_nodes_to_cache <= 0) {
       LOG_KNOWHERE_INFO_
           << "The number of cache nodes <= 0, no need to generate cache files";
@@ -739,6 +766,7 @@ namespace diskann {
 
     for (_s64 i = 0; i < (int64_t) sample_num; i++) {
       futures.push_back(thread_pool->push([&, index = i]() {
+        knowhere::checkCancellation(op_context);
         // search params
         auto search_l = kSearchLForCache;
 
@@ -1630,6 +1658,40 @@ template<typename T>
         index_prefix_path + "_disk.index_pq_compressed.bin";
     // optional, used if build mem usage is enough to generate cached nodes
     std::string cached_nodes_file = get_cached_nodes_file(index_prefix_path);
+    std::string prepped_base_path = index_prefix_path + "_prepped_base.bin";
+    std::string norm_file_path =
+        get_disk_index_max_base_norm_file(disk_index_path);
+    std::string entry_points_file_path =
+        index_prefix_path + "_disk.index_entry_points.bin";
+
+    knowhere::checkCancellation(config.op_context);
+    auto cleanup_on_failure = folly::makeGuard([&]() {
+      std::vector<std::string> cleanup_files = {
+          prepped_base_path,
+          norm_file_path,
+          mem_index_path,
+          mem_index_path + ".data",
+          disk_index_path,
+          medoids_path,
+          centroids_path,
+          sample_data_file,
+          disk_pq_pivots_path,
+          get_pq_centroid_filename(disk_pq_pivots_path),
+          get_pq_rearrangement_perm_filename(disk_pq_pivots_path),
+          get_pq_chunk_offsets_filename(disk_pq_pivots_path),
+          disk_pq_compressed_vectors_path,
+          cached_nodes_file,
+          entry_points_file_path,
+          get_pq_compressed_filename(index_prefix_path),
+          get_pq_compressed_rearranged_filename(index_prefix_path),
+          GetNavigationMetadataFilename(index_prefix_path),
+      };
+      navigation.GetNecessaryFilenames(index_prefix_path, cleanup_files,
+                                       NavigationFilePurpose::Build);
+      for (const auto &f : cleanup_files) {
+        std::remove(f.c_str());
+      }
+    });
 
     // output a new base file which contains extra dimension with sqrt(1 -
     // ||x||^2/M^2) for every x, M is max norm of all points. Extra space on
@@ -1723,6 +1785,7 @@ template<typename T>
                           train_size, train_dim);
 
     if (use_disk_pq) {
+      knowhere::checkCancellation(config.op_context);
       if (disk_pq_dims > dim)
         disk_pq_dims = dim;
 
@@ -1730,26 +1793,30 @@ template<typename T>
                           << disk_pq_dims << " chunks ";
       generate_pq_pivots(train_data.get(), train_size, (uint32_t) dim, 256,
                          (uint32_t) disk_pq_dims, NUM_KMEANS_REPS,
-                         disk_pq_pivots_path, false);
+                         disk_pq_pivots_path, false, config.op_context);
       if (config.compare_metric == diskann::Metric::INNER_PRODUCT ||
           config.compare_metric == diskann::Metric::COSINE)
         generate_pq_data_from_pivots<float>(
             data_file_to_use.c_str(), 256, (uint32_t) disk_pq_dims,
-            disk_pq_pivots_path, disk_pq_compressed_vectors_path);
+            disk_pq_pivots_path, disk_pq_compressed_vectors_path,
+            config.op_context);
       else
         generate_pq_data_from_pivots<T>(
             data_file_to_use.c_str(), 256, (uint32_t) disk_pq_dims,
-            disk_pq_pivots_path, disk_pq_compressed_vectors_path);
+            disk_pq_pivots_path, disk_pq_compressed_vectors_path,
+            config.op_context);
     }
     LOG_KNOWHERE_DEBUG_ << "Training data loaded of size " << train_size;
+    knowhere::checkCancellation(config.op_context);
 
     NavigationBuildContext navigation_context{
         index_prefix_path,     data_file_to_use, knowhere::datatype_v<T>,
         config.compare_metric, points_num,       dim,
-        train_data.get(),      train_size};
+        train_data.get(),      train_size,       config.op_context};
     const int navigation_result = navigation.Build(navigation_context);
     if (navigation_result != 0)
       return navigation_result;
+    knowhere::checkCancellation(config.op_context);
 // Gopal. Splitting diskann_dll into separate DLLs for search and build.
 // This code should only be available in the "build" DLL.
 #if defined(RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && \
@@ -1761,7 +1828,8 @@ template<typename T>
     auto vamana_index = diskann::build_merged_vamana_index<T>(
         data_file_to_use.c_str(), ip_prepared, diskann::Metric::L2, L, R,
         config.accelerate_build, config.shuffle_build, p_val, indexing_ram_budget, mem_index_path,
-        medoids_path, centroids_path);
+        medoids_path, centroids_path, config.op_context);
+    knowhere::checkCancellation(config.op_context);
     auto graph_e = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> graph_diff = graph_e - graph_s;
     LOG_KNOWHERE_INFO_ << "Training graph cost: " << graph_diff.count() << "s";
@@ -1843,20 +1911,23 @@ template<typename T>
           generate_cache_list_from_graph<T>(
               config.num_nodes_to_cache, config.max_degree,
               config.compare_metric, sample_data_file, navigation, entry_point,
-              *final_graph, cached_nodes_file);
+              *final_graph, cached_nodes_file, config.op_context);
         }
       }
     }
+    knowhere::checkCancellation(config.op_context);
     auto                          e = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> diff = e - s;
     LOG_KNOWHERE_INFO_ << "Indexing time: " << diff.count();
 
-    if (config.compare_metric == diskann::Metric::INNER_PRODUCT) {
+    if (config.compare_metric == diskann::Metric::INNER_PRODUCT ||
+        config.compare_metric == diskann::Metric::COSINE) {
       std::remove(data_file_to_use.c_str());
     }
     std::remove(mem_index_path.c_str());
     if (use_disk_pq)
       std::remove(disk_pq_compressed_vectors_path.c_str());
+    cleanup_on_failure.dismiss();
     return 0;
   }
 
@@ -1937,62 +2008,72 @@ template<typename T>
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file,
+      const milvus::OpContext *op_context);
   template std::unique_ptr<diskann::Index<float>>
   build_merged_vamana_index<float>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file,
+      const milvus::OpContext *op_context);
   template std::unique_ptr<diskann::Index<uint8_t>>
   build_merged_vamana_index<uint8_t>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file,
+      const milvus::OpContext *op_context);
   template std::unique_ptr<diskann::Index<knowhere::fp16>>
   build_merged_vamana_index<knowhere::fp16>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file,
+      const milvus::OpContext *op_context);
   template std::unique_ptr<diskann::Index<knowhere::bf16>>
   build_merged_vamana_index<knowhere::bf16>(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
       unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
       double sampling_rate, double ram_budget, std::string mem_index_path,
-      std::string medoids_path, std::string centroids_file);
+      std::string medoids_path, std::string centroids_file,
+      const milvus::OpContext *op_context);
 
   template void generate_cache_list_from_graph<int8_t>(
       _u64 num_nodes_to_cache, unsigned R, const diskann::Metric compare_metric,
       const std::string &sample_file, const NavigationStore &navigation,
       const unsigned                            entry_point,
       const std::vector<std::vector<unsigned>> &graph,
-      const std::string                        &cache_file);
+      const std::string                        &cache_file,
+      const milvus::OpContext                  *op_context);
   template void generate_cache_list_from_graph<float>(
       _u64 num_nodes_to_cache, unsigned R, const diskann::Metric compare_metric,
       const std::string &sample_file, const NavigationStore &navigation,
       const unsigned                            entry_point,
       const std::vector<std::vector<unsigned>> &graph,
-      const std::string                        &cache_file);
+      const std::string                        &cache_file,
+      const milvus::OpContext                  *op_context);
   template void generate_cache_list_from_graph<uint8_t>(
       _u64 num_nodes_to_cache, unsigned R, const diskann::Metric compare_metric,
       const std::string &sample_file, const NavigationStore &navigation,
       const unsigned                            entry_point,
       const std::vector<std::vector<unsigned>> &graph,
-      const std::string                        &cache_file);
+      const std::string                        &cache_file,
+      const milvus::OpContext                  *op_context);
   template void generate_cache_list_from_graph<knowhere::fp16>(
       _u64 num_nodes_to_cache, unsigned R, const diskann::Metric compare_metric,
       const std::string &sample_file, const NavigationStore &navigation,
       const unsigned                            entry_point,
       const std::vector<std::vector<unsigned>> &graph,
-      const std::string                        &cache_file);
+      const std::string                        &cache_file,
+      const milvus::OpContext                  *op_context);
   template void generate_cache_list_from_graph<knowhere::bf16>(
       _u64 num_nodes_to_cache, unsigned R, const diskann::Metric compare_metric,
       const std::string &sample_file, const NavigationStore &navigation,
       const unsigned                            entry_point,
       const std::vector<std::vector<unsigned>> &graph,
-      const std::string                        &cache_file);
+      const std::string                        &cache_file,
+      const milvus::OpContext                  *op_context);
   template void create_aisaq_layout<float>(
             const std::string base_file,
             const std::string mem_index_file,

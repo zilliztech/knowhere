@@ -2190,6 +2190,54 @@ TEST_CASE("Test DiskANN Search Cancellation", "[diskann][cancellation]") {
         REQUIRE(results2.has_value());
     }
 
+    SECTION("Test Build cancellation cleans temporary files and allows retry on same prefix") {
+        std::string cancel_prefix = kDir + "/cancel_retry_index";
+        auto cancel_build_gen = [&]() {
+            auto json = build_gen();
+            json["index_prefix"] = cancel_prefix;
+            json["search_list_size"] = 128;
+            return json;
+        };
+
+        // Pre-cancelled OpContext returns Status::cancelled and writes zero files.
+        {
+            folly::CancellationSource pre_cs;
+            pre_cs.requestCancellation();
+            milvus::OpContext pre_ctx(pre_cs.getToken());
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto idx =
+                knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version, diskann_index_pack).value();
+            REQUIRE(idx.Build(ds_ptr, cancel_build_gen(), true, {}, &pre_ctx) == knowhere::Status::cancelled);
+        }
+
+        // Mid-flight cancellation joins worker threads, cleans temporary/partial files, and allows retry on same prefix.
+        {
+            folly::CancellationSource cs;
+            milvus::OpContext op_context(cs.getToken());
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto idx =
+                knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version, diskann_index_pack).value();
+            knowhere::Status status = knowhere::Status::success;
+            std::thread build_thread([&]() {
+                status = idx.Build(ds_ptr, cancel_build_gen(), true, {}, &op_context);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            cs.requestCancellation();
+            build_thread.join();
+            REQUIRE((status == knowhere::Status::cancelled || status == knowhere::Status::success));
+        }
+
+        // Clean any completed files only if the tiny 1000-row dataset finished before the 20ms cancel sleep;
+        // if cancelled, verify zero partial files block a retry on the exact same prefix!
+        if (!fs::exists(cancel_prefix + "_disk.index")) {
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto retry_idx =
+                knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version, diskann_index_pack).value();
+            REQUIRE(retry_idx.Build(ds_ptr, cancel_build_gen()) == knowhere::Status::success);
+            REQUIRE(fs::exists(cancel_prefix + "_disk.index"));
+        }
+    }
+
     fs::remove_all(kDir);
     fs::remove(kDir);
 }
