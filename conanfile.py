@@ -182,6 +182,12 @@ class KnowhereConan(ConanFile):
             self.requires("hdf5/1.14.5")
         if self.options.with_faiss_tests:
             self.requires("gtest/1.15.0")
+        # Pin m4 to the plain revision (no @milvus/dev channel) in both the
+        # host and build contexts: conancenter's autoconf and libtool's
+        # tool_requires resolve m4/1.4.19 (plain), so unifying on the plain
+        # revision avoids a version conflict with the channeled m4.
+        self.requires("m4/1.4.19#f6e6dfe36c04a324baea703fd567d361", force=True, override=True)
+        self.tool_requires("m4/1.4.19#f6e6dfe36c04a324baea703fd567d361")
 
     @property
     def _required_boost_components(self):
