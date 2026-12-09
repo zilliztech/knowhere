@@ -11,12 +11,13 @@
 
 #include "knowhere/feder/DiskANN.h"
 
+#include <folly/ScopeGuard.h>
+
 #include <cstdint>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <unordered_set>
-#include <folly/ScopeGuard.h>
 
 #include "diskann/aux_utils.h"
 #include "diskann/linux_aligned_file_reader.h"
@@ -476,9 +477,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
         return Status::disk_file_error;
     }
     const auto index_prefix = build_conf.index_prefix.value();
-    auto cleanup_on_failure = folly::makeGuard([&]() {
-        diskann::CleanupBuildArtifacts(index_prefix, *navigation);
-    });
+    auto cleanup_on_failure = folly::makeGuard([&]() { diskann::CleanupBuildArtifacts(index_prefix, *navigation); });
     if (!LoadFile(build_conf.data_path.value())) {
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building." << std::endl;
         return Status::disk_file_error;
@@ -619,9 +618,8 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
 
     // Save the emb_list offset information to the index file
     {
-        auto cleanup_emb_list_on_failure = folly::makeGuard([&]() {
-            diskann::CleanupBuildArtifacts(index_prefix_, *navigation);
-        });
+        auto cleanup_emb_list_on_failure =
+            folly::makeGuard([&]() { diskann::CleanupBuildArtifacts(index_prefix_, *navigation); });
         if (isCancelled(op_context)) {
             return Status::cancelled;
         }
