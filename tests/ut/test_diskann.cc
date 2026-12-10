@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <folly/ScopeGuard.h>
 #include <sys/resource.h>
 
 #include <atomic>
@@ -35,6 +36,7 @@
 #include "index/diskann/pq_navigation_config.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/knowhere_check.h"
+#include "knowhere/comp/knowhere_config.h"
 #include "knowhere/expected.h"
 #include "knowhere/feder/DiskANN.h"
 #include "knowhere/index/index_factory.h"
@@ -2188,6 +2190,70 @@ TEST_CASE("Test DiskANN Search Cancellation", "[diskann][cancellation]") {
         milvus::OpContext op_context(cs.getToken());
         auto results2 = diskann.Search(query_ds, search_gen(), nullptr, &op_context);
         REQUIRE(results2.has_value());
+    }
+
+    SECTION("Test Build cancellation cleans temporary files and allows retry on same prefix") {
+        std::string cancel_prefix = kDir + "/cancel_retry_index";
+        auto cancel_build_gen = [&]() {
+            auto json = build_gen();
+            json["index_prefix"] = cancel_prefix;
+            json["search_list_size"] = 128;
+            return json;
+        };
+
+        const auto configured_pool_size = knowhere::KnowhereConfig::GetBuildThreadPoolSize();
+        const auto prev_pool_size =
+            configured_pool_size > 0 ? configured_pool_size : std::max<size_t>(2, std::thread::hardware_concurrency());
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(1);
+        auto restore_pool =
+            folly::makeGuard([&]() { knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size); });
+
+        // Pre-cancelled OpContext returns Status::cancelled and writes zero files.
+        {
+            folly::CancellationSource pre_cs;
+            pre_cs.requestCancellation();
+            milvus::OpContext pre_ctx(pre_cs.getToken());
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto idx = knowhere::IndexFactory::Instance()
+                           .Create<knowhere::fp32>(index_type, version, diskann_index_pack)
+                           .value();
+            REQUIRE(idx.Build(ds_ptr, cancel_build_gen(), true, {}, &pre_ctx) == knowhere::Status::cancelled);
+        }
+
+        // Mid-flight cancellation joins worker threads, cleans temporary/partial files, and allows retry on same
+        // prefix.
+        {
+            folly::CancellationSource cs;
+            milvus::OpContext op_context(cs.getToken());
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto idx = knowhere::IndexFactory::Instance()
+                           .Create<knowhere::fp32>(index_type, version, diskann_index_pack)
+                           .value();
+            knowhere::Status status = knowhere::Status::success;
+            std::thread build_thread([&]() { status = idx.Build(ds_ptr, cancel_build_gen(), true, {}, &op_context); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            cs.requestCancellation();
+            build_thread.join();
+            REQUIRE((status == knowhere::Status::cancelled || status == knowhere::Status::success));
+            if (status == knowhere::Status::cancelled) {
+                diskann::PQNavigationStore nav;
+                for (const auto& artifact : diskann::CollectAllBuildArtifacts(cancel_prefix, nav)) {
+                    REQUIRE_FALSE(fs::exists(artifact));
+                }
+            }
+        }
+
+        // Clean any completed files only if the tiny 1000-row dataset finished before the cancel sleep;
+        // if cancelled, verify zero partial files block a retry on the exact same prefix!
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
+        if (!fs::exists(cancel_prefix + "_disk.index")) {
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto retry_idx = knowhere::IndexFactory::Instance()
+                                 .Create<knowhere::fp32>(index_type, version, diskann_index_pack)
+                                 .value();
+            REQUIRE(retry_idx.Build(ds_ptr, cancel_build_gen()) == knowhere::Status::success);
+            REQUIRE(fs::exists(cancel_prefix + "_disk.index"));
+        }
     }
 
     fs::remove_all(kDir);
