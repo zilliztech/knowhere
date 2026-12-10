@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
 #include "index/data_view_dense_index/data_view_index_config.h"
@@ -22,7 +23,9 @@
 #include "knowhere/version.h"
 #include "simd/hook.h"
 #ifdef KNOWHERE_WITH_DISKANN
+#include "index/diskann/aisaq_config.h"
 #include "index/diskann/diskann_config.h"
+#include "index/diskann/pq_navigation_config.h"
 #endif
 #ifdef KNOWHERE_WITH_CUVS
 #include "index/gpu_cuvs/gpu_cuvs_cagra_config.h"
@@ -638,8 +641,43 @@ TEST_CASE("Test config json parse", "[config]") {
             checkBuildConfig(knowhere::IndexEnum::INDEX_DISKANN, json);
             s = knowhere::Config::Load(train_cfg, json, knowhere::TRAIN);
             CHECK(s == knowhere::Status::success);
-            CHECK_EQ(128, train_cfg.search_list_size.value());
+            CHECK_EQ(56, train_cfg.max_degree.value());
+            CHECK_EQ(100, train_cfg.search_list_size.value());
+            CHECK(train_cfg.search_cache_budget_gb_ratio.value() == Catch::Approx(0.1f));
             CHECK_EQ("L2", train_cfg.metric_type.value());
+        }
+
+        {
+            knowhere::AisaqConfig aisaq_train_cfg;
+            auto aisaq_json = knowhere::Json::parse(R"({
+                "metric_type": "L2",
+                "index_prefix": "tmp",
+                "data_path": "/tmp",
+                "vec_field_size_gb": 2.0
+            })");
+            s = knowhere::Config::Load(aisaq_train_cfg, aisaq_json, knowhere::TRAIN);
+            CHECK(s == knowhere::Status::success);
+            CHECK_EQ(56, aisaq_train_cfg.max_degree.value());
+            CHECK_EQ(100, aisaq_train_cfg.search_list_size.value());
+            CHECK(aisaq_train_cfg.search_cache_budget_gb_ratio.value() == 0.0f);
+            const auto& pq_nav = static_cast<const knowhere::PQNavigationConfig&>(*aisaq_train_cfg.navigation);
+            CHECK(pq_nav.pq_code_budget_gb_ratio.value() == Catch::Approx(0.125f));
+            CHECK(pq_nav.pq_code_budget_gb.value() == Catch::Approx(0.25f));
+        }
+
+        {
+            knowhere::DiskANNConfig explicit_budget_cfg;
+            auto explicit_json = knowhere::Json::parse(R"({
+                "metric_type": "L2",
+                "index_prefix": "tmp",
+                "data_path": "/tmp",
+                "pq_code_budget_gb": 0.25,
+                "vec_field_size_gb": 10.0
+            })");
+            s = knowhere::Config::Load(explicit_budget_cfg, explicit_json, knowhere::TRAIN);
+            CHECK(s == knowhere::Status::success);
+            const auto& pq_nav = static_cast<const knowhere::PQNavigationConfig&>(*explicit_budget_cfg.navigation);
+            CHECK(pq_nav.pq_code_budget_gb.value() == Catch::Approx(0.25f));
         }
 
         {

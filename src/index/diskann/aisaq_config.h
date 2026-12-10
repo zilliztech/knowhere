@@ -35,6 +35,13 @@ class AisaqConfig : public DiskANNConfig {
     CFG_INT num_entry_points;
 
     KNOWHERE_DECLARE_CONFIG(AisaqConfig) {
+        KNOWHERE_CONFIG_DECLARE_FIELD(search_cache_budget_gb_ratio)
+            .description("the ratio of the size reserved for the search cache to the size of the raw data.")
+            .set_default(0)
+            .set_range(0, std::numeric_limits<CFG_FLOAT::value_type>::max())
+            .for_train()
+            .for_deserialize();
+
         // Block AiSAQ parameters
 
         KNOWHERE_CONFIG_DECLARE_FIELD(beamwidth)

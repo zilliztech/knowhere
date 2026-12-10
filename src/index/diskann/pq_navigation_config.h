@@ -22,7 +22,7 @@ class PQNavigationConfig : public NavigationConfig {
     PQNavigationConfig() {
         KNOWHERE_CONFIG_DECLARE_FIELD(pq_code_budget_gb_ratio)
             .description("the size of PQ compared with vector field data")
-            .set_default(0)
+            .set_default(0.125f)
             .set_range(0, std::numeric_limits<CFG_FLOAT::value_type>::max())
             .for_train();
         KNOWHERE_CONFIG_DECLARE_FIELD(pq_code_budget_gb)
@@ -35,15 +35,17 @@ class PQNavigationConfig : public NavigationConfig {
     Load(const Json& json, PARAM_TYPE type, float vec_field_size_gb, std::string* error) override {
         auto status = NavigationConfig::Load(json, type, vec_field_size_gb, error);
         if (status == Status::success && type == PARAM_TYPE::TRAIN) {
+            const bool has_budget = json.contains("pq_code_budget_gb");
+            const bool has_ratio = json.contains("pq_code_budget_gb_ratio");
             // A positive ratio remains valid before the vector field size is known.
-            if ((json.contains("pq_code_budget_gb") || json.contains("pq_code_budget_gb_ratio")) &&
-                pq_code_budget_gb.value_or(0) <= 0 && pq_code_budget_gb_ratio.value() <= 0) {
+            if ((has_budget || has_ratio) && pq_code_budget_gb.value_or(0) <= 0 &&
+                (!has_ratio || pq_code_budget_gb_ratio.value() <= 0)) {
                 return HandleError(error,
                                    "PQ navigation requires positive pq_code_budget_gb or pq_code_budget_gb_ratio",
                                    Status::invalid_args);
             }
-            pq_code_budget_gb =
-                std::max(pq_code_budget_gb.value_or(0), pq_code_budget_gb_ratio.value() * vec_field_size_gb);
+            const float effective_ratio = (has_budget && !has_ratio) ? 0.0f : pq_code_budget_gb_ratio.value();
+            pq_code_budget_gb = std::max(pq_code_budget_gb.value_or(0), effective_ratio * vec_field_size_gb);
             if (!std::isfinite(pq_code_budget_gb.value())) {
                 return HandleError(error, "Derived pq_code_budget_gb must be finite", Status::invalid_args);
             }

@@ -16,6 +16,11 @@
 #include "navigation_config.h"
 
 namespace knowhere {
+
+namespace {
+constexpr const CFG_INT::value_type kDiskANNDefaultSearchListSizeForBuild = 100;
+}  // namespace
+
 class DiskANNConfig : public DiskANNSSDConfig {
  public:
     CFG_STRING quant_type;
@@ -28,6 +33,17 @@ class DiskANNConfig : public DiskANNSSDConfig {
             .for_train()
             .for_deserialize()
             .for_static();
+        KNOWHERE_CONFIG_DECLARE_FIELD(max_degree)
+            .description("the degree of the graph index.")
+            .set_default(56)
+            .set_range(1, 2048)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(search_cache_budget_gb_ratio)
+            .description("the ratio of the size reserved for the search cache to the size of the raw data.")
+            .set_default(0.1f)
+            .set_range(0, std::numeric_limits<CFG_FLOAT::value_type>::max())
+            .for_train()
+            .for_deserialize();
     }
 
     Status
@@ -38,6 +54,14 @@ class DiskANNConfig : public DiskANNSSDConfig {
         if (type == PARAM_TYPE::TRAIN || type == PARAM_TYPE::STATIC)
             navigation = CreateNavigationConfig(quant_type.value_or("PQ"));
         return navigation ? navigation->Load(json, type, vec_field_size_gb.value_or(0), error) : Status::success;
+    }
+
+    Status
+    CheckAndAdjust(PARAM_TYPE param_type, std::string* err_msg) override {
+        if (param_type == PARAM_TYPE::TRAIN && !search_list_size.has_value()) {
+            search_list_size = kDiskANNDefaultSearchListSizeForBuild;
+        }
+        return DiskANNSSDConfig::CheckAndAdjust(param_type, err_msg);
     }
 };
 }  // namespace knowhere
