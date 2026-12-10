@@ -119,7 +119,8 @@ class AdaptiveStore {
     void
     Clear() {
         dense_values_.Clear();
-        sparse_values_ = {};
+        // Release the bucket array as well when a backend takes ownership of row translation.
+        sparse_values_ = decltype(sparse_values_){};
         use_sparse_ = false;
     }
 

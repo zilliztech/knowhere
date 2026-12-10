@@ -18,9 +18,6 @@
 namespace knowhere::sparse::inverted {
 
 inline constexpr uint32_t kInvertedIndexFileFormatVersion = 1;
-// SINDI files that carry a SINDI_DOC_ORDER section use this version, so readers without
-// document-order support reject them instead of returning internal ids.
-inline constexpr uint32_t kInvertedIndexFileFormatVersionDocOrder = 2;
 inline constexpr size_t kInvertedIndexHeaderReservedBytes = 12;
 inline constexpr size_t kInvertedIndexFileHeaderSize = sizeof(uint32_t) * 5 + kInvertedIndexHeaderReservedBytes;
 inline constexpr size_t kInvertedIndexSectionCountSize = sizeof(uint32_t);
@@ -97,6 +94,13 @@ struct InvertedIndexSectionHeader {
     uint64_t offset;
     uint64_t size;
 };
+
+struct SindiDocOrderHeader {
+    uint32_t version = 1;
+    uint32_t method = 1;            // BP-kmeans
+    uint64_t public_row_count = 0;  // Zero for a permutation of the input rows.
+};
+static_assert(sizeof(SindiDocOrderHeader) == 16);
 
 inline uint64_t
 first_section_offset(uint32_t nr_sections) {

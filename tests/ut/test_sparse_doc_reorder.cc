@@ -9,9 +9,11 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -19,6 +21,7 @@
 
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "folly/ScopeGuard.h"
 #include "index/sparse/doc_reorder.h"
 #include "index/sparse/inverted_index_format.h"
 #include "io/memory_io.h"
@@ -30,17 +33,19 @@
 namespace {
 
 using knowhere::sparse::inverted::InvertedIndexSectionType;
+using knowhere::sparse::inverted::SindiDocOrderHeader;
 
 constexpr int32_t kVersion = 11;
 
-bool
-HasSection(const knowhere::BinaryPtr& binary, InvertedIndexSectionType type) {
+std::optional<knowhere::sparse::inverted::InvertedIndexSectionHeader>
+FindSection(const knowhere::BinaryPtr& binary, InvertedIndexSectionType type) {
     knowhere::MemoryIOReader reader(binary->data.get(), binary->size);
     reader.advance(knowhere::sparse::inverted::kInvertedIndexFileHeaderSize);
     uint32_t nr_sections = 0;
     reader.read(&nr_sections, sizeof(uint32_t));
     const auto headers = knowhere::sparse::inverted::read_section_headers(reader, nr_sections);
-    return knowhere::sparse::inverted::find_section_header(headers, type) != nullptr;
+    const auto* header = knowhere::sparse::inverted::find_section_header(headers, type);
+    return header ? std::optional{*header} : std::nullopt;
 }
 
 // Four topics with disjoint vocabularies, documents interleaved by topic. Each document
@@ -77,10 +82,10 @@ Rows(const knowhere::DataSetPtr& ds) {
 }
 
 uint32_t
-FormatVersion(const knowhere::BinaryPtr& binary) {
-    uint32_t version = 0;
-    std::memcpy(&version, binary->data.get(), sizeof(version));
-    return version;
+ReadU32(const knowhere::BinaryPtr& binary, size_t offset = 0) {
+    uint32_t word;
+    std::memcpy(&word, binary->data.get() + offset, sizeof(word));
+    return word;
 }
 
 // Every nonzero score per query from an index's iterator, keyed by row id.
@@ -208,17 +213,29 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     const int32_t nb = 5000;
     const int32_t dim = 400;
     const int32_t nq = 20;
-    auto [metric, quant, h2, refine] = GENERATE(table<std::string, std::string, bool, bool>({
-        {knowhere::metric::IP, "", false, false},
-        {knowhere::metric::BM25, "", false, false},
-        {knowhere::metric::BM25, "u8", false, false},
-        {knowhere::metric::BM25, "u4_lut", false, false},
-        {knowhere::metric::IP, "fp16", true, false},
-        {knowhere::metric::IP, "fp16", true, true},
-        {knowhere::metric::BM25, "u8", true, false},
+    auto [metric, quant, h2, refine, nullable] = GENERATE(table<std::string, std::string, bool, bool, bool>({
+        {knowhere::metric::IP, "", false, false, false},
+        {knowhere::metric::BM25, "", false, false, false},
+        {knowhere::metric::BM25, "u8", false, false, false},
+        {knowhere::metric::BM25, "u4_lut", false, false, false},
+        {knowhere::metric::IP, "fp16", true, false, false},
+        {knowhere::metric::IP, "fp16", true, true, false},
+        {knowhere::metric::BM25, "u8", true, false, false},
+        {knowhere::metric::IP, "fp16", true, false, true},
+        {knowhere::metric::IP, "e5m7", false, true, true},
     }));
     const bool bm25 = metric == knowhere::metric::BM25;
     auto train_ds = bm25 ? GenSparseDataSetWithMaxVal(nb, dim, 0.95, 20, true) : GenSparseDataSet(nb, dim, 0.95);
+    const int32_t public_rows = nullable ? 2 * nb + 5 : nb;
+    const size_t logical_count = nullable ? public_rows : 0;
+    std::vector<int32_t> public_ids;
+    if (nullable) {
+        public_ids.resize(nb);
+        for (int32_t i = 0; i < nb; ++i) {
+            public_ids[i] = 2 * ((17 * i) % nb);
+        }
+        train_ds->SetIdMapData(knowhere::IdMapData::FromIds(public_ids.data(), nb, public_rows));
+    }
     auto query_ds =
         bm25 ? GenSparseDataSetWithMaxVal(nq, dim, 0.97, 3, false, 99) : GenSparseDataSet(nq, dim, 0.97, 99);
     const auto topk = GENERATE(10, 100);
@@ -229,7 +246,7 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
                          {knowhere::meta::BM25_K1, 1.2},
                          {knowhere::meta::BM25_B, 0.75},
                          {knowhere::meta::BM25_AVGDL, 100},
-                         {"sindi_window_size", 1024}};
+                         {"sindi_window_size", quant == "e5m7" ? 4096 : 1024}};
     if (!quant.empty()) {
         build["quant_type"] = quant;
     }
@@ -240,7 +257,7 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     auto reordered_build = build;
     reordered_build["sindi_doc_reorder"] = "bp_kmeans";
     reordered_build["sindi_h2"] = h2;
-    CAPTURE(metric, quant, topk, h2, refine);
+    CAPTURE(metric, quant, topk, h2, refine, nullable);
 
     const auto type = knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
     auto base = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
@@ -248,15 +265,29 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     auto idx = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
     REQUIRE(idx.Build(train_ds, reordered_build) == knowhere::Status::success);
     REQUIRE(idx.Count() == nb);
+    REQUIRE(idx.LogicalCount().value() == logical_count);
+    REQUIRE(idx.HasValidity().value() == nullable);
+    const auto exported = idx.ExportValidity().value();
+    REQUIRE(exported.has_value() == nullable);
+    if (nullable) {
+        REQUIRE(exported->packed_bits == base.ExportValidity().value()->packed_bits);
+        REQUIRE(exported->logical_row_count == public_rows);
+        REQUIRE(idx.Node()->GetIdMap().InToOutIds().empty());
+        REQUIRE(idx.Node()->GetIdMap().MapOutToIn(public_ids.front()) == -1);
+        REQUIRE_FALSE(base.Node()->GetIdMap().InToOutIds().empty());
+    }
 
     knowhere::BinarySet base_bs;
     knowhere::BinarySet bs;
     REQUIRE(base.Serialize(base_bs) == knowhere::Status::success);
     REQUIRE(idx.Serialize(bs) == knowhere::Status::success);
-    REQUIRE_FALSE(HasSection(base_bs.GetByName(type), InvertedIndexSectionType::SINDI_DOC_ORDER));
-    REQUIRE(HasSection(bs.GetByName(type), InvertedIndexSectionType::SINDI_DOC_ORDER));
-    REQUIRE(FormatVersion(base_bs.GetByName(type)) == knowhere::sparse::inverted::kInvertedIndexFileFormatVersion);
-    REQUIRE(FormatVersion(bs.GetByName(type)) == knowhere::sparse::inverted::kInvertedIndexFileFormatVersionDocOrder);
+    REQUIRE_FALSE(FindSection(base_bs.GetByName(type), InvertedIndexSectionType::SINDI_DOC_ORDER));
+    auto order = FindSection(bs.GetByName(type), InvertedIndexSectionType::SINDI_DOC_ORDER);
+    REQUIRE(order);
+    REQUIRE(ReadU32(base_bs.GetByName(type)) == 1);
+    REQUIRE(ReadU32(bs.GetByName(type)) == 1);
+    REQUIRE(ReadU32(bs.GetByName(type), order->offset) == 1);
+    REQUIRE(order->size == sizeof(SindiDocOrderHeader) + nb * sizeof(int32_t));
 
     const knowhere::BitsetView no_filter;
     auto expected = base.Search(query_ds, search, nullptr);
@@ -266,7 +297,7 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     SECTION("search") {
         auto actual = idx.Search(query_ds, search, nullptr);
         REQUIRE(actual.has_value());
-        RequireSameResults(*expected.value(), *actual.value(), oracle, no_filter, nb);
+        RequireSameResults(*expected.value(), *actual.value(), oracle, no_filter, public_rows);
     }
 
     SECTION("search with bitset") {
@@ -279,22 +310,24 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
             filtered_search["sindi_bm25_filter_threshold"] = 1.0;
             filtered_search["sindi_ip_filter_threshold"] = 1.0;
         }
-        auto bitset_data = GenerateBitsetWithRandomTbitsSet(nb, filtered * nb);
-        knowhere::BitsetView bitset(bitset_data.data(), nb, static_cast<size_t>(filtered * nb));
+        auto bitset_data = GenerateBitsetWithRandomTbitsSet(public_rows, filtered * public_rows);
+        knowhere::BitsetView bitset(bitset_data.data(), public_rows, static_cast<size_t>(filtered * public_rows));
         auto filtered_expected = base.Search(query_ds, filtered_search, bitset);
         auto actual = idx.Search(query_ds, filtered_search, bitset);
         REQUIRE(filtered_expected.has_value());
         REQUIRE(actual.has_value());
         RequireSameResults(*filtered_expected.value(), *actual.value(), AllScores(base, query_ds, search, bitset),
-                           bitset, nb);
+                           bitset, public_rows);
     }
 
     SECTION("a bitmap shorter than the index filters the trailing rows") {
-        const int64_t bits = nb - 1000;
+        const int64_t bits = public_rows - 1000;
         std::vector<uint8_t> bitset_data((bits + 7) / 8, 0);
         knowhere::BitsetView bitset(bitset_data.data(), bits, 0);
-        bitset.set_vector_count(nb);
-        REQUIRE_FALSE(bitset.empty());
+        if (!nullable) {
+            bitset.set_vector_count(nb);
+            REQUIRE_FALSE(bitset.empty());
+        }
         auto filtered_expected = base.Search(query_ds, search, bitset);
         auto actual = idx.Search(query_ds, search, bitset);
         REQUIRE(filtered_expected.has_value());
@@ -306,10 +339,16 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
         auto load = build;
         load["sindi_h2"] = h2;
         auto loaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
-        REQUIRE(loaded.Deserialize(bs, load) == knowhere::Status::success);
+        knowhere::LoadOptions options;
+        if (exported) {
+            options.validity = knowhere::ValidityView{exported->packed_bits.data(), exported->packed_bits.size(),
+                                                      exported->logical_row_count};
+        }
+        REQUIRE(loaded.Deserialize(bs, load, options) == knowhere::Status::success);
+        REQUIRE(loaded.LogicalCount().value() == logical_count);
         auto actual = loaded.Search(query_ds, search, nullptr);
         REQUIRE(actual.has_value());
-        RequireSameResults(*expected.value(), *actual.value(), oracle, no_filter, nb);
+        RequireSameResults(*expected.value(), *actual.value(), oracle, no_filter, public_rows);
 
         char path[] = "/tmp/knowhere_sindi_reorder_XXXXXX";
         const auto fd = mkstemp(path);
@@ -322,15 +361,33 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
         }
         auto mapped = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
         REQUIRE(mapped.DeserializeFromFile(path, load) == knowhere::Status::success);
+        REQUIRE(mapped.LogicalCount().value() == logical_count);
         auto mapped_result = mapped.Search(query_ds, search, nullptr);
         REQUIRE(mapped_result.has_value());
-        RequireSameResults(*expected.value(), *mapped_result.value(), oracle, no_filter, nb);
+        RequireSameResults(*expected.value(), *mapped_result.value(), oracle, no_filter, public_rows);
         std::remove(path);
     }
 
+    SECTION("range search returns public row ids") {
+        auto range = search;
+        range[knowhere::meta::RADIUS] = 0.0;
+        auto result = idx.RangeSearch(query_ds, range, no_filter);
+        REQUIRE(result.has_value());
+        const auto* lims = result.value()->GetLims();
+        for (int32_t q = 0; q < nq; ++q) {
+            auto remaining = oracle[q];
+            for (size_t i = lims[q]; i < lims[q + 1]; ++i) {
+                const auto id = result.value()->GetIds()[i];
+                REQUIRE(Close(remaining.at(id), result.value()->GetDistance()[i]));
+                remaining.erase(id);
+            }
+            REQUIRE(remaining.empty());
+        }
+    }
+
     SECTION("iterator scores are returned by row id") {
-        auto bitset_data = GenerateBitsetWithRandomTbitsSet(nb, nb / 2);
-        knowhere::BitsetView bitset(bitset_data.data(), nb, nb / 2);
+        auto bitset_data = GenerateBitsetWithRandomTbitsSet(public_rows, public_rows / 2);
+        knowhere::BitsetView bitset(bitset_data.data(), public_rows, public_rows / 2);
         auto base_its = base.AnnIterator(query_ds, search, bitset);
         auto its = idx.AnnIterator(query_ds, search, bitset);
         REQUIRE(base_its.has_value());
@@ -376,27 +433,25 @@ TEST_CASE("SINDI doc reorder corrupt order section is rejected", "[sparse][sindi
     REQUIRE(idx.Serialize(bs) == knowhere::Status::success);
     auto binary = bs.GetByName(type);
 
-    knowhere::MemoryIOReader reader(binary->data.get(), binary->size);
-    reader.advance(knowhere::sparse::inverted::kInvertedIndexFileHeaderSize);
-    uint32_t nr_sections = 0;
-    reader.read(&nr_sections, sizeof(uint32_t));
-    const auto headers = knowhere::sparse::inverted::read_section_headers(reader, nr_sections);
-    const auto* order =
-        knowhere::sparse::inverted::find_section_header(headers, InvertedIndexSectionType::SINDI_DOC_ORDER);
-    REQUIRE(order != nullptr);
+    const auto order = FindSection(binary, InvertedIndexSectionType::SINDI_DOC_ORDER).value();
 
     auto loaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
     REQUIRE(loaded.Deserialize(bs, build) == knowhere::Status::success);
 
-    SECTION("a file without the doc-order version") {
-        const uint32_t version = knowhere::sparse::inverted::kInvertedIndexFileFormatVersion;
-        std::memcpy(binary->data.get(), &version, sizeof(version));
-        auto rejected = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
-        REQUIRE(rejected.Deserialize(bs, build) != knowhere::Status::success);
+    SECTION("an unsupported file version") {
+        const uint32_t unknown_version = 99;
+        std::memcpy(binary->data.get(), &unknown_version, sizeof(unknown_version));
+        REQUIRE(loaded.Deserialize(bs, build) != knowhere::Status::success);
+    }
+
+    SECTION("the public row count must cover the stored rows") {
+        const SindiDocOrderHeader header{.public_row_count = static_cast<uint64_t>(nb - 1)};
+        std::memcpy(binary->data.get() + order.offset, &header, sizeof(header));
+        REQUIRE(loaded.Deserialize(bs, build) == knowhere::Status::invalid_serialized_index_type);
     }
 
     SECTION("an order that is not a permutation") {
-        auto* ids = reinterpret_cast<int32_t*>(binary->data.get() + order->offset + 2 * sizeof(uint32_t));
+        auto* ids = reinterpret_cast<int32_t*>(binary->data.get() + order.offset + sizeof(SindiDocOrderHeader));
         ids[1] = ids[0];
         auto rejected = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
         REQUIRE(rejected.Deserialize(bs, build) != knowhere::Status::success);
@@ -431,4 +486,162 @@ TEST_CASE("SINDI doc reorder parameter validation", "[sparse][sindi][reorder]") 
     implicit_sindi.erase(knowhere::indexparam::INVERTED_INDEX_ALGO);
     auto idx3 = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
     REQUIRE(idx3.Build(train_ds, implicit_sindi) == knowhere::Status::success);
+}
+
+TEST_CASE("SINDI nullable order survives sidecar import and reload", "[sparse][sindi][reorder][nullable]") {
+    std::vector<int> topics;
+    auto train = GenTopicDataSet(512, topics);
+    const size_t rows = train->GetRows();
+    const size_t logical_rows = 2 * rows + 5;
+    std::vector<uint8_t> bitmap((logical_rows + 7) / 8, 0);
+    for (size_t i = 0; i < rows; ++i) {
+        bitmap[2 * i / 8] |= uint8_t{1} << (2 * i % 8);
+    }
+    const knowhere::ValidityView validity{bitmap.data(), bitmap.size(), logical_rows};
+    const auto type = knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
+    const knowhere::Json cfg{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {"sindi_doc_reorder", "bp_kmeans"}};
+    char directory[] = "/tmp/knowhere_sindi_mapping_XXXXXX";
+    REQUIRE(mkdtemp(directory) != nullptr);
+    const auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+    const knowhere::MappingMmapOptions mmap{.search_ids = true, .retrieval_ids = true, .directory = directory};
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+    REQUIRE(index.Build(train, cfg) == knowhere::Status::success);
+    knowhere::BinarySet compact;
+    REQUIRE(index.Serialize(compact) == knowhere::Status::success);
+
+    // Replace an ordinary nullable index on the same handle. The previous sidecar used odd IDs.
+    auto plain = cfg;
+    plain.erase("sindi_doc_reorder");
+    std::vector<uint8_t> odd_bitmap = bitmap;
+    for (auto& byte : odd_bitmap) {
+        byte <<= 1;
+    }
+    train->SetIdMapData(knowhere::IdMapData::FromValidBitmap(odd_bitmap.data(), logical_rows));
+    REQUIRE(index.Build(train, plain) == knowhere::Status::success);
+    REQUIRE(index.Deserialize(compact, cfg, {.validity = knowhere::ValidityView{}}) == knowhere::Status::invalid_args);
+    REQUIRE(index.Deserialize(compact, cfg, {.validity = validity, .mmap = mmap}) == knowhere::Status::success);
+    REQUIRE(index.IsRowValid(0).value());
+    REQUIRE_FALSE(index.IsRowValid(1).value());
+    const knowhere::BitsetView filter(bitmap.data(), logical_rows);
+    const auto composed = index.Node()->PrepareBitset(filter).value().bitset.get_out_ids();
+    const auto& outer = index.Node()->GetIdMap();
+    REQUIRE(outer.InToOutIds().empty());
+    REQUIRE(outer.MapOutToIn(0) == -1);
+    REQUIRE(outer.InCount() == rows);
+    REQUIRE(outer.OutCount() == logical_rows);
+    std::vector<std::string> mapping_files;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        mapping_files.push_back(entry.path().filename().string());
+    }
+    REQUIRE(mapping_files.size() == 1);
+    REQUIRE(mapping_files.front().starts_with("in_to_out_ids."));
+    REQUIRE(composed.size() == rows);
+    const auto compact_binary = compact.GetByName(type);
+    const auto section = FindSection(compact_binary, InvertedIndexSectionType::SINDI_DOC_ORDER).value();
+    const auto* order =
+        reinterpret_cast<const int32_t*>(compact_binary->data.get() + section.offset + sizeof(SindiDocOrderHeader));
+    for (size_t i = 0; i < rows; ++i) {
+        REQUIRE(composed[i] == 2 * order[i]);
+        REQUIRE(index.Node()->MapOutToIn(composed[i]) == static_cast<int64_t>(i));
+    }
+    // Explicit input IDs can be a retained snapshot and may use sparse reverse storage.
+    auto preloaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+    std::vector<int32_t> explicit_ids(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        explicit_ids[i] = static_cast<int32_t>(16 * (rows - 1 - i));
+    }
+    auto& preloaded_map = preloaded.Node()->GetIdMap();
+    preloaded_map.SetType(knowhere::IdMap::Type::SEALED);
+    preloaded_map.AddFromData(knowhere::IdMapData::FromIds(explicit_ids.data(), rows, 16 * rows));
+    const auto input_snapshot = preloaded_map.InToOutIds();
+    REQUIRE(preloaded.Deserialize(compact, cfg) == knowhere::Status::success);
+    REQUIRE(preloaded_map.InToOutIds().empty());
+    REQUIRE(std::equal(explicit_ids.begin(), explicit_ids.end(), input_snapshot.data()));
+    REQUIRE(preloaded.Node()->MapOutToIn(explicit_ids[order[7]]) == 7);
+    const int64_t requested[] = {composed[7], -1, composed[0], 1, composed[7], static_cast<int64_t>(logical_rows)};
+    std::vector<int64_t> storage_ids;
+    REQUIRE(index.Node()->CompactOutToIn(requested, 6, storage_ids) == knowhere::Status::success);
+    REQUIRE(storage_ids == std::vector<int64_t>{7, 0, 7});
+    knowhere::BinarySet saved;
+    REQUIRE(index.Serialize(saved) == knowhere::Status::success);
+    const auto query = GenSparseDataSet(std::vector<std::map<int32_t, float>>{{{0, 1.0f}}}, train->GetDim());
+    const knowhere::Json search{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {knowhere::meta::TOPK, 1}};
+    auto iterator = index.AnnIterator(query, search, nullptr).value().front();
+    const knowhere::ValidityView odd{odd_bitmap.data(), odd_bitmap.size(), logical_rows};
+    REQUIRE(index.Deserialize(compact, cfg, {.validity = odd, .mmap = mmap}) == knowhere::Status::success);
+    REQUIRE(index.Node()->GetIdMap().InToOutIds().empty());
+    REQUIRE(index.Node()->MapOutToIn(2 * order[0] + 1) == 0);
+    REQUIRE(composed[0] == 2 * order[0]);
+    REQUIRE(iterator->HasNext().value());
+    REQUIRE(iterator->Next().value().first % 2 == 0);
+    REQUIRE(index.Search(query, search, nullptr).value()->GetIds()[0] % 2 == 1);
+    auto loaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+    REQUIRE(loaded.Build(train, plain) == knowhere::Status::success);
+    std::vector<uint8_t> extended = bitmap;
+    extended.push_back(0);
+    const knowhere::ValidityView longer{extended.data(), extended.size(), logical_rows + 8};
+    REQUIRE(loaded.Deserialize(saved, cfg, {.validity = longer}) == knowhere::Status::invalid_args);
+    REQUIRE_FALSE(loaded.IsRowValid(0).value());
+    REQUIRE(loaded.IsRowValid(1).value());
+    REQUIRE(loaded.Deserialize(saved, cfg) == knowhere::Status::success);
+    REQUIRE(loaded.Deserialize(saved, cfg, {.validity = validity}) == knowhere::Status::success);
+    REQUIRE(loaded.ExportValidity().value()->packed_bits == bitmap);
+    REQUIRE(loaded.Node()->GetIdMap().InToOutIds().empty());
+    REQUIRE(loaded.Node()->GetIdMap().MapOutToIn(0) == -1);
+    const auto restored = loaded.Node()->PrepareBitset(filter).value().bitset.get_out_ids();
+    const auto saved_binary = saved.GetByName(type);
+    const auto saved_order = FindSection(saved_binary, InvertedIndexSectionType::SINDI_DOC_ORDER).value();
+    const auto* embedded_ids =
+        reinterpret_cast<const int32_t*>(saved_binary->data.get() + saved_order.offset + sizeof(SindiDocOrderHeader));
+    REQUIRE(restored.data() == embedded_ids);
+    REQUIRE(restored.size() == composed.size());
+    REQUIRE(std::equal(composed.data(), composed.data() + composed.size(), restored.data()));
+    REQUIRE(loaded.ImportValidity(longer) == knowhere::Status::invalid_args);
+    REQUIRE(loaded.LogicalCount().value() == logical_rows);
+    REQUIRE(loaded.ImportValidity(validity) == knowhere::Status::success);
+    REQUIRE(loaded.Node()->GetIdMap().InToOutIds().empty());
+    bitmap[0] ^= 3;
+    REQUIRE(loaded.ImportValidity(validity) == knowhere::Status::invalid_args);
+    REQUIRE(loaded.IsRowValid(0).value());
+    REQUIRE_FALSE(loaded.IsRowValid(1).value());
+    REQUIRE(loaded.Deserialize(saved, cfg, {.mmap = mmap}) == knowhere::Status::success);
+    const auto mapped = loaded.Node()->PrepareBitset(filter).value().bitset.get_out_ids();
+    REQUIRE(mapped.data() != embedded_ids);
+    REQUIRE(std::equal(mapped.data(), mapped.data() + rows, embedded_ids));
+
+    std::weak_ptr<uint8_t[]> payload;
+    knowhere::IdArray retained;
+    {
+        knowhere::BinarySet temporary;
+        REQUIRE(loaded.Serialize(temporary) == knowhere::Status::success);
+        payload = temporary.GetByName(type)->data;
+        auto reader = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+        REQUIRE(reader.Deserialize(temporary, cfg) == knowhere::Status::success);
+        retained = reader.Node()->PrepareBitset(filter).value().bitset.get_out_ids();
+    }
+    REQUIRE_FALSE(payload.expired());
+    REQUIRE(retained.data()[0] == embedded_ids[0]);
+    retained.Clear();
+    REQUIRE(payload.expired());
+}
+
+TEST_CASE("SINDI identity order preserves explicit public IDs", "[sparse][sindi][reorder][nullable]") {
+    const auto type = knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
+    const knowhere::Json cfg{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {"sindi_doc_reorder", "bp_kmeans"}};
+    auto train = GenSparseDataSet(std::vector<std::map<int32_t, float>>{{{0, 1.0f}}, {{1, 1.0f}}}, 2);
+    const int32_t ids[] = {4, 0};
+    train->SetIdMapData(knowhere::IdMapData::FromIds(ids, 2, 6));
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+    REQUIRE(index.Build(train, cfg) == knowhere::Status::success);
+    knowhere::BinarySet saved;
+    REQUIRE(index.Serialize(saved) == knowhere::Status::success);
+    auto query = GenSparseDataSet(std::vector<std::map<int32_t, float>>{{{0, 1.0f}}}, 2);
+    const knowhere::Json search{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {knowhere::meta::TOPK, 1}};
+    REQUIRE(index.Search(query, search, nullptr).value()->GetIds()[0] == 4);
+    auto sidecar = index.ExportValidity().value().value();
+    const knowhere::ValidityView validity{sidecar.packed_bits.data(), sidecar.packed_bits.size(),
+                                          sidecar.logical_row_count};
+    REQUIRE(index.Deserialize(saved, cfg, {.validity = validity}) == knowhere::Status::success);
+    REQUIRE(index.LogicalCount().value() == 6);
+    REQUIRE(index.Search(query, search, nullptr).value()->GetIds()[0] == 4);
 }

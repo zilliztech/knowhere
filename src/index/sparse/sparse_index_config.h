@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 
 // Compile-time option: index versions below this threshold use raw data format; others use codec.
@@ -32,6 +33,7 @@
 
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "knowhere/index/index.h"
 
 namespace knowhere {
 
@@ -67,6 +69,8 @@ IsSupportedSparseInvertedIndexCodec(const std::string& codec) {
 
 class SparseInvertedIndexConfig : public BaseConfig {
  public:
+    // Supplied by the load facade so native sparse can validate a candidate before replacing the active index.
+    std::optional<LoadOptions> load_options;
     CFG_FLOAT drop_ratio_build;
     CFG_FLOAT drop_ratio_search;
     CFG_INT refine_factor;
