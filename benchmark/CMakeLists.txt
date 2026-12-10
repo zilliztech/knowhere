@@ -55,6 +55,16 @@ benchmark_test(benchmark_float_range           hdf5/benchmark_float_range.cpp)
 benchmark_test(benchmark_float_range_bitset    hdf5/benchmark_float_range_bitset.cpp)
 benchmark_test(benchmark_simd_qps              hdf5/benchmark_simd_qps.cpp)
 
+if(UNIX)
+    add_executable(benchmark_lemur benchmark_lemur.cpp)
+    target_link_libraries(benchmark_lemur PRIVATE knowhere milvus-common)
+    if(NOT APPLE)
+        # Keep milvus-common ahead of the transitive static gRPC libraries.
+        target_link_options(benchmark_lemur PRIVATE "LINKER:--no-as-needed")
+    endif()
+    install(TARGETS benchmark_lemur DESTINATION unittest)
+endif()
+
 # Float benchmarks use milvus::LocalFileManager directly
 target_link_libraries(benchmark_float milvus-common)
 target_link_libraries(benchmark_float_bitset milvus-common)
