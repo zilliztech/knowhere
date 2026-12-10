@@ -146,7 +146,9 @@ class KnowhereConan(ConanFile):
         if self.options.with_cardinal:
             self.requires("metis/5.2.1#85cfe7ee0dfc0cba7c0334e92efcbbc6")
         self.requires("abseil/20250127.0#481edcc75deb0efb16500f511f0f0a1c")
-        self.requires("boost/1.83.0#4e8a94ac1b88312af95eded83cd81ca8")
+        # b28dcffa carries the boost::json emplace UB fix for gcc-15/16
+        # (milvus-io/conanfiles#270), published on the @milvus/dev channel.
+        self.requires("boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64")
         self.requires("gflags/2.2.2#7671803f1dc19354cc90bd32874dcfda")
         self.requires("glog/0.7.1#a306e61d7b8311db8cb148ad62c48030")
         self.requires("nlohmann_json/3.11.3#ffb9e9236619f1c883e36662f944345d", force=True)
@@ -156,13 +158,26 @@ class KnowhereConan(ConanFile):
         self.requires("double-conversion/3.3.0#640e35791a4bac95b0545e2f54b7aceb")
         self.requires("xz_utils/5.4.5#fc4e36861e0a47ecd4a40a00e6d29ac8")
         self.requires("protobuf/5.27.0@milvus/dev#42f031a96d21c230a6e05bcac4bdd633", force=True, override=True)
-        self.requires("lz4/1.10.0#982d9b673900f665a1da109e09c17cab", force=True, override=True)
+        # f4836e8d is the current lz4 recipe revision published to
+        # default-conan-local2 (see milvus-io/conanfiles BUILD_MATRIX.md).
+        self.requires("lz4/1.10.0#f4836e8d9bc5064ae6577f9c44b34e14", force=True, override=True)
         if self.settings.os == "Linux":
-            self.requires("liburing/2.8", force=True, override=True)
+            self.requires("liburing/2.15", force=True, override=True)
         self.requires("fmt/12.1.0", force=True, override=True)
         self.requires("libevent/2.1.12#95065aaefcd58d3956d6dfbfc5631d97")
         self.requires("grpc/1.67.1@milvus/dev#efeaa484b59bffaa579004d5e82ec4fd")
-        self.requires("folly/2026.04.20.00@milvus/dev#06852bea5b6449f0c4eb0df002b5779c")
+        # folly recipe revision with the compiler-compat fixes backported by
+        # milvus-io/conanfiles#252/#253 (folly/result missing <algorithm>/
+        # <vector>, rejected by the libc++ shipped with clang-23, see
+        # zilliztech/milvus-common#155) and #281 (require libsodium from
+        # @milvus/dev, picking up the armcrypto pragma fix for clang-17 arm64).
+        # 7af84eb7 is the current master revision, which also pins boost/fmt
+        # from @milvus/dev (see BUILD_MATRIX.md). force=True makes this the
+        # authoritative folly for the whole graph, so any transitive folly
+        # requirement (e.g. from a conan dependency still resolved through the
+        # graph) converges on this single revision; Conan rejects two
+        # revisions of the same ref otherwise.
+        self.requires("folly/2026.04.20.00@milvus/dev#7af84eb7ee82c6db7a4d659999b8f586", force=True)
         self.requires("fast_float/8.0.0@milvus/dev#c7802833c74c5a86ffed70e4af1a795e")
         self.requires("libcurl/8.10.1#a3113369c86086b0e84231844e7ed0a9", force=True, override=True)
         self.requires("simde/0.8.2#5e1edfd5cba92f25d79bf6ef4616b972")
@@ -172,7 +187,11 @@ class KnowhereConan(ConanFile):
         # milvus-common is built from source (cmake/libs/libmilvus-common.cmake)
         # and its CMake requires opentelemetry-cpp unconditionally, so it must
         # stay in the graph even for light builds.
-        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#11bc565ec6e82910ae8f7471da756720")
+        # 130f7c74 reverts the conanfiles#232 STL_VERSION/ABI_VERSION_NO
+        # propagation (milvus-io/conanfiles#307), restoring the previous
+        # compile behavior so milvus-common's Tracer.h/Tracer.cpp keep their
+        # self-defined OPENTELEMETRY_STL_VERSION without constructor changes.
+        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539")
         if self.settings.os != "Macos":
             self.requires("libunwind/1.8.1#748a981ace010b80163a08867b732e71")
         if self.options.with_ut:

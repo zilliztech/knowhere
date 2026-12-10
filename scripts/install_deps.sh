@@ -27,7 +27,7 @@
 
 set -euo pipefail
 
-CONAN_VERSION="2.28.1"
+CONAN_VERSION="2.33.0"
 UV_VERSION="0.12.3"
 CONAN_REMOTE_URL="https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2"
 CMAKE_MIN_VERSION="${CMAKE_MIN_VERSION:-3.28.1}"

@@ -78,6 +78,72 @@ $ make WITH_JNI=True WITH_C_API_TESTS=True
 $ make CONAN_PROFILE=clang14
 ```
 
+##### Building with a different compiler
+
+`make` builds with whatever compiler `conan profile detect` finds by default.
+The project is also verified to build with:
+
+- gcc 12, 13, 14, 15, 16
+- clang 17, 19, 21, 22, 23
+
+To build with a specific compiler, install it and make both Conan and the
+build tools use it.
+
+**Option 1: a custom Conan profile (recommended).** A profile selects the
+compiler and, via `tools.build:compiler_executables`, pins the exact compiler
+binaries. `CONAN_PROFILE` is passed to Conan as `-pr:h`/`-pr:b` (host and
+build), so one profile controls both contexts:
+
+```bash
+# profiles/gcc15
+[settings]
+os=Linux
+arch=x86_64
+compiler=gcc
+compiler.version=15
+compiler.libcxx=libstdc++11
+
+[conf]
+tools.build:compiler_executables={"c": "/usr/bin/gcc-15", "cpp": "/usr/bin/g++-15"}
+```
+
+```bash
+$ make clean && make CONAN_PROFILE=gcc15
+```
+
+**Option 2: edit the default profile.** Instead of a named profile, point
+`conan profile detect` at the desired compiler and let the Makefile use the
+default profile:
+
+```bash
+$ CC=gcc-15 CXX=g++-15 conan profile detect --force
+$ printf '\n[conf]\ntools.build:compiler_executables={"c":"gcc-15","cpp":"g++-15"}\n' \
+    >> "$(conan profile path default)"
+$ make
+```
+
+Notes:
+
+- Conan settings only *describe* the compiler; the binaries CMake and the
+  dependency recipes actually invoke come from `CC/CXX`/`PATH` or
+  `tools.build:compiler_executables`. Without the latter, Conan can fall back
+  to the system default compiler while the profile claims another one.
+- On macOS, Homebrew `llvm@N`/`gcc@N` are keg-only, so put their `bin`
+  directory on `PATH` (or set `CC/CXX`) and export `SDKROOT` if the compiler
+  cannot auto-detect the SDK. OpenMP requires `libomp` (Apple Clang's
+  `-fopenmp` is a `-Xpreprocessor` flag).
+- gcc-15/16 are not packaged by Ubuntu apt or the toolchain PPA.
+  Homebrew-on-Linux's `gcc@15`/`gcc@16` work on ubuntu-24.04 (its bundled
+  glibc 2.39 matches the system), but not on ubuntu-22.04 (glibc 2.35).
+- Building with the newer clang/libc++ requires the folly recipe revision
+  pinned in `conanfile.py`: it carries the missing-include fixes for the
+  clang-23 libc++ (conanfiles#252/#253) and requires the patched
+  `libsodium@milvus/dev` (conanfiles#281, upstream libsodium #1321) that
+  lets libsodium build on Apple Silicon under clang-17.
+- The `.github/workflows/try-build.yaml` workflow automates all of the above:
+  pick a runner and compiler, and it installs the toolchain, generates the
+  profile, and runs a clean cold build for you.
+
 #### Running Unit Tests
 
 ```bash
