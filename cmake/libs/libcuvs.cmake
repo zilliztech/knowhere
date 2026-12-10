@@ -14,11 +14,16 @@
 # the License.
 
 add_definitions(-DKNOWHERE_WITH_CUVS)
+
+find_package(zstd REQUIRED)
+if(NOT TARGET zstd)
+  add_library(zstd INTERFACE IMPORTED GLOBAL)
+  target_link_libraries(zstd INTERFACE zstd::libzstd_static)
+endif()
+
 set(CUVS_VERSION "${RAPIDS_VERSION}")
 set(CUVS_FORK "rapidsai")
-# Note: cuVS 26.02 officially supports CUDA 12.9+. Building with CUDA 12.2
-# is untested upstream and may break with future cuVS patches.
-set(CUVS_PINNED_TAG "v26.02.00")
+set(CUVS_PINNED_TAG "v${RAPIDS_VERSION}.00")
 
 rapids_find_package(CUDAToolkit REQUIRED BUILD_EXPORT_SET knowhere-exports
                     INSTALL_EXPORT_SET knowhere-exports)
@@ -73,3 +78,9 @@ find_and_configure_cuvs(
   ${CUVS_PINNED_TAG}
   BUILD_MG_ALGOS
   OFF) # TODO: Implement MG algos
+
+# KvikIO's NVTX macros rely on GNU `, ##__VA_ARGS__` comma elision, which the
+# Conan toolchain's strict -std=c++20 (CMAKE_CXX_EXTENSIONS OFF) disables.
+if(TARGET kvikio)
+  set_target_properties(kvikio PROPERTIES CXX_EXTENSIONS ON)
+endif()

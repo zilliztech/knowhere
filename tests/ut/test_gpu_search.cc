@@ -104,7 +104,7 @@ check_search(const int64_t nb, const int64_t nq, const int64_t dim, const int64_
 
 TEST_CASE("Test Cagra CPU Load Historical Formats", "[cagra][serialization]") {
     namespace serializer = raft::detail::numpy_serializer;
-    const auto format_version = GENERATE(4, 5);
+    const auto format_version = GENERATE(4, 5, 6);
     const auto binary_name = GENERATE("GPU_CUVS_CAGRA", "GPU_RAFT_CAGRA");
     const auto metric_dtype = GENERATE("uint16", "uint32", "int32");
     CAPTURE(format_version, binary_name, metric_dtype);
@@ -119,10 +119,15 @@ TEST_CASE("Test Cagra CPU Load Historical Formats", "[cagra][serialization]") {
     }
 
     // Encode the documented wire layouts independently of the current cuVS writer.
-    // v4 uses a bool; v5 uses a uint32 content map. Both contain a strided dataset.
+    // v4 uses a bool; v5 and v6 use a uint32 content map, and v6 adds a uint32 dataset kind after the version.
+    // All contain a strided dataset.
     std::ostringstream stream;
     stream.write("<f4\0", 4);
     serializer::serialize_scalar(stream, format_version);
+    if (format_version >= 6) {
+        constexpr uint32_t device_padded_dataset = 1;
+        serializer::serialize_scalar(stream, device_padded_dataset);
+    }
     serializer::serialize_scalar(stream, rows);
     serializer::serialize_scalar(stream, dim);
     serializer::serialize_scalar(stream, degree);
@@ -176,7 +181,7 @@ TEST_CASE("Test Cagra CPU Load Historical Formats", "[cagra][serialization]") {
 }
 
 TEST_CASE("Test Cagra CPU Load Rejects Unsupported Versions", "[cagra][serialization]") {
-    const auto format_version = GENERATE(1, 2, 3, 6);
+    const auto format_version = GENERATE(1, 2, 3, 7);
     CAPTURE(format_version);
     // Only the header is needed: unsupported versions must be rejected before reading index data.
     std::ostringstream stream;
