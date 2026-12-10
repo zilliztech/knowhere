@@ -247,6 +247,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|amd64)")
         PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512cd -mavx2 -mfma -mf16c")
 endif()
 
+if(__X86_64)
+    set_source_files_properties(
+        src/index/emb_list/siftmax/sign_scan_avx512.cc
+        PROPERTIES
+        COMPILE_DEFINITIONS "FAISS_ENABLE_DD;COMPILE_SIMD_AVX2;COMPILE_SIMD_AVX512"
+        COMPILE_OPTIONS "-mavx2;-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-ffp-contract=off")
+endif()
+
 if(__LOONGARCH64)
     set_source_files_properties(
         src/index/sparse/codec/varintdecode.c

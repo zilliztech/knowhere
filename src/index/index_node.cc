@@ -17,6 +17,7 @@
 #include <queue>
 #include <unordered_set>
 
+#include "faiss/cppcontrib/knowhere/IndexCosine.h"
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
 #include "io/memory_io.h"
@@ -474,14 +475,15 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
         LOG_KNOWHERE_WARNING_ << "Failed to create emb_list strategy: " << strategy_type;
         return strategy_or.error();
     }
-    emb_list_strategy_ = std::move(strategy_or.value());
+    auto strategy = std::move(strategy_or.value());
 
-    auto build_data_or = emb_list_strategy_->PrepareDataForBuild(dataset, doc_offset, config);
+    auto build_data_or = strategy->PrepareDataForBuild(dataset, doc_offset, config);
     if (!build_data_or.has_value()) {
         LOG_KNOWHERE_WARNING_ << "Failed to prepare data for build";
         return build_data_or.error();
     }
 
+    emb_list_strategy_ = std::move(strategy);
     config.metric_type = sub_metric_type;
 
     LOG_KNOWHERE_INFO_ << "Build EmbList-Index with strategy: " << strategy_type << ", metric type: " << el_metric_type_
@@ -500,8 +502,9 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
             faiss_metric = faiss::METRIC_L2;
         }
 
-        emb_list_raw_index_ = std::make_shared<faiss::cppcontrib::knowhere::IndexFlat>(original_dim, faiss_metric);
-        emb_list_raw_index_->add(total_vectors, raw_data);
+        auto raw_index = std::make_unique<faiss::cppcontrib::knowhere::IndexFlat>(original_dim, faiss_metric);
+        raw_index->add(total_vectors, raw_data);
+        emb_list_raw_index_ = emb_list_strategy_->PrepareRawIndex(std::move(raw_index), sub_metric_type);
 
         LOG_KNOWHERE_INFO_ << "Created raw vector storage: " << total_vectors << " vectors, dim=" << original_dim;
     }
@@ -514,12 +517,23 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
 
 IndexNode::EmbListMetaHeader
 IndexNode::ParseEmbListMetaHeader(const uint8_t* data, int64_t size) {
+    if (data == nullptr || size < static_cast<int64_t>(sizeof(int64_t))) {
+        throw std::invalid_argument("short EmbList header");
+    }
+
     MemoryIOReader reader(const_cast<uint8_t*>(data), size);
     int64_t magic = 0;
     readBinaryPOD(reader, magic);
     if (magic == kEmbListMetaMagic) {
         size_t type_len = 0;
+        if (reader.remaining() < sizeof(type_len)) {
+            throw std::invalid_argument("missing EmbList strategy length");
+        }
         readBinaryPOD(reader, type_len);
+        if (type_len > reader.remaining()) {
+            throw std::invalid_argument("truncated EmbList strategy name");
+        }
+
         std::string strategy_type(reinterpret_cast<const char*>(data + reader.tellg()), type_len);
         reader.advance(type_len);
         return {.strategy_type = std::move(strategy_type),
@@ -629,10 +643,10 @@ IndexNode::DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_
             LOG_KNOWHERE_WARNING_ << "Failed to create emb_list strategy: " << strategy_type;
             return strategy_or.error();
         }
-        emb_list_strategy_ = std::move(strategy_or.value());
+        auto strategy = std::move(strategy_or.value());
 
         LOG_KNOWHERE_INFO_ << "Deserialize emb_list with strategy: " << strategy_type;
-        RETURN_IF_ERROR(emb_list_strategy_->Deserialize(strategy_blob, strategy_blob_size, cfg));
+        RETURN_IF_ERROR(strategy->Deserialize(strategy_blob, strategy_blob_size, cfg));
 
         auto raw_index_bin = binset.GetByName(meta::EMB_LIST_RAW_INDEX);
         if (raw_index_bin) {
@@ -644,14 +658,16 @@ IndexNode::DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_
                 LOG_KNOWHERE_WARNING_ << "EMB_LIST_RAW_INDEX is not an IndexFlat";
                 return Status::emb_list_inner_error;
             }
-            emb_list_raw_index_.reset(flat_index);
+            emb_list_raw_index_ = strategy->PrepareRawIndex(std::unique_ptr<faiss::IndexFlat>(flat_index),
+                                                            metric_info_or.value().sub_metric_type);
             LOG_KNOWHERE_INFO_ << "Loaded raw vector index: " << emb_list_raw_index_->ntotal << " vectors";
-        } else if (emb_list_strategy_->NeedsRawVectorStorage()) {
+        } else if (strategy->NeedsRawVectorStorage()) {
             LOG_KNOWHERE_WARNING_ << "Strategy requires raw vector storage but EMB_LIST_RAW_INDEX not found";
             return Status::emb_list_inner_error;
         }
 
-        emb_list_offset_ = emb_list_strategy_->GetEmbListOffset();
+        emb_list_offset_ = strategy->GetEmbListOffset();
+        emb_list_strategy_ = std::move(strategy);
         return Status::success;
     } catch (const std::exception& e) {
         LOG_KNOWHERE_WARNING_ << "deserialize emb_list error: " << e.what();
@@ -689,6 +705,9 @@ IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_p
             return Status::emb_list_inner_error;
         }
         file_size = static_cast<int64_t>(in.tellg());
+        if (file_size < 0) {
+            return Status::emb_list_inner_error;
+        }
         in.seekg(0);
         file_data = std::shared_ptr<uint8_t[]>(new uint8_t[file_size]);
         in.read(reinterpret_cast<char*>(file_data.get()), file_size);
@@ -703,20 +722,19 @@ IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_p
         return Status::emb_list_inner_error;
     }
 
-    auto [strategy_type, strategy_blob, strategy_blob_size] = ParseEmbListMetaHeader(file_data.get(), file_size);
-
     try {
+        auto [strategy_type, strategy_blob, strategy_blob_size] = ParseEmbListMetaHeader(file_data.get(), file_size);
         auto strategy_or = CreateEmbListStrategy(strategy_type, cfg);
         if (!strategy_or.has_value()) {
             LOG_KNOWHERE_WARNING_ << "Failed to create emb_list strategy: " << strategy_type;
             return strategy_or.error();
         }
-        emb_list_strategy_ = std::move(strategy_or.value());
+        auto strategy = std::move(strategy_or.value());
 
         LOG_KNOWHERE_INFO_ << "Deserialize emb_list from file with strategy: " << strategy_type;
-        RETURN_IF_ERROR(emb_list_strategy_->Deserialize(strategy_blob, strategy_blob_size, cfg));
+        RETURN_IF_ERROR(strategy->Deserialize(strategy_blob, strategy_blob_size, cfg));
 
-        if (emb_list_strategy_->NeedsRawVectorStorage()) {
+        if (strategy->NeedsRawVectorStorage()) {
             if (!cfg.emb_list_raw_index_file_path.has_value() || cfg.emb_list_raw_index_file_path.value().empty()) {
                 LOG_KNOWHERE_WARNING_ << "Strategy requires raw vector storage but "
                                       << "emb_list_raw_index_file_path is empty";
@@ -736,12 +754,14 @@ IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_p
                 LOG_KNOWHERE_WARNING_ << "EMB_LIST_RAW_INDEX file is not an IndexFlat";
                 return Status::emb_list_inner_error;
             }
-            emb_list_raw_index_.reset(flat_index);
+            emb_list_raw_index_ = strategy->PrepareRawIndex(std::unique_ptr<faiss::IndexFlat>(flat_index),
+                                                            metric_info_or.value().sub_metric_type);
             LOG_KNOWHERE_INFO_ << "Loaded raw vector index from file: " << emb_list_raw_index_->ntotal
                                << " vectors, mmap=" << cfg.enable_mmap.value();
         }
 
-        emb_list_offset_ = emb_list_strategy_->GetEmbListOffset();
+        emb_list_offset_ = strategy->GetEmbListOffset();
+        emb_list_strategy_ = std::move(strategy);
         return Status::success;
     } catch (const std::exception& e) {
         LOG_KNOWHERE_WARNING_ << "deserialize emb_list from file error: " << e.what();
@@ -762,6 +782,7 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
     auto dim = dataset->GetDim();
     auto query_data = dataset->GetTensor();
     auto distances = std::make_unique<float[]>(num_queries * labels_len);
+    const bool normalize_query = is_cosine && !faiss::cppcontrib::knowhere::is_cosine_index(emb_list_raw_index_.get());
 
     try {
         std::vector<folly::Future<folly::Unit>> futs;
@@ -773,7 +794,7 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
 
                 const float* cur_query = static_cast<const float*>(query_data) + idx * dim;
                 std::unique_ptr<float[]> copied_query = nullptr;
-                if (is_cosine) {
+                if (normalize_query) {
                     copied_query = CopyAndNormalizeVecs(cur_query, 1, dim);
                     cur_query = copied_query.get();
                 }

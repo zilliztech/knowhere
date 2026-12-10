@@ -650,14 +650,17 @@ class BaseConfig : public Config {
     CFG_INT muvera_num_repeats;      // FDE repeat count (independent encodings)
     CFG_INT muvera_seed;             // random seed for SimHash projection matrices
     // LEMUR config
-    CFG_INT lemur_hidden_dim;         // hidden dimension for LEMUR MLP (compressed representation)
-    CFG_INT lemur_num_train_samples;  // number of training samples for MLP
-    CFG_INT lemur_num_epochs;         // number of training epochs
-    CFG_INT lemur_batch_size;         // batch size for MLP training
-    CFG_FLOAT lemur_learning_rate;    // learning rate for MLP training
-    CFG_INT lemur_seed;               // random seed for LEMUR
-    CFG_INT lemur_num_layers;         // number of layers in feature_extractor
-    CFG_BOOL emb_list_rerank;         // whether to perform MaxSim reranking after ANN search
+    CFG_INT lemur_hidden_dim;           // hidden dimension for LEMUR MLP (compressed representation)
+    CFG_INT lemur_num_train_samples;    // number of training samples for MLP
+    CFG_INT lemur_num_train_documents;  // optional number of document targets for MLP
+    CFG_INT lemur_num_fit_samples;      // optional separate sample count for fitting document weights
+    CFG_FLOAT lemur_training_memory_limit_gb;
+    CFG_INT lemur_num_epochs;       // number of training epochs
+    CFG_INT lemur_batch_size;       // batch size for MLP training
+    CFG_FLOAT lemur_learning_rate;  // learning rate for MLP training
+    CFG_INT lemur_seed;             // random seed for LEMUR
+    CFG_INT lemur_num_layers;       // number of layers in feature_extractor
+    CFG_BOOL emb_list_rerank;       // whether to perform MaxSim reranking after ANN search
 
     /// Optional hook: runs after FormatAndCheck and before Config::Load consumes typed
     /// fields. Used by FaissConfig to capture the raw JSON verbatim for pass-through to
@@ -872,6 +875,21 @@ class BaseConfig : public Config {
             .description("Number of training samples for LEMUR MLP")
             .set_default(20000)
             .set_range(1000, 100000)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(lemur_num_train_documents)
+            .description("Number of document targets for the LEMUR encoder. Omitted uses all documents")
+            .allow_empty_without_default()
+            .set_range(1, std::numeric_limits<int32_t>::max())
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(lemur_num_fit_samples)
+            .description("Number of independently sampled tokens for the LEMUR fit. Omitted reuses encoder tokens")
+            .allow_empty_without_default()
+            .set_range(1, 100000)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(lemur_training_memory_limit_gb)
+            .description("Limit in GiB for estimated LEMUR training and fitting buffers")
+            .set_default(4.0f)
+            .set_range(0.0f, std::numeric_limits<float>::max(), false)
             .for_train();
         KNOWHERE_CONFIG_DECLARE_FIELD(lemur_num_epochs)
             .description("Number of training epochs for LEMUR MLP")

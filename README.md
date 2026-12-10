@@ -21,7 +21,7 @@ Here's a list of verified OS types where Knowhere can successfully build and run
 - Ubuntu 22.04 x86_64
 - Ubuntu 22.04 Aarch64
 - Ubuntu 20.04 x86_64 / Aarch64 (EOL by April 2025 and kept for legacy reasons; see `scripts/install_deps.sh` for details)
-- MacOS (x86_64)
+- MacOS (x86_64, light build only with `-DWITH_LIGHT=ON`)
 - MacOS (Apple Silicon)
 
 ## Building Knowhere From Source Code
@@ -156,6 +156,22 @@ $ make test
 ```bash
 $ make clean
 ```
+
+#### SiftMax document retrieval
+
+Create the native `siftmax` index with Knowhere index version 11 or later (`kEmbListMetaV2MinVersion`).
+Build it with `MAX_SIM_IP`, unit-normalized FP32 ColBERT token rows, and document offsets.
+To build a first-stage Flat index, supply one FP32 MiniLM vector per document with `SetEmbListDenseVectors()`.
+The C++ helper `assign_external_dense_index_for_siftmax()` can also attach an inner-product Flat index after build or reload.
+
+SiftMax loads its token store and optional Flat index into RAM. Leave `enable_mmap` disabled.
+For a paired index, pass the combined byte sizes of the EmbList metadata and the Flat file to
+`EstimateLoadResource()`. Its file-size estimate excludes derived in-memory tables and temporary load allocations.
+
+For search, supply unit-normalized FP32 query tokens and offsets. Explicit candidate rows set with `SetEmbListCandidates()` take precedence.
+Each row contains compact document IDs, and an empty row selects zero documents. With candidates omitted, a populated
+Flat index uses one MiniLM query vector per query to retrieve a shortlist. An attached empty Flat index returns zero
+hits. With the Flat index detached, SiftMax searches all eligible documents.
 
 ## Python Wheel
 

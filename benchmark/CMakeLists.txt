@@ -54,6 +54,22 @@ benchmark_test(benchmark_float_qps             hdf5/benchmark_float_qps.cpp)
 benchmark_test(benchmark_float_range           hdf5/benchmark_float_range.cpp)
 benchmark_test(benchmark_float_range_bitset    hdf5/benchmark_float_range_bitset.cpp)
 benchmark_test(benchmark_simd_qps              hdf5/benchmark_simd_qps.cpp)
+benchmark_test(benchmark_siftmax               benchmark_siftmax.cpp)
+target_link_libraries(benchmark_siftmax milvus-common)
+if(UNIX AND NOT APPLE)
+    # Resolve gRPC through milvus-common before its transitive static libraries.
+    target_link_options(benchmark_siftmax PRIVATE "LINKER:--no-as-needed")
+endif()
+
+if(UNIX)
+    add_executable(benchmark_lemur benchmark_lemur.cpp)
+    target_link_libraries(benchmark_lemur PRIVATE knowhere milvus-common)
+    if(NOT APPLE)
+        # Keep milvus-common ahead of the transitive static gRPC libraries.
+        target_link_options(benchmark_lemur PRIVATE "LINKER:--no-as-needed")
+    endif()
+    install(TARGETS benchmark_lemur DESTINATION unittest)
+endif()
 
 # Float benchmarks use milvus::LocalFileManager directly
 target_link_libraries(benchmark_float milvus-common)
@@ -86,6 +102,13 @@ else()
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|x86_64|AMD64|amd64|X86_64)$")
+add_subdirectory(siftmax_lotte_science)
+
+add_executable(benchmark_siftmax_cache benchmark_siftmax_cache.cpp)
+target_link_libraries(benchmark_siftmax_cache PRIVATE knowhere milvus-common)
+target_link_options(benchmark_siftmax_cache PRIVATE "LINKER:--no-as-needed")
+install(TARGETS benchmark_siftmax_cache DESTINATION unittest)
+
 # Sparse CSR baseline/refinement experiment; all scoring uses the Knowhere API.
 add_executable(benchmark_sparse benchmark_sparse.cpp)
 # Source snapshots can supply the revision explicitly when .git is absent.
