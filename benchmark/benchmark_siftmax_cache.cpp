@@ -68,7 +68,7 @@ OpenFile(const fs::path& path, const char* mode) {
 
 struct stat
 FileInfo(FILE* file) {
-    struct stat info{};
+    struct stat info {};
     if (fstat(fileno(file), &info) != 0) {
         throw std::system_error(errno, std::generic_category(), "fstat");
     }
@@ -307,7 +307,7 @@ BuildCache(const fs::path& token_path, const fs::path& offset_path, const fs::pa
     const auto store = knowhere::siftmax::EncodeTokenStore(corpus, clusters, std::move(rotation), bits);
     std::cout << "Encoded " << store.centroid_ids.size() << " tokens in "
               << std::chrono::duration<double>(Clock::now() - encode_start).count() << " s" << std::endl;
-    struct rusage usage{};
+    struct rusage usage {};
     if (getrusage(RUSAGE_SELF, &usage) == 0) {
         std::cout << "Peak build RSS KiB " << usage.ru_maxrss << '\n';
     }

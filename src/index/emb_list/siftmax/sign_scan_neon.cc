@@ -39,7 +39,7 @@ LoadFactorsNeon(const uint8_t* base) {
     register float32x4_t error __asm__("v2");
     __asm__("ld3 {v0.4s-v2.4s}, %3"
             : "=w"(multiplier), "=w"(correction), "=w"(error)
-            : "Q"(*reinterpret_cast<const uint8_t (*)[loaded_bytes]>(base)));
+            : "Q"(*reinterpret_cast<const uint8_t(*)[loaded_bytes]>(base)));
     return {multiplier, correction, error};
 }
 
