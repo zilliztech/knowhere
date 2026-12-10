@@ -23,7 +23,6 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <latch>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -50,6 +49,7 @@
 #include "knowhere/dataset.h"
 #include "knowhere/index/emb_list_strategy.h"
 #include "knowhere/index/index_factory.h"
+#include "test_countdown_latch.h"
 #include "utils.h"
 
 namespace {
@@ -2789,8 +2789,8 @@ TEST_CASE("LEMUR admits training by peak live buffer size", "[lemur-training-mem
 
         // Hold both workers until the admitted build queues its encoder labels, then grow the pool before fitting.
         auto pool = knowhere::ThreadPool::GetGlobalSearchThreadPool();
-        std::latch started(2);
-        std::latch release(1);
+        knowhere::test::CountdownLatch started(2);
+        knowhere::test::CountdownLatch release(1);
         auto hold = pool->push([&] {
             started.count_down();
             release.wait();
@@ -3931,7 +3931,7 @@ TEST_CASE("EmbList Serialization", "Strategy and IndexNode serialization/deseria
         cfg.lemur_seed = 42;
         cfg.lemur_num_layers = 1;
 
-        // Case 1: num_docs >= hidden_dim (64 docs, hidden_dim=16) — should succeed
+        // Case 1: num_docs >= hidden_dim (64 docs, hidden_dim=16) \u2014 should succeed
         {
             const int32_t big_nb = 512;
             const int32_t el_len = 8;  // 512/8 = 64 docs
@@ -3945,7 +3945,7 @@ TEST_CASE("EmbList Serialization", "Strategy and IndexNode serialization/deseria
             REQUIRE(result.has_value());
         }
 
-        // Case 2: num_docs < hidden_dim (4 docs, hidden_dim=16) — should still succeed
+        // Case 2: num_docs < hidden_dim (4 docs, hidden_dim=16) \u2014 should still succeed
         // (regularization makes ZtZ positive definite even when underdetermined)
         {
             const int32_t small_nb = 32;
@@ -3960,7 +3960,7 @@ TEST_CASE("EmbList Serialization", "Strategy and IndexNode serialization/deseria
             REQUIRE(result.has_value());
         }
 
-        // Case 3: single doc — edge case
+        // Case 3: single doc \u2014 edge case
         {
             const int32_t tiny_nb = 8;
             const int32_t el_len = 8;  // 8/8 = 1 doc
@@ -4204,7 +4204,7 @@ TEST_CASE("EmbList Serialization", "Strategy and IndexNode serialization/deseria
     }
 
     SECTION("ParseEmbListMetaHeader: legacy format defaults to tokenann") {
-        // Legacy format has no magic — first bytes are a size_t count.
+        // Legacy format has no magic \u2014 first bytes are a size_t count.
         // When magic doesn't match kEmbListMetaMagic, it defaults to tokenann.
         // Verify via a full BinarySet roundtrip with tokenann (which should use new format now).
 
@@ -4237,7 +4237,7 @@ TEST_CASE("EmbList Serialization", "Strategy and IndexNode serialization/deseria
         binset.binary_map_.erase(knowhere::meta::EMB_LIST_META);
         binset.Append(knowhere::meta::EMB_LIST_META, blob_data, blob_size);
 
-        // Deserialize — should detect legacy format and use tokenann
+        // Deserialize \u2014 should detect legacy format and use tokenann
         auto index2 =
             knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version).value();
         auto status = index2.Deserialize(binset, conf);
