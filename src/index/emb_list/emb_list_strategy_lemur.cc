@@ -16,8 +16,11 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <span>
 #include <vector>
 
+#include "faiss/cppcontrib/knowhere/IndexCosine.h"
+#include "folly/ScopeGuard.h"
 #include "index/emb_list/cblas_decl.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/task.h"
@@ -27,7 +30,8 @@
 #include "knowhere/log.h"
 #include "knowhere/object.h"
 #include "knowhere/thread_pool.h"
-#include "knowhere/utils.h"
+#include "lemur_sampling.h"
+#include "lemur_training_memory.h"
 #include "simd/hook.h"
 #include "simple_mlp.h"
 
@@ -37,6 +41,140 @@
 #endif
 
 namespace knowhere {
+
+namespace {
+
+constexpr size_t kDocumentsPerFitBlock = 1024;
+
+// Each worker reduces its SGEMM scores to per-document maxima immediately. The encoder targets
+// 50,000 tokens per chunk so the score tile can stay in L3 cache between the multiply and the reduction.
+// At 512 samples this is about 98 MiB of FP32 scores per worker. Keeping documents whole can make a chunk larger.
+constexpr size_t kTargetChunkVecs = 50000;
+constexpr size_t kFitChunkVecs = kTargetChunkVecs / 3;
+constexpr int32_t kLabelBatchSize = 512;
+
+struct LabelChunk {
+    // Index of the first document in the supplied offsets.
+    size_t doc_start = 0;
+
+    // Index just past the last document in the chunk.
+    size_t doc_end = 0;
+
+    // Index of the first token in the underlying token matrix.
+    size_t vec_start = 0;
+
+    // Index just past the last token in the chunk.
+    size_t vec_end = 0;
+};
+
+// Keep whole documents together, including a single document larger than the target.
+std::vector<LabelChunk>
+MakeLabelChunks(std::span<const size_t> offsets, size_t target_chunk_vecs) {
+    // Each nonfinal chunk contains at least the target number of tokens. Reserve once so planning and
+    // execution can hold at most one descriptor per document, even while the memory limit is being checked.
+    const size_t num_vectors = offsets.back() - offsets.front();
+    const size_t num_docs = offsets.size() - 1;
+    const size_t max_chunks = num_vectors / target_chunk_vecs + (num_vectors % target_chunk_vecs != 0);
+    std::vector<LabelChunk> chunks;
+    chunks.reserve(std::min(num_docs, max_chunks));
+
+    size_t first_doc = 0;
+    while (first_doc < num_docs) {
+        size_t end_doc = first_doc + 1;
+        while (end_doc < num_docs && offsets[end_doc] - offsets[first_doc] < target_chunk_vecs) {
+            ++end_doc;
+        }
+
+        if (offsets[end_doc] != offsets[first_doc]) {
+            chunks.push_back({.doc_start = first_doc,
+                              .doc_end = end_doc,
+                              .vec_start = offsets[first_doc],
+                              .vec_end = offsets[end_doc]});
+        }
+        first_doc = end_doc;
+    }
+
+    return chunks;
+}
+
+size_t
+LabelScratchBytes(std::span<const size_t> offsets, size_t target, size_t samples, size_t workers, bool is_l2) {
+    auto chunks = MakeLabelChunks(offsets, target);
+    size_t scratch_bytes = chunks.capacity() * sizeof(LabelChunk);
+    scratch_bytes += std::min(chunks.size(), workers) * sizeof(folly::Future<folly::Unit>);
+    if (is_l2) {
+        scratch_bytes += (offsets.back() - offsets.front()) * sizeof(float);
+    }
+
+    // Each worker holds one score tile. Bound any scheduling order by the largest runnable tiles.
+    if (chunks.size() > workers) {
+        std::nth_element(chunks.begin(), chunks.begin() + workers, chunks.end(), [](const auto& a, const auto& b) {
+            return a.vec_end - a.vec_start > b.vec_end - b.vec_start;
+        });
+        chunks.resize(workers);
+    }
+
+    const size_t batch_rows = std::min<size_t>(samples, kLabelBatchSize);
+    for (const auto& chunk : chunks) {
+        scratch_bytes += (chunk.vec_end - chunk.vec_start) * batch_rows * sizeof(float);
+    }
+
+    return scratch_bytes;
+}
+
+bool
+FitsIntProduct(size_t rows, size_t columns) {
+    return rows == 0 || columns <= static_cast<size_t>(std::numeric_limits<int>::max()) / rows;
+}
+
+std::vector<size_t>
+SampleRows(size_t total_rows, size_t count, std::mt19937& rng) {
+    std::vector<size_t> rows(count);
+    std::iota(rows.begin(), rows.end(), size_t{0});
+    for (size_t i = count; i < total_rows; ++i) {
+        std::uniform_int_distribution<size_t> dist(0, i);
+        const size_t j = dist(rng);
+        if (j < count) {
+            rows[j] = i;
+        }
+    }
+    return rows;
+}
+
+std::vector<float>
+SampleTokens(const float* data, size_t total, int count, int dim, std::mt19937& rng) {
+    const auto rows = SampleRows(total, count, rng);
+    std::vector<float> tokens(static_cast<size_t>(count) * dim);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        std::copy_n(data + rows[i] * dim, dim, tokens.data() + i * dim);
+    }
+    return tokens;
+}
+
+}  // namespace
+
+std::vector<size_t>
+SampleLemurDocumentIds(size_t num_docs, size_t count, int32_t seed) {
+    // Give document targets their own stream. With one token per document, seeding both
+    // reservoirs identically can select the same IDs for encoder targets and fit tokens.
+    std::seed_seq document_seed{seed, 1};
+    std::mt19937 rng(document_seed);
+    auto docs = SampleRows(num_docs, count, rng);
+    std::sort(docs.begin(), docs.end());
+    return docs;
+}
+
+Status
+CheckLemurTrainingMemory(size_t estimated_bytes, float limit_gib) {
+    const double limit_bytes = std::ldexp(static_cast<double>(limit_gib), 30);
+    if (!(limit_bytes > 0.0 && limit_bytes < std::ldexp(1.0, std::numeric_limits<size_t>::digits))) {
+        return Status::arithmetic_overflow;
+    }
+    if (estimated_bytes > static_cast<size_t>(limit_bytes)) {
+        return Status::emb_list_inner_error;
+    }
+    return Status::success;
+}
 
 // Find max value in an array
 static inline float
@@ -57,9 +195,9 @@ FindMax(const float* data, size_t len) {
  *
  * Training:
  *   1. Sample vectors from corpus as training inputs
- *   2. Compute MaxSim between sampled vectors and all documents as labels
- *   3. Train MLP: input(dim) -> hidden(hidden_dim) -> output(num_docs)
- *   4. W matrix = output_layer weights, shape [num_docs, hidden_dim]
+ *   2. Compute MaxSim labels against the encoder's document targets
+ *   3. Train the MLP to predict these labels
+ *   4. Fit one weight vector per corpus document using the trained encoder
  *
  * Search:
  *   1. Extract query features: feature_extractor(query_vectors)
@@ -85,17 +223,18 @@ class LemurEmbListStrategy : public EmbListStrategy {
 
     expected<std::optional<DataSetPtr>>
     PrepareDataForBuild(const DataSetPtr dataset, const EmbListOffset& doc_offset, const BaseConfig& config) override {
-        if (!dataset) {
+        if (dataset == nullptr) {
             return expected<std::optional<DataSetPtr>>::Err(Status::emb_list_inner_error,
                                                             "LEMUR requires non-null dataset for training");
         }
+
         auto shape = GetBuildShape(dataset, doc_offset.num_el(), config);
         if (!shape.has_value()) {
             return expected<std::optional<DataSetPtr>>::Err(shape.error(), shape.what());
         }
         auto start_time = std::chrono::high_resolution_clock::now();
 
-        // 1. Read config
+        // 1. Read the encoder configuration, dimensions, and label metric.
         hidden_dim_ = config.lemur_hidden_dim.value();
         num_train_samples_ = config.lemur_num_train_samples.value();
         num_epochs_ = config.lemur_num_epochs.value();
@@ -104,12 +243,15 @@ class LemurEmbListStrategy : public EmbListStrategy {
         seed_ = config.lemur_seed.value();
         num_layers_ = config.lemur_num_layers.value();
 
+        if (dataset->GetDim() <= 0 || dataset->GetDim() > std::numeric_limits<int32_t>::max()) {
+            return expected<std::optional<DataSetPtr>>::Err(Status::emb_list_inner_error,
+                                                            "LEMUR vector dimension is outside the int32 range");
+        }
         original_dim_ = dataset->GetDim();
         num_docs_ = shape.value().rows;
         final_hidden_dim_ = shape.value().dim;
-        size_t total_vectors = doc_offset.offset.back();
+        const size_t total_vectors = doc_offset.offset.back();
 
-        // Parse metric for ComputeMaxSimLabels
         auto metric_or = ParseEmbListMetric(config);
         if (!metric_or.has_value()) {
             return expected<std::optional<DataSetPtr>>::Err(metric_or.error(), metric_or.what());
@@ -120,134 +262,139 @@ class LemurEmbListStrategy : public EmbListStrategy {
                            << ", original_dim=" << original_dim_ << ", hidden_dim=" << hidden_dim_
                            << ", num_train_samples=" << num_train_samples_ << ", epochs=" << num_epochs_;
 
-        // 2. Store doc_offset for reranking
-        emb_list_offset_ = std::make_shared<EmbListOffset>(doc_offset.offset);
+        // 2. Locate the input token vectors and check for an empty corpus.
         const float* raw_data = static_cast<const float*>(dataset->GetTensor());
 
-        // 3. Sample training vectors (reservoir sampling: O(actual_samples) memory).
-        std::mt19937 rng(seed_);
-        size_t actual_samples = static_cast<size_t>(std::min(num_train_samples_, static_cast<int32_t>(total_vectors)));
-        // Memory check: peak usage is ~2 × actual_samples × num_docs × 4B (y_train + y_train_raw)
-        // plus actual_samples × original_dim × 4B (X_train). Cap at 4GB to avoid OOM.
-        constexpr size_t kMaxTrainingMemoryBytes = 4ULL * 1024 * 1024 * 1024;  // 4GB
-        size_t label_matrix_bytes = static_cast<size_t>(actual_samples) * num_docs_ * sizeof(float);
-        size_t estimated_peak_bytes =
-            2 * label_matrix_bytes + static_cast<size_t>(actual_samples) * original_dim_ * sizeof(float);
-        if (estimated_peak_bytes > kMaxTrainingMemoryBytes) {
-            LOG_KNOWHERE_ERROR_ << "LEMUR: estimated training memory " << (estimated_peak_bytes >> 20)
-                                << " MB exceeds limit " << (kMaxTrainingMemoryBytes >> 20) << " MB"
-                                << " (actual_samples=" << actual_samples << ", num_docs=" << num_docs_ << ")";
+        if (num_docs_ == 0 || total_vectors == 0) {
+            return expected<std::optional<DataSetPtr>>::Err(Status::emb_list_inner_error,
+                                                            "LEMUR requires documents and training tokens");
+        }
+
+        // 3. Choose the encoder and fit sample counts and decide whether fit labels can be reused.
+        const auto num_docs = static_cast<size_t>(num_docs_);
+        const auto encoder_samples = static_cast<int>(std::min(total_vectors, static_cast<size_t>(num_train_samples_)));
+        const auto fit_samples = static_cast<int>(
+            std::min(total_vectors, static_cast<size_t>(config.lemur_num_fit_samples.value_or(num_train_samples_))));
+        const auto encoder_docs = std::min(
+            num_docs, static_cast<size_t>(config.lemur_num_train_documents.value_or(static_cast<int>(num_docs))));
+        const bool sample_documents = encoder_docs < num_docs;
+        const bool stream_fit_labels = sample_documents || config.lemur_num_fit_samples.has_value();
+        const auto block_capacity = stream_fit_labels ? std::min(kDocumentsPerFitBlock, num_docs) : num_docs;
+
+        // 4. Check the dimensions used by the MLP buffers and BLAS kernels before allocation.
+        const auto first_layer_dim = num_layers_ == 1 ? final_hidden_dim_ : hidden_dim_;
+        const auto largest_layer_dim = std::max(hidden_dim_, final_hidden_dim_);
+        if (!FitsIntProduct(original_dim_, first_layer_dim) ||
+            !FitsIntProduct(batch_size_, std::max(original_dim_, largest_layer_dim)) ||
+            !FitsIntProduct(batch_size_, encoder_docs) || !FitsIntProduct(encoder_docs, final_hidden_dim_) ||
+            !FitsIntProduct(fit_samples, largest_layer_dim)) {
+            return expected<std::optional<DataSetPtr>>::Err(Status::arithmetic_overflow,
+                                                            "LEMUR MLP dimensions exceed the int buffer range");
+        }
+
+        size_t max_doc_tokens = 0;
+        for (size_t doc = 0; doc < num_docs; ++doc) {
+            max_doc_tokens = std::max(max_doc_tokens, doc_offset.offset[doc + 1] - doc_offset.offset[doc]);
+        }
+        if (max_doc_tokens > static_cast<size_t>(std::numeric_limits<int>::max()) - kTargetChunkVecs) {
+            return expected<std::optional<DataSetPtr>>::Err(Status::arithmetic_overflow,
+                                                            "LEMUR document chunk exceeds the BLAS dimension range");
+        }
+
+        // 5. Read the training budget before sampling documents.
+        const size_t corpus_bytes = total_vectors * original_dim_ * sizeof(float);
+        const auto training_limit_gb = config.lemur_training_memory_limit_gb.value();
+        // Keep the admitted label concurrency for this build even if the global pool grows.
+        const size_t label_workers = GetSearchThreadPoolSize();
+        std::vector<size_t> selected_docs;
+        std::vector<size_t> selected_offsets;
+        size_t offsets_bytes = doc_offset.offset.size() * sizeof(size_t);  // retained for reranking
+        if (sample_documents) {
+            offsets_bytes += encoder_docs * sizeof(size_t);        // selected document IDs
+            offsets_bytes += (encoder_docs + 1) * sizeof(size_t);  // offsets in the packed token matrix
+        }
+
+        // Every fit needs the output weights. This lower bound also covers the smaller temporary chunk plan.
+        size_t estimated_peak_bytes = offsets_bytes + num_docs * final_hidden_dim_ * sizeof(float);
+        auto memory_status = CheckLemurTrainingMemory(estimated_peak_bytes, training_limit_gb);
+        if (memory_status == Status::arithmetic_overflow) {
             return expected<std::optional<DataSetPtr>>::Err(
-                Status::emb_list_inner_error,
-                "LEMUR training memory exceeds 4GB limit, reduce num_train_samples or num_docs");
+                memory_status, "LEMUR training memory limit exceeds the addressable range");
         }
 
-        std::vector<int64_t> sample_indices(actual_samples);
-        std::iota(sample_indices.begin(), sample_indices.end(), 0);
-        for (size_t i = actual_samples; i < total_vectors; ++i) {
-            std::uniform_int_distribution<size_t> dist(0, i);
-            size_t j = dist(rng);
-            if (j < static_cast<size_t>(actual_samples)) {
-                sample_indices[j] = static_cast<int64_t>(i);
+        // 6. Use the actual selected document lengths to estimate packed tokens and label scratch.
+        if (memory_status == Status::success) {
+            if (sample_documents) {
+                selected_docs = SampleLemurDocumentIds(num_docs, encoder_docs, seed_);
+
+                selected_offsets.reserve(encoder_docs + 1);
+                selected_offsets.push_back(0);
+                for (const auto doc : selected_docs) {
+                    selected_offsets.push_back(selected_offsets.back() + doc_offset.get_el_len(doc));
+                }
             }
+
+            estimated_peak_bytes =
+                EstimateTrainingPeak(offsets_bytes, doc_offset.offset, selected_offsets, encoder_samples, fit_samples,
+                                     stream_fit_labels, block_capacity, label_workers);
+            memory_status = CheckLemurTrainingMemory(estimated_peak_bytes, training_limit_gb);
         }
 
-        std::vector<float> X_train(actual_samples * original_dim_);
-        for (size_t i = 0; i < actual_samples; ++i) {
-            std::memcpy(X_train.data() + i * original_dim_, raw_data + sample_indices[i] * original_dim_,
-                        original_dim_ * sizeof(float));
+        if (memory_status != Status::success) {
+            LOG_KNOWHERE_ERROR_ << "LEMUR: estimated training memory " << estimated_peak_bytes
+                                << " bytes exceeds the limit of " << training_limit_gb << " GiB"
+                                << " (actual_samples=" << encoder_samples << ", num_docs=" << encoder_docs << ")";
+            return expected<std::optional<DataSetPtr>>::Err(
+                Status::emb_list_inner_error, "LEMUR training memory exceeds " + std::to_string(training_limit_gb) +
+                                                  " GiB limit, reduce num_train_samples or num_docs");
         }
 
-        LOG_KNOWHERE_INFO_ << "LEMUR: Sampled " << actual_samples << " vectors for training";
+        LOG_KNOWHERE_INFO_ << "LEMUR: encoder_samples=" << encoder_samples << ", encoder_documents=" << encoder_docs
+                           << ", fit_samples=" << fit_samples << ", fit_documents=" << num_docs
+                           << ", streamed_fit_labels=" << stream_fit_labels << ", input_corpus_bytes=" << corpus_bytes
+                           << ", estimated_training_bytes=" << estimated_peak_bytes
+                           << ", training_memory_limit_gb=" << training_limit_gb;
 
-        // 4. Compute training labels (MaxSim for each sample vector against each document)
-        auto label_start = std::chrono::high_resolution_clock::now();
-        std::vector<float> y_train(actual_samples * num_docs_);
-        ComputeMaxSimLabels(X_train.data(), actual_samples, raw_data, doc_offset, y_train.data());
-        auto label_end = std::chrono::high_resolution_clock::now();
-        double label_ms = std::chrono::duration<double, std::milli>(label_end - label_start).count();
+        // 7. Sample corpus tokens and train the encoder on the selected documents' MaxSim labels.
+        emb_list_offset_ = std::make_shared<EmbListOffset>(doc_offset.offset);
+        std::mt19937 token_rng(seed_);
+        auto samples = SampleTokens(raw_data, total_vectors, encoder_samples, original_dim_, token_rng);
+        auto cached_fit_labels = TrainEncoder(samples.data(), encoder_samples, raw_data, doc_offset, selected_docs,
+                                              selected_offsets, stream_fit_labels, label_workers);
 
-        LOG_KNOWHERE_INFO_ << "LEMUR: Computed MaxSim labels in " << label_ms << " ms";
-
-        // 5. Save raw labels for OLS (original LEMUR uses raw MaxSim, not normalized)
-        std::vector<float> y_train_raw = y_train;
-
-        // 6. Normalize labels (z-score normalization for stable MLP training)
-        float label_mean = 0.0f, label_std = 0.0f;
-        size_t label_count = actual_samples * num_docs_;
-        for (size_t i = 0; i < label_count; ++i) {
-            label_mean += y_train[i];
-        }
-        label_mean /= label_count;
-
-        for (size_t i = 0; i < label_count; ++i) {
-            float diff = y_train[i] - label_mean;
-            label_std += diff * diff;
-        }
-        label_std = std::sqrt(label_std / label_count);
-        if (label_std < 1e-6f) {
-            label_std = 1.0f;
+        // 8. Fit every document's weights, reusing the encoder tokens unless a new sample was requested.
+        if (config.lemur_num_fit_samples.has_value()) {
+            // Release the encoder sample before allocating the fit sample.
+            std::vector<float>().swap(samples);
+            samples = SampleTokens(raw_data, total_vectors, fit_samples, original_dim_, token_rng);
         }
 
-        for (size_t i = 0; i < label_count; ++i) {
-            y_train[i] = (y_train[i] - label_mean) / label_std;
-        }
-        LOG_KNOWHERE_INFO_ << "LEMUR: Label normalization - mean=" << label_mean << ", std=" << label_std;
-
-        // 7. Train MLP
-        // SimpleMLP(input_dim, output_dim, hidden_dim, final_hidden_dim, num_layers, seed)
-        auto train_start = std::chrono::high_resolution_clock::now();
-        mlp_ = std::make_unique<SimpleMLP>(original_dim_, static_cast<int32_t>(num_docs_), hidden_dim_,
-                                           final_hidden_dim_, num_layers_, seed_);
-        float final_loss =
-            mlp_->Train(X_train.data(), y_train.data(), actual_samples, num_epochs_, batch_size_, learning_rate_);
-        mlp_->ReleaseTrainingBuffers();
-        auto train_end = std::chrono::high_resolution_clock::now();
-        double train_ms = std::chrono::duration<double, std::milli>(train_end - train_start).count();
-
-        LOG_KNOWHERE_INFO_ << "LEMUR: MLP training completed in " << train_ms << " ms, final_loss=" << final_loss;
-
-        // 8. Compute W using pseudoinverse (fit_corpus step from original LEMUR)
-        // W = pinv(Z) @ Y, where Z = features of sampled vectors, Y = MaxSim labels
-        // This is a least-squares solution: find W such that Z @ W^T ≈ Y
+        // LEMUR's corpus fit learns one weight vector per document so that Z W^T approximates
+        // the raw MaxSim labels Y. Ridge regression gives the normal equations (Z^T Z + lambda I) W^T = Z^T Y.
         auto ols_start = std::chrono::high_resolution_clock::now();
 
-        // Extract features for all training samples: Z [num_samples, hidden_dim]
-        std::vector<float> Z(actual_samples * final_hidden_dim_);
-        mlp_->ExtractFeatures(X_train.data(), actual_samples, Z.data());
+        // Each row of Z is the encoder output for one fit token: [fit_samples, final_hidden_dim_].
+        std::vector<float> features(static_cast<size_t>(fit_samples) * final_hidden_dim_);
+        mlp_->ExtractFeatures(samples.data(), fit_samples, features.data());
 
-        // Compute W = pinv(Z) @ Y using normal equations: W = (Z^T Z)^{-1} Z^T Y
-        // For numerical stability, we solve the normal equations directly
-        // Z^T Z: [hidden_dim, hidden_dim]
-        // Z^T Y: [hidden_dim, num_docs]
-        std::vector<float> ZtZ(final_hidden_dim_ * final_hidden_dim_, 0.0f);
-        std::vector<float> ZtY(final_hidden_dim_ * num_docs_, 0.0f);
-
-        // Compute Z^T @ Z using BLAS
-        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, final_hidden_dim_, final_hidden_dim_, actual_samples, 1.0f,
-                    Z.data(), final_hidden_dim_, Z.data(), final_hidden_dim_, 0.0f, ZtZ.data(), final_hidden_dim_);
-
-        // Add regularization for numerical stability: ZtZ += lambda * I
-        const float lambda = 1e-4f;
+        // Form the Gram matrix Z^T Z [final_hidden_dim_, final_hidden_dim_] with a single BLAS product.
+        std::vector<float> gram(static_cast<size_t>(final_hidden_dim_) * final_hidden_dim_);
+        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, final_hidden_dim_, final_hidden_dim_, fit_samples, 1.0f,
+                    features.data(), final_hidden_dim_, features.data(), final_hidden_dim_, 0.0f, gram.data(),
+                    final_hidden_dim_);
+        // Add the ridge penalty to the diagonal to stabilize the fit when feature columns are dependent.
+        constexpr float lambda = 1e-4f;
         for (int32_t i = 0; i < final_hidden_dim_; ++i) {
-            ZtZ[i * final_hidden_dim_ + i] += lambda;
+            gram[i * final_hidden_dim_ + i] += lambda;
         }
 
-        // Compute Z^T @ Y using BLAS (Y is raw MaxSim labels, matching original LEMUR)
-        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, final_hidden_dim_, num_docs_, actual_samples, 1.0f,
-                    Z.data(), final_hidden_dim_, y_train_raw.data(), num_docs_, 0.0f, ZtY.data(), num_docs_);
-
-        // Solve (Z^T Z) @ W^T = Z^T Y using Cholesky decomposition
-        // Since ZtZ is symmetric positive definite (with regularization), use Cholesky
-        // L @ L^T = ZtZ, then solve L @ L^T @ X = ZtY
-
-        // Cholesky decomposition: ZtZ = L @ L^T (in-place, lower triangular)
-        // ZtZ is positive definite after regularization, so this should always succeed.
+        // Factor Z^T Z + lambda I = L L^T. Store L in the lower triangle of gram and reuse it for every block.
+        // The regularized matrix is positive definite in exact arithmetic, but FP32 can yield a nonpositive pivot.
         for (int32_t i = 0; i < final_hidden_dim_; ++i) {
             for (int32_t j = 0; j <= i; ++j) {
-                float sum = ZtZ[i * final_hidden_dim_ + j];
+                float sum = gram[i * final_hidden_dim_ + j];
                 for (int32_t k = 0; k < j; ++k) {
-                    sum -= ZtZ[i * final_hidden_dim_ + k] * ZtZ[j * final_hidden_dim_ + k];
+                    sum -= gram[i * final_hidden_dim_ + k] * gram[j * final_hidden_dim_ + k];
                 }
                 if (i == j) {
                     if (sum <= 0.0f) {
@@ -255,34 +402,53 @@ class LemurEmbListStrategy : public EmbListStrategy {
                             Status::emb_list_inner_error,
                             "LEMUR: Cholesky decomposition failed at diagonal " + std::to_string(i));
                     }
-                    ZtZ[i * final_hidden_dim_ + i] = std::sqrt(sum);
+                    gram[i * final_hidden_dim_ + i] = std::sqrt(sum);
                 } else {
-                    ZtZ[i * final_hidden_dim_ + j] = sum / ZtZ[j * final_hidden_dim_ + j];
+                    gram[i * final_hidden_dim_ + j] = sum / gram[j * final_hidden_dim_ + j];
                 }
             }
         }
 
-        // Solve L @ L^T @ W^T = ZtY using BLAS triangular solve (in-place on ZtY)
-        cblas_strsm(CblasRowMajor, CblasLeft, CblasLower, CblasNoTrans, CblasNonUnit, final_hidden_dim_, num_docs_,
-                    1.0f, ZtZ.data(), final_hidden_dim_, ZtY.data(), num_docs_);
-        cblas_strsm(CblasRowMajor, CblasLeft, CblasLower, CblasTrans, CblasNonUnit, final_hidden_dim_, num_docs_, 1.0f,
-                    ZtZ.data(), final_hidden_dim_, ZtY.data(), num_docs_);
-        // ZtY now holds W^T [final_hidden_dim, num_docs]
+        std::vector<float> generated_labels(stream_fit_labels ? fit_samples * block_capacity : 0);
+        std::vector<float> rhs(block_capacity * final_hidden_dim_);
+        auto document_weights = std::make_unique<float[]>(num_docs * final_hidden_dim_);
+
+        // Use the cached full label matrix or generate labels for one document block at a time.
+        for (size_t first_doc = 0; first_doc < num_docs; first_doc += block_capacity) {
+            const auto block_docs = static_cast<int>(std::min(block_capacity, num_docs - first_doc));
+            const float* labels = cached_fit_labels.data();
+            if (stream_fit_labels) {
+                const auto block_offsets = std::span(doc_offset.offset).subspan(first_doc, block_docs + 1);
+                ComputeMaxSimLabels(samples.data(), fit_samples, raw_data, block_offsets, generated_labels.data(),
+                                    label_workers, kFitChunkVecs);
+                labels = generated_labels.data();
+            }
+
+            // Y contains raw MaxSim labels [fit_samples, block_docs]. Form rhs = Z^T Y for this block.
+            cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, final_hidden_dim_, block_docs, fit_samples, 1.0f,
+                        features.data(), final_hidden_dim_, labels, block_docs, 0.0f, rhs.data(), block_docs);
+            // Solve L U = Z^T Y, then L^T W^T = U. Each triangular solve overwrites rhs in place.
+            cblas_strsm(CblasRowMajor, CblasLeft, CblasLower, CblasNoTrans, CblasNonUnit, final_hidden_dim_, block_docs,
+                        1.0f, gram.data(), final_hidden_dim_, rhs.data(), block_docs);
+            cblas_strsm(CblasRowMajor, CblasLeft, CblasLower, CblasTrans, CblasNonUnit, final_hidden_dim_, block_docs,
+                        1.0f, gram.data(), final_hidden_dim_, rhs.data(), block_docs);
+
+            // rhs now holds W^T [final_hidden_dim_, block_docs]. Write one row per document for the ANN index.
+            for (size_t d = 0; d < static_cast<size_t>(block_docs); ++d) {
+                for (size_t h = 0; h < static_cast<size_t>(final_hidden_dim_); ++h) {
+                    document_weights[(first_doc + d) * final_hidden_dim_ + h] = rhs[h * block_docs + d];
+                }
+            }
+        }
 
         auto ols_end = std::chrono::high_resolution_clock::now();
         double ols_ms = std::chrono::duration<double, std::milli>(ols_end - ols_start).count();
 
-        LOG_KNOWHERE_INFO_ << "LEMUR: Computed W via pseudoinverse (OLS) [" << num_docs_ << " x " << final_hidden_dim_
-                           << "] in " << ols_ms << " ms";
+        LOG_KNOWHERE_INFO_ << "LEMUR: Fitted W in FP32 [" << num_docs_ << " x " << final_hidden_dim_ << "] in "
+                           << ols_ms << " ms";
 
-        // 9. Create dataset from W for ANN indexing (transpose W^T to W)
-        auto W_data = std::make_unique<float[]>(num_docs_ * final_hidden_dim_);
-        for (int64_t d = 0; d < num_docs_; ++d) {
-            for (int32_t h = 0; h < final_hidden_dim_; ++h) {
-                W_data[d * final_hidden_dim_ + h] = ZtY[h * num_docs_ + d];
-            }
-        }
-        auto W_dataset = GenDataSet(num_docs_, final_hidden_dim_, W_data.release());
+        // 9. Pass the FP32 document weights to the ANN backend.
+        auto W_dataset = GenDataSet(num_docs_, final_hidden_dim_, document_weights.release());
         W_dataset->SetIsOwner(true);
 
         auto end_time = std::chrono::high_resolution_clock::now();
@@ -300,6 +466,21 @@ class LemurEmbListStrategy : public EmbListStrategy {
     [[nodiscard]] bool
     NeedsRawVectorStorage() const override {
         return true;
+    }
+
+    [[nodiscard]] std::unique_ptr<faiss::IndexFlat>
+    PrepareRawIndex(std::unique_ptr<faiss::IndexFlat> index, const std::string& sub_metric) const override {
+        if (sub_metric != metric::COSINE || faiss::cppcontrib::knowhere::is_cosine_index(index.get())) {
+            return index;
+        }
+
+        // Store norms even for unit vectors so mmap reloads can leave the vector pages untouched.
+        // Legacy plain inner-product indexes also come through here to recover the missing cosine norms.
+        auto cosine = std::make_unique<faiss::cppcontrib::knowhere::IndexFlatCosine>(index->d);
+        cosine->inverse_norms_storage.add(index->get_xb(), index->ntotal, index->d);
+        cosine->codes = std::move(index->codes);
+        cosine->ntotal = index->ntotal;
+        return cosine;
     }
 
     expected<DataSetPtr>
@@ -749,6 +930,153 @@ class LemurEmbListStrategy : public EmbListStrategy {
     }
 
  private:
+    // Peak of the simultaneously live LEMUR buffers. The caller's corpus, allocator overhead,
+    // thread stacks and library-internal workspaces are outside this estimate.
+    size_t
+    EstimateTrainingPeak(size_t offsets_bytes, std::span<const size_t> corpus, std::span<const size_t> selected,
+                         size_t encoder_samples, size_t fit_samples, bool stream_fit_labels, size_t block_capacity,
+                         size_t label_workers) const {
+        const auto targets = selected.empty() ? corpus : selected;
+        const size_t encoder_docs = targets.size() - 1;
+        const size_t num_docs = corpus.size() - 1;
+        const size_t dim = original_dim_;
+        const size_t hidden = final_hidden_dim_;  // All LEMUR feature layers have the configured hidden width.
+        const size_t layers = num_layers_;
+
+        const size_t sample_bytes = offsets_bytes + encoder_samples * dim * sizeof(float);
+        const size_t sampling_bytes =
+            sample_bytes + encoder_samples * sizeof(size_t);  // reservoir used by SampleTokens
+
+        // Label generation releases packed tokens, L2 norms and score tiles before the MLP is trained.
+        const size_t encoder_bytes = sample_bytes + encoder_samples * encoder_docs * sizeof(float);
+        size_t label_generation_bytes = encoder_bytes;
+        if (!selected.empty()) {
+            label_generation_bytes += selected.back() * dim * sizeof(float);
+        }
+        label_generation_bytes += LabelScratchBytes(targets, kTargetChunkVecs, encoder_samples, label_workers, is_l2_);
+
+        // Each layer owns its weights, bias and both LayerNorm vectors. Training keeps gradients and two Adam moments.
+        const size_t extractor_params = hidden * (dim + (layers - 1) * hidden + 3 * layers);
+        size_t training_bytes = encoder_bytes;
+        if (!stream_fit_labels) {
+            training_bytes += encoder_samples * encoder_docs * sizeof(float);  // unnormalized copy for the fit
+        }
+        training_bytes += extractor_params * 4 * sizeof(float);
+        training_bytes += encoder_docs * hidden * 4 * sizeof(float);  // output layer
+        training_bytes += encoder_samples * sizeof(int32_t);          // shuffled row IDs
+        training_bytes += std::max(dim, hidden) * sizeof(float);      // LayerNorm scratch
+
+        // Gathered inputs, targets, predictions and output gradients.
+        training_bytes += batch_size_ * (dim + 3 * encoder_docs) * sizeof(float);
+        // Three forward activations and two backward intermediates for each feature layer.
+        training_bytes += layers * hidden * 5 * batch_size_ * sizeof(float);
+        // Input gradients for each feature layer and the output layer.
+        training_bytes += batch_size_ * (dim + layers * hidden) * sizeof(float);
+
+        // Only the feature extractor survives training. An independent fit sample replaces the encoder sample.
+        size_t fit_bytes = offsets_bytes + extractor_params * sizeof(float);
+        fit_bytes += fit_samples * dim * sizeof(float);
+        if (!stream_fit_labels) {
+            fit_bytes += fit_samples * num_docs * sizeof(float);  // cached labels
+        }
+
+        // The feature matrix is larger than the temporary row IDs used to draw an independent fit sample.
+        fit_bytes += fit_samples * hidden * sizeof(float);  // extracted features Z
+        // Linear, LayerNorm and GELU outputs are released after feature extraction.
+        const size_t extraction_bytes = fit_bytes + fit_samples * 3 * hidden * sizeof(float);
+
+        fit_bytes += hidden * hidden * sizeof(float);          // Gram matrix, factored in place
+        fit_bytes += num_docs * hidden * sizeof(float);        // final document weights
+        fit_bytes += block_capacity * hidden * sizeof(float);  // right-hand side, solved in place
+        if (stream_fit_labels) {
+            fit_bytes += fit_samples * block_capacity * sizeof(float);
+            size_t max_scratch = 0;
+            for (size_t first = 0; first < num_docs; first += block_capacity) {
+                const auto block = corpus.subspan(first, std::min(block_capacity, num_docs - first) + 1);
+                max_scratch =
+                    std::max(max_scratch, LabelScratchBytes(block, kFitChunkVecs, fit_samples, label_workers, is_l2_));
+            }
+            fit_bytes += max_scratch;
+        }
+
+        return std::max({sampling_bytes, label_generation_bytes, training_bytes, extraction_bytes, fit_bytes});
+    }
+
+    std::vector<float>
+    TrainEncoder(const float* samples, int num_samples, const float* raw_data, const EmbListOffset& doc_offset,
+                 const std::vector<size_t>& selected_docs, const std::vector<size_t>& selected_offsets,
+                 bool stream_fit_labels, size_t label_workers) {
+        // 1. Compute one MaxSim label per sampled token and encoder target document.
+        const auto num_target_docs = selected_docs.empty() ? doc_offset.num_el() : selected_docs.size();
+        std::vector<float> labels(static_cast<size_t>(num_samples) * num_target_docs);
+
+        const auto label_start = std::chrono::steady_clock::now();
+        if (selected_docs.empty()) {
+            ComputeMaxSimLabels(samples, num_samples, raw_data, doc_offset.offset, labels.data(), label_workers);
+        } else {
+            // Pack the selected documents in the token order described by selected_offsets.
+            std::vector<float> packed_tokens(selected_offsets.back() * original_dim_);
+            for (size_t i = 0; i < selected_docs.size(); ++i) {
+                const auto doc = selected_docs[i];
+                const auto source_offset = doc_offset.offset[doc] * original_dim_;
+                const auto packed_offset = selected_offsets[i] * original_dim_;
+                const auto num_values = (selected_offsets[i + 1] - selected_offsets[i]) * original_dim_;
+                std::copy_n(raw_data + source_offset, num_values, packed_tokens.data() + packed_offset);
+            }
+
+            ComputeMaxSimLabels(samples, num_samples, packed_tokens.data(), selected_offsets, labels.data(),
+                                label_workers);
+        }
+
+        const auto label_end = std::chrono::steady_clock::now();
+        LOG_KNOWHERE_INFO_ << "LEMUR: Computed MaxSim labels in "
+                           << std::chrono::duration<double, std::milli>(label_end - label_start).count() << " ms";
+
+        // 2. Keep the raw labels when the document fit will reuse them.
+        std::vector<float> cached_fit_labels;
+        if (!stream_fit_labels) {
+            cached_fit_labels = labels;
+        }
+
+        // 3. Accumulate the statistics in FP64, then normalize the FP32 encoder labels in place.
+        double sum = 0.0;
+        for (float label : labels) {
+            sum += label;
+        }
+        const double mean = sum / labels.size();
+
+        double squared_deviations = 0.0;
+        for (float label : labels) {
+            const double diff = label - mean;
+            squared_deviations += diff * diff;
+        }
+        const double stddev = std::sqrt(squared_deviations / labels.size());
+
+        const float mean_for_normalization = static_cast<float>(mean);
+        const float stddev_for_normalization = stddev < 1e-6 ? 1.0f : static_cast<float>(stddev);
+        for (float& label : labels) {
+            label = (label - mean_for_normalization) / stddev_for_normalization;
+        }
+        LOG_KNOWHERE_INFO_ << "LEMUR: Label normalization - mean=" << mean_for_normalization
+                           << ", std=" << stddev_for_normalization;
+
+        // 4. Train the encoder, then release its training buffers before the document fit.
+        const auto train_start = std::chrono::steady_clock::now();
+        // The MLP maps an original_dim_ token to final_hidden_dim_ features and predicts one label per target document.
+        mlp_ = std::make_unique<SimpleMLP>(original_dim_, static_cast<int>(num_target_docs), hidden_dim_,
+                                           final_hidden_dim_, num_layers_, seed_);
+        const float final_loss =
+            mlp_->Train(samples, labels.data(), num_samples, num_epochs_, batch_size_, learning_rate_);
+        mlp_->ReleaseTrainingBuffers();
+
+        const auto train_end = std::chrono::steady_clock::now();
+        LOG_KNOWHERE_INFO_ << "LEMUR: MLP training completed in "
+                           << std::chrono::duration<double, std::milli>(train_end - train_start).count()
+                           << " ms, final_loss=" << final_loss;
+
+        return cached_fit_labels;
+    }
+
     /**
      * @brief Compute MaxSim labels for training (chunk-parallel, fused sgemm+reduce).
      *
@@ -760,13 +1088,15 @@ class LemurEmbListStrategy : public EmbListStrategy {
      * intermediate IP matrix.
      */
     void
-    ComputeMaxSimLabels(const float* samples, int32_t num_samples, const float* raw_data, const EmbListOffset& offset,
-                        float* labels) const {
+    ComputeMaxSimLabels(const float* samples, int32_t num_samples, const float* raw_data,
+                        std::span<const size_t> offsets, float* labels, size_t label_workers,
+                        size_t target_chunk_vecs = kTargetChunkVecs) const {
         ScopedBLASThreads blas_guard(1);
 
         auto pool = ThreadPool::GetGlobalSearchThreadPool();
-        size_t num_docs = offset.num_el();
-        size_t total_vecs = offset.offset.back();
+        const size_t num_docs = offsets.size() - 1;
+        const size_t first_vector = offsets.front();
+        const size_t total_vecs = offsets.back() - first_vector;
 
         // For L2 metric: score = 2*IP(v,t) - ||t||^2, take max over tokens
         // (equivalent to min L2, since ||v||^2 is constant per sample and cancels in z-score normalization)
@@ -774,7 +1104,7 @@ class LemurEmbListStrategy : public EmbListStrategy {
         if (is_l2_) {
             token_sq_norms.resize(total_vecs);
             for (size_t i = 0; i < total_vecs; ++i) {
-                const float* vec = raw_data + i * original_dim_;
+                const float* vec = raw_data + (first_vector + i) * original_dim_;
                 float norm = 0.0f;
                 for (int32_t d = 0; d < original_dim_; ++d) {
                     norm += vec[d] * vec[d];
@@ -783,91 +1113,72 @@ class LemurEmbListStrategy : public EmbListStrategy {
             }
         }
 
-        // Initialize labels to -inf
-        std::fill(labels, labels + static_cast<size_t>(num_samples) * num_docs,
-                  -std::numeric_limits<float>::infinity());
+        // Empty document lists have no MaxSim training target. Leave their labels at zero.
+        std::fill_n(labels, static_cast<size_t>(num_samples) * num_docs, 0.0f);
 
-        // Build doc-aligned chunks: each chunk contains complete docs.
-        // Target ~50K vectors per chunk so each thread's sgemm output (kSampleBatchSize * chunk_vecs * 4B)
-        // fits comfortably in L3 cache (~100MB per thread at kSampleBatchSize=512).
-        constexpr size_t kTargetChunkVecs = 50000;
-        struct Chunk {
-            size_t doc_start;  // first doc index
-            size_t doc_end;    // one past last doc index
-            size_t vec_start;  // first vector index
-            size_t vec_end;    // one past last vector index
-        };
-        std::vector<Chunk> chunks;
-        {
-            size_t cur_doc = 0;
-            while (cur_doc < num_docs) {
-                size_t chunk_doc_start = cur_doc;
-                size_t chunk_vec_start = offset.offset[cur_doc];
-                size_t chunk_vec_end = chunk_vec_start;
-
-                while (cur_doc < num_docs) {
-                    chunk_vec_end = offset.offset[cur_doc + 1];
-                    cur_doc++;
-                    if (chunk_vec_end - chunk_vec_start >= kTargetChunkVecs) {
-                        break;
-                    }
-                }
-                chunks.push_back({.doc_start = chunk_doc_start,
-                                  .doc_end = cur_doc,
-                                  .vec_start = chunk_vec_start,
-                                  .vec_end = chunk_vec_end});
-            }
-        }
-
-        // Process samples in batches to limit per-thread memory.
-        // Each thread allocates kSampleBatchSize * chunk_vecs * 4B (~100MB at 512 * 50K).
-        constexpr int32_t kSampleBatchSize = 512;
-
+        // Each worker allocates one FP32 score tile for its document-aligned chunk and current sample batch.
+        const auto chunks = MakeLabelChunks(offsets, target_chunk_vecs);
         std::vector<folly::Future<folly::Unit>> futs;
-        futs.reserve(chunks.size());
-        for (int32_t sample_start = 0; sample_start < num_samples; sample_start += kSampleBatchSize) {
-            int32_t sample_end = std::min(sample_start + kSampleBatchSize, num_samples);
+        const size_t workers = std::min(chunks.size(), label_workers);
+        futs.reserve(workers);
+        for (int32_t sample_start = 0; sample_start < num_samples; sample_start += kLabelBatchSize) {
+            int32_t sample_end = std::min(sample_start + kLabelBatchSize, num_samples);
             int32_t batch_samples = sample_end - sample_start;
-            const float* batch_samples_data = samples + sample_start * original_dim_;
+            const float* batch_samples_data = samples + static_cast<size_t>(sample_start) * original_dim_;
 
-            // Parallel over chunks: each task does small sgemm + immediate reduce
-            futs.clear();
+            const auto compute_chunk = [&](const LabelChunk& chunk) {
+                const auto chunk_vecs = static_cast<int>(chunk.vec_end - chunk.vec_start);
 
-            for (const auto& chunk : chunks) {
-                futs.emplace_back(pool->push([&, chunk, batch_samples, sample_start, batch_samples_data]() {
-                    size_t chunk_vecs = chunk.vec_end - chunk.vec_start;
+                // sgemm computes IP: (batch_samples, dim) × (dim, chunk_vecs)
+                std::vector<float> local_ips(static_cast<size_t>(batch_samples) * chunk_vecs);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, batch_samples, chunk_vecs, original_dim_, 1.0f,
+                            batch_samples_data, original_dim_, raw_data + chunk.vec_start * original_dim_,
+                            original_dim_, 0.0f, local_ips.data(), chunk_vecs);
 
-                    // sgemm computes IP: (batch_samples, dim) × (dim, chunk_vecs)
-                    std::vector<float> local_ips(batch_samples * chunk_vecs);
-                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, batch_samples, chunk_vecs, original_dim_, 1.0f,
-                                batch_samples_data, original_dim_, raw_data + chunk.vec_start * original_dim_,
-                                original_dim_, 0.0f, local_ips.data(), chunk_vecs);
-
-                    // For L2: convert IP to negative L2 score: 2*IP - ||t||^2
-                    if (is_l2_) {
-                        for (int32_t s = 0; s < batch_samples; ++s) {
-                            float* ip_row = local_ips.data() + s * chunk_vecs;
-                            for (size_t v = 0; v < chunk_vecs; ++v) {
-                                ip_row[v] = 2.0f * ip_row[v] - token_sq_norms[chunk.vec_start + v];
-                            }
+                // For L2: convert IP to negative L2 score: 2*IP - ||t||^2
+                if (is_l2_) {
+                    for (int32_t s = 0; s < batch_samples; ++s) {
+                        float* ip_row = local_ips.data() + static_cast<size_t>(s) * chunk_vecs;
+                        for (int v = 0; v < chunk_vecs; ++v) {
+                            ip_row[v] = 2.0f * ip_row[v] - token_sq_norms[chunk.vec_start - first_vector + v];
                         }
                     }
+                }
 
-                    // Immediate reduce: MaxSim per doc within this chunk
-                    for (int32_t s = 0; s < batch_samples; ++s) {
-                        const float* ip_row = local_ips.data() + s * chunk_vecs;
-                        float* label_row = labels + (sample_start + s) * num_docs;
+                // Immediate reduce: MaxSim per doc within this chunk
+                for (int32_t s = 0; s < batch_samples; ++s) {
+                    const float* ip_row = local_ips.data() + static_cast<size_t>(s) * chunk_vecs;
+                    float* label_row = labels + (sample_start + s) * num_docs;
 
-                        for (size_t d = chunk.doc_start; d < chunk.doc_end; ++d) {
-                            size_t doc_vec_start = offset.offset[d] - chunk.vec_start;
-                            size_t doc_vec_end = offset.offset[d + 1] - chunk.vec_start;
+                    for (size_t d = chunk.doc_start; d < chunk.doc_end; ++d) {
+                        size_t doc_vec_start = offsets[d] - chunk.vec_start;
+                        size_t doc_vec_end = offsets[d + 1] - chunk.vec_start;
+                        if (doc_vec_end > doc_vec_start) {
                             label_row[d] = FindMax(ip_row + doc_vec_start, doc_vec_end - doc_vec_start);
                         }
                     }
+                }
+            };
+
+            // One task per admitted worker. Each score tile is released before that worker starts its next chunk.
+            futs.clear();
+            // A submission or worker can fail while other tasks still borrow this batch's buffers.
+            auto join_on_error = folly::makeGuard([&] {
+                for (auto& future : futs) {
+                    future.wait();
+                }
+            });
+            for (size_t worker = 0; worker < workers; ++worker) {
+                futs.emplace_back(pool->push([&, worker] {
+                    for (size_t i = worker; i < chunks.size(); i += workers) {
+                        compute_chunk(chunks[i]);
+                    }
                 }));
             }
-
-            WaitAllSuccess(futs);
+            for (auto& future : futs) {
+                future.wait().value();
+            }
+            join_on_error.dismiss();
         }
     }
 

@@ -32,6 +32,10 @@ struct OpContext;
 }  // namespace milvus
 #endif
 
+namespace faiss {
+struct IndexFlat;
+}  // namespace faiss
+
 namespace knowhere {
 
 class IndexNode;
@@ -286,6 +290,11 @@ class EmbListStrategy {
      */
     [[nodiscard]] virtual int64_t
     GetDocCount() const = 0;
+
+    // IndexNode calls this after build, BinarySet load, and file load so the strategy can prepare
+    // the raw index for exact reranking on all three paths. The default returns the supplied index.
+    [[nodiscard]] virtual std::unique_ptr<faiss::IndexFlat>
+    PrepareRawIndex(std::unique_ptr<faiss::IndexFlat> index, const std::string& sub_metric) const;
 };
 
 using EmbListStrategyPtr = std::unique_ptr<EmbListStrategy>;

@@ -17,6 +17,7 @@
 #include <queue>
 #include <unordered_set>
 
+#include "faiss/cppcontrib/knowhere/IndexCosine.h"
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
 #include "io/memory_io.h"
@@ -500,8 +501,9 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
             faiss_metric = faiss::METRIC_L2;
         }
 
-        emb_list_raw_index_ = std::make_shared<faiss::cppcontrib::knowhere::IndexFlat>(original_dim, faiss_metric);
-        emb_list_raw_index_->add(total_vectors, raw_data);
+        auto raw_index = std::make_unique<faiss::cppcontrib::knowhere::IndexFlat>(original_dim, faiss_metric);
+        raw_index->add(total_vectors, raw_data);
+        emb_list_raw_index_ = emb_list_strategy_->PrepareRawIndex(std::move(raw_index), sub_metric_type);
 
         LOG_KNOWHERE_INFO_ << "Created raw vector storage: " << total_vectors << " vectors, dim=" << original_dim;
     }
@@ -644,7 +646,8 @@ IndexNode::DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_
                 LOG_KNOWHERE_WARNING_ << "EMB_LIST_RAW_INDEX is not an IndexFlat";
                 return Status::emb_list_inner_error;
             }
-            emb_list_raw_index_.reset(flat_index);
+            emb_list_raw_index_ = emb_list_strategy_->PrepareRawIndex(std::unique_ptr<faiss::IndexFlat>(flat_index),
+                                                                      metric_info_or.value().sub_metric_type);
             LOG_KNOWHERE_INFO_ << "Loaded raw vector index: " << emb_list_raw_index_->ntotal << " vectors";
         } else if (emb_list_strategy_->NeedsRawVectorStorage()) {
             LOG_KNOWHERE_WARNING_ << "Strategy requires raw vector storage but EMB_LIST_RAW_INDEX not found";
@@ -736,7 +739,8 @@ IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_p
                 LOG_KNOWHERE_WARNING_ << "EMB_LIST_RAW_INDEX file is not an IndexFlat";
                 return Status::emb_list_inner_error;
             }
-            emb_list_raw_index_.reset(flat_index);
+            emb_list_raw_index_ = emb_list_strategy_->PrepareRawIndex(std::unique_ptr<faiss::IndexFlat>(flat_index),
+                                                                      metric_info_or.value().sub_metric_type);
             LOG_KNOWHERE_INFO_ << "Loaded raw vector index from file: " << emb_list_raw_index_->ntotal
                                << " vectors, mmap=" << cfg.enable_mmap.value();
         }
@@ -762,6 +766,7 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
     auto dim = dataset->GetDim();
     auto query_data = dataset->GetTensor();
     auto distances = std::make_unique<float[]>(num_queries * labels_len);
+    const bool normalize_query = is_cosine && !faiss::cppcontrib::knowhere::is_cosine_index(emb_list_raw_index_.get());
 
     try {
         std::vector<folly::Future<folly::Unit>> futs;
@@ -773,7 +778,7 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
 
                 const float* cur_query = static_cast<const float*>(query_data) + idx * dim;
                 std::unique_ptr<float[]> copied_query = nullptr;
-                if (is_cosine) {
+                if (normalize_query) {
                     copied_query = CopyAndNormalizeVecs(cur_query, 1, dim);
                     cur_query = copied_query.get();
                 }

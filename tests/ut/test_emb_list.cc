@@ -10,18 +10,26 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
 #include <folly/CancellationToken.h>
+#include <folly/ScopeGuard.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <latch>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,9 +40,12 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "index/emb_list/lemur_sampling.h"
+#include "index/emb_list/lemur_training_memory.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/knowhere_config.h"
+#include "knowhere/comp/task.h"
 #include "knowhere/context.h"
 #include "knowhere/dataset.h"
 #include "knowhere/index/emb_list_strategy.h"
@@ -2586,6 +2597,423 @@ TEST_CASE("Test brute force anniterator on chunk", "[on_chunk]") {
             }
         }
     }
+}
+
+namespace {
+
+// Read the weights at the point where LEMUR hands them to the dense index.
+std::vector<float>
+FitLemurDocuments(const knowhere::DataSetPtr& data, const knowhere::EmbListOffset& lists,
+                  const knowhere::BaseConfig& config) {
+    auto strategy = knowhere::CreateEmbListStrategy("lemur", config);
+    REQUIRE(strategy.has_value());
+    const auto result = strategy.value()->PrepareDataForBuild(data, lists, config);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value().has_value());
+    const auto& weights = result.value().value();
+    REQUIRE(weights->GetRows() == static_cast<int64_t>(lists.num_el()));
+    REQUIRE(weights->GetDim() == config.lemur_hidden_dim.value());
+    const auto* rows = static_cast<const float*>(weights->GetTensor());
+    return {rows, rows + weights->GetRows() * weights->GetDim()};
+}
+
+}  // namespace
+
+TEST_CASE("LEMUR samples encoder documents and fit tokens independently", "[lemur-sampling]") {
+    // With one orthogonal unit token per document, each fit token contributes a nonzero IP label
+    // to exactly its own document. The nonzero fitted rows identify the sampled tokens.
+    constexpr int dim = 8;
+    constexpr int hidden = 8;
+    std::vector<float> vectors(dim * dim, 0.0f);
+    for (int doc = 0; doc < dim; ++doc) {
+        vectors[doc * dim + doc] = 1.0f;
+    }
+    const auto data = knowhere::GenDataSet(dim, dim, vectors.data());
+    std::vector<size_t> offsets(dim + 1);
+    std::iota(offsets.begin(), offsets.end(), size_t{0});
+    const knowhere::EmbListOffset lists(std::move(offsets));
+
+    knowhere::BaseConfig config;
+    config.metric_type = "MAX_SIM_IP";
+    config.lemur_hidden_dim = hidden;
+    config.lemur_num_layers = 1;
+    config.lemur_num_epochs = 2;
+    config.lemur_batch_size = 4;
+    config.lemur_seed = 42;
+    const auto defaults = FitLemurDocuments(data, lists, config);
+    config.lemur_num_train_documents = dim;
+    REQUIRE(FitLemurDocuments(data, lists, config) == defaults);
+
+    config.lemur_num_train_documents = 2;
+    const auto sampled = FitLemurDocuments(data, lists, config);
+    REQUIRE(sampled != defaults);
+    REQUIRE(FitLemurDocuments(data, lists, config) == sampled);
+    const auto fitted_docs = [&](const std::vector<float>& weights) {
+        std::vector<size_t> fitted;
+        for (int doc = 0; doc < dim; ++doc) {
+            const auto row = weights.begin() + doc * hidden;
+            if (std::any_of(row, row + hidden, [](float value) { return std::abs(value) > 1e-5f; })) {
+                fitted.push_back(doc);
+            }
+        }
+        return fitted;
+    };
+    // Two encoder targets still produce fitted rows for all eight documents.
+    REQUIRE(fitted_docs(sampled).size() == dim);
+    for (const int fit_samples : {1, 3}) {
+        CAPTURE(fit_samples);
+        config.lemur_num_fit_samples = fit_samples;
+        REQUIRE(fitted_docs(FitLemurDocuments(data, lists, config)).size() == static_cast<size_t>(fit_samples));
+    }
+
+    // Equal reservoir sizes and no encoder-token draws used to replay the document sample during fitting.
+    config.lemur_num_fit_samples = 2;
+    const auto encoder_ids =
+        knowhere::SampleLemurDocumentIds(dim, config.lemur_num_train_documents.value(), config.lemur_seed.value());
+    const auto fit_ids = fitted_docs(FitLemurDocuments(data, lists, config));
+    CAPTURE(encoder_ids, fit_ids);
+    REQUIRE(encoder_ids.size() == 2);
+    REQUIRE(fit_ids.size() == 2);
+    REQUIRE(encoder_ids != fit_ids);
+    REQUIRE(fitted_docs(FitLemurDocuments(data, lists, config)) == fit_ids);
+}
+
+TEST_CASE("LEMUR streamed and cached fits agree across a document block boundary", "[lemur-fit]") {
+    constexpr size_t docs = 1025;
+    constexpr int dim = 8;
+    constexpr int hidden = 8;
+    // Only ten document tokens are needed. The last document starts at a nonzero token offset in block two.
+    std::vector<size_t> offsets(docs + 1, dim);
+    std::iota(offsets.begin(), offsets.begin() + dim + 1, size_t{0});
+    offsets.back() = dim + 2;
+    const knowhere::EmbListOffset lists(std::move(offsets));
+    std::vector<float> tokens((dim + 2) * dim, 0.0f);
+    for (int row = 0; row < dim; ++row) {
+        tokens[row * dim + row] = 1.0f;
+    }
+    tokens[dim * dim + 2] = 0.5f;
+    tokens[(dim + 1) * dim + 3] = 1.5f;
+    const auto data = knowhere::GenDataSet(dim + 2, dim, tokens.data());
+
+    knowhere::BaseConfig config;
+    config.metric_type = GENERATE(std::string("MAX_SIM_IP"), std::string("MAX_SIM_L2"));
+    CAPTURE(config.metric_type.value());
+    config.lemur_hidden_dim = hidden;
+    config.lemur_num_layers = 1;
+    config.lemur_num_epochs = 1;
+    config.lemur_batch_size = 5;
+    const auto cached = FitLemurDocuments(data, lists, config);
+
+    // Selecting all tokens explicitly streams the same labels with a different block stride.
+    config.lemur_num_fit_samples = dim + 2;
+    const auto streamed = FitLemurDocuments(data, lists, config);
+    REQUIRE(std::any_of(cached.end() - hidden, cached.end(), [](float value) { return std::abs(value) > 1e-4f; }));
+    for (size_t i = 0; i < cached.size(); ++i) {
+        CAPTURE(i);
+        REQUIRE(streamed[i] == Catch::Approx(cached[i]).margin(1e-4f));
+    }
+}
+
+TEST_CASE("LEMUR admits training by peak live buffer size", "[lemur-training-memory]") {
+    constexpr int dim = 8;
+    auto data = GenDataSet(8, dim);
+    knowhere::EmbListOffset lists(std::vector<size_t>{0, 2, 4, 6, 8});
+    knowhere::BaseConfig config;
+    config.metric_type = "MAX_SIM_L2";
+    config.lemur_num_epochs = 1;
+    config.lemur_num_layers = 1;
+    config.lemur_batch_size = 2;
+
+    const auto prepare = [&] {
+        auto strategy = knowhere::CreateEmbListStrategy("lemur", config);
+        REQUIRE(strategy.has_value());
+        return strategy.value()->PrepareDataForBuild(data, lists, config);
+    };
+    const auto require_memory_rejection = [&] {
+        const auto result = prepare();
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error() == knowhere::Status::emb_list_inner_error);
+        REQUIRE(result.what().find("training memory exceeds") != std::string::npos);
+    };
+
+    SECTION("the default 4 GiB limit admits its last byte") {
+        // Exercise the production admission check with byte counts, before any training allocation.
+        constexpr size_t four_gib = size_t{4} << 30;
+        const float default_limit = config.lemur_training_memory_limit_gb.value();
+        REQUIRE(knowhere::CheckLemurTrainingMemory(four_gib, default_limit) == knowhere::Status::success);
+        REQUIRE(knowhere::CheckLemurTrainingMemory(four_gib + 1, default_limit) ==
+                knowhere::Status::emb_list_inner_error);
+    }
+
+    SECTION("cached labels fit the encoder budget but the Gram matrix exceeds it") {
+        config.lemur_hidden_dim = 128;
+        // The Gram matrix alone is 64 KiB. Retained samples, labels, features and weights also occupy space.
+        config.lemur_training_memory_limit_gb = std::ldexp(64.0f, -20);
+        require_memory_rejection();
+        config.lemur_training_memory_limit_gb = std::ldexp(128.0f, -20);
+        REQUIRE(prepare().has_value());
+    }
+
+    SECTION("cached encoder training includes gradients and both Adam moments for every layer") {
+        config.lemur_hidden_dim = 64;
+        config.lemur_num_layers = 3;
+        config.lemur_training_memory_limit_gb = std::ldexp(128.0f, -20);  // 128 KiB
+        require_memory_rejection();
+        config.lemur_training_memory_limit_gb = std::ldexp(256.0f, -20);
+        REQUIRE(prepare().has_value());
+    }
+
+    SECTION("a small streamed fit needs one score tile even with 42 workers") {
+        const auto previous = knowhere::GetSearchThreadPoolSize();
+        const auto restore = folly::makeGuard([&] { knowhere::KnowhereConfig::SetSearchThreadPoolSize(previous); });
+        knowhere::KnowhereConfig::SetSearchThreadPoolSize(42);
+        config.lemur_hidden_dim = 8;
+        config.lemur_num_train_documents = 2;
+        config.lemur_num_fit_samples = 5;
+        config.lemur_training_memory_limit_gb = std::ldexp(8.0f, -20);  // 8 KiB
+        REQUIRE(prepare().has_value());
+    }
+
+    SECTION("streamed fit charges the two largest concurrent document chunks") {
+        const auto previous = knowhere::GetSearchThreadPoolSize();
+        const auto restore = folly::makeGuard([&] { knowhere::KnowhereConfig::SetSearchThreadPoolSize(previous); });
+        lists = knowhere::EmbListOffset(std::vector<size_t>{0, 30000, 47000, 64000, 64000});
+        data = GenDataSet(64000, dim);
+        config.lemur_hidden_dim = 8;
+        config.lemur_num_train_samples = 8;
+        config.lemur_num_fit_samples = 64;
+        // Two concurrent fit tiles span 47,000 vectors. All three span 64,000 vectors.
+        config.lemur_training_memory_limit_gb = std::ldexp(13.0f, -10);  // 13 MiB
+        knowhere::KnowhereConfig::SetSearchThreadPoolSize(2);
+        const auto reference = FitLemurDocuments(data, lists, config);
+
+        // Hold both workers until the admitted build queues its encoder labels, then grow the pool before fitting.
+        auto pool = knowhere::ThreadPool::GetGlobalSearchThreadPool();
+        std::latch started(2);
+        std::latch release(1);
+        auto hold = pool->push([&] {
+            started.count_down();
+            release.wait();
+        });
+        auto resize = pool->push([&] {
+            const auto unblock = folly::makeGuard([&] { release.count_down(); });
+            started.arrive_and_wait();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (pool->GetPendingTaskCount() == 0) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            knowhere::KnowhereConfig::SetSearchThreadPoolSize(3);
+            return true;
+        });
+
+        const auto join = folly::makeGuard([&] {
+            resize.wait();
+            hold.wait();
+        });
+        started.wait();
+        const auto before = pool->GetPool().getPoolStats().processedTaskCount;
+        const auto weights = FitLemurDocuments(data, lists, config);
+        REQUIRE(resize.wait().value());
+        REQUIRE(weights == reference);
+
+        // Once idle, the pool has processed two blockers, one encoder task, and two workers for three fit chunks.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        auto stats = pool->GetPool().getPoolStats();
+        while (stats.totalTaskCount != 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            stats = pool->GetPool().getPoolStats();
+        }
+        REQUIRE(stats.totalTaskCount == 0);
+        REQUIRE(stats.processedTaskCount - before == 5);
+
+        // A new build must use the enlarged pool when checking the same 13 MiB budget.
+        require_memory_rejection();
+    }
+}
+
+TEST_CASE("LEMUR reranks with owned raw vectors after build and reload", "[lemur-owned-raw]") {
+    constexpr int dim = 8;
+    constexpr int doc_count = 4;
+    const auto [metric, scaled_cosine] = GENERATE(table<std::string, bool>({
+        {knowhere::metric::MAX_SIM_IP, false},
+        {knowhere::metric::MAX_SIM_L2, false},
+        {knowhere::metric::MAX_SIM_COSINE, false},
+        {knowhere::metric::MAX_SIM_COSINE, true},
+    }));
+    const bool cosine = metric == knowhere::metric::MAX_SIM_COSINE;
+    const bool l2 = metric == knowhere::metric::MAX_SIM_L2;
+    CAPTURE(metric, scaled_cosine);
+
+    const std::array<std::array<float, 2>, 8> coordinates = {{{2.0f, 1.0f},
+                                                              {-1.0f, 1.0f},
+                                                              {1.5f, -0.5f},
+                                                              {0.0f, 1.0f},
+                                                              {-1.0f, 0.5f},
+                                                              {1.0f, 3.0f},
+                                                              {2.0f, -2.0f},
+                                                              {0.0f, 0.0f}}};
+    std::vector<float> vectors(8 * dim);
+    for (size_t row = 0; row < coordinates.size(); ++row) {
+        const auto [x, y] = coordinates[row];
+        const auto norm = std::hypot(x, y);
+        const auto scale = cosine && !scaled_cosine && norm != 0.0f ? norm : 1.0f;
+        vectors[row * dim] = x / scale;
+        vectors[row * dim + 1] = y / scale;
+    }
+
+    const std::array<size_t, doc_count + 1> offsets{0, 2, 4, 6, 8};
+    const std::array<size_t, 2> query_offsets{0, 2};
+    const std::array<float, 2 * dim> query_vectors{1.25f, -0.75f, 0, 0, 0, 0, 0, 0, 0.25f, 2.0f};
+    const auto query = knowhere::GenDataSet(2, dim, query_vectors.data());
+    query->Set(knowhere::meta::EMB_LIST_OFFSET, query_offsets.data());
+    query->Set(knowhere::meta::EMB_LIST_COUNT, int64_t{1});
+
+    const auto make_data = [&](const float* buffer) {
+        auto data = knowhere::GenDataSet(8, dim, buffer);
+        data->Set(knowhere::meta::EMB_LIST_OFFSET, offsets.data());
+        data->Set(knowhere::meta::EMB_LIST_COUNT, int64_t{doc_count});
+        return data;
+    };
+
+    const auto index_type = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT;
+    const auto version = knowhere::Version::GetMaximumVersion().VersionNumber();
+    const auto make_index = [&] {
+        return knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version).value();
+    };
+    const knowhere::Json config = {{"metric_type", metric},
+                                   {"emb_list_strategy", "lemur"},
+                                   {"lemur_hidden_dim", dim},
+                                   {"lemur_num_layers", 1},
+                                   {"lemur_num_epochs", 1},
+                                   {"lemur_batch_size", 3},
+                                   {"nlist", 1},
+                                   {"nprobe", 1},
+                                   {"k", doc_count},
+                                   {"retrieval_ann_ratio", 1}};
+
+    const auto check_search = [&](const auto& index) {
+        const auto result = index.Search(query, config, nullptr);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == doc_count);
+
+        const auto* ids = result.value()->GetIds();
+        const auto* distances = result.value()->GetDistance();
+        std::unordered_set<int64_t> found;
+        for (int i = 0; i < doc_count; ++i) {
+            const auto doc = ids[i];
+            REQUIRE(doc >= 0);
+            REQUIRE(doc < doc_count);
+            REQUIRE(found.insert(doc).second);
+
+            // Sum the best document-token score for each query token.
+            float expected = 0.0f;
+            for (size_t qi = 0; qi < 2; ++qi) {
+                const auto* q = query_vectors.data() + qi * dim;
+                float best = l2 ? std::numeric_limits<float>::max() : std::numeric_limits<float>::lowest();
+                for (size_t row = offsets[doc]; row < offsets[doc + 1]; ++row) {
+                    const auto* x = vectors.data() + row * dim;
+                    if (l2) {
+                        const auto dx = q[0] - x[0];
+                        const auto dy = q[1] - x[1];
+                        best = std::min(best, dx * dx + dy * dy);
+                    } else {
+                        float similarity = q[0] * x[0] + q[1] * x[1];
+                        if (cosine) {
+                            const auto norms = std::hypot(q[0], q[1]) * std::hypot(x[0], x[1]);
+                            if (norms != 0.0f) {
+                                similarity /= norms;
+                            }
+                        }
+                        best = std::max(best, similarity);
+                    }
+                }
+                expected += best;
+            }
+
+            REQUIRE(distances[i] == Catch::Approx(expected).margin(1e-5));
+            if (i > 0) {
+                REQUIRE((l2 ? distances[i] >= distances[i - 1] : distances[i] <= distances[i - 1]));
+            }
+        }
+    };
+
+    knowhere::BinarySet saved;
+    {
+        auto index = make_index();
+        auto build_vectors = vectors;
+        REQUIRE(index.Build(make_data(build_vectors.data()), config) == knowhere::Status::success);
+        // Overwrite the caller's buffer before searching to verify the index owns its copy.
+        std::fill(build_vectors.begin(), build_vectors.end(), 0.0f);
+        check_search(index);
+        REQUIRE(index.Serialize(saved) == knowhere::Status::success);
+    }
+
+    const auto require_cosine_raw_index = [](const knowhere::BinarySet& payload) {
+        const auto raw = payload.GetByName(knowhere::meta::EMB_LIST_RAW_INDEX);
+        REQUIRE(raw != nullptr);
+        REQUIRE(raw->size >= 4);
+        // Faiss writes the IxF9 header when the raw index includes document norms.
+        REQUIRE(std::memcmp(raw->data.get(), "IxF9", 4) == 0);
+    };
+
+    if (cosine) {
+        require_cosine_raw_index(saved);
+        const bool load_legacy_raw_index = GENERATE(false, true);
+        CAPTURE(load_legacy_raw_index);
+        if (load_legacy_raw_index) {
+            // Older owned cosine builds saved the same raw vectors as a plain inner-product index.
+            auto ip_config = config;
+            ip_config["metric_type"] = knowhere::metric::MAX_SIM_IP;
+            auto ip_index = make_index();
+            REQUIRE(ip_index.Build(make_data(vectors.data()), ip_config) == knowhere::Status::success);
+            knowhere::BinarySet ip_payload;
+            REQUIRE(ip_index.Serialize(ip_payload) == knowhere::Status::success);
+            const auto ip_raw = ip_payload.GetByName(knowhere::meta::EMB_LIST_RAW_INDEX);
+            REQUIRE(ip_raw != nullptr);
+            saved.Append(knowhere::meta::EMB_LIST_RAW_INDEX, ip_raw);
+        }
+    }
+
+    auto loaded = make_index();
+    REQUIRE(loaded.Deserialize(saved, config) == knowhere::Status::success);
+    check_search(loaded);
+
+    const auto write_file = [&](const std::string& filename, const std::string& key) {
+        const auto data = saved.GetByName(key);
+        REQUIRE(data != nullptr);
+        std::ofstream output(filename, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(data->data.get()), data->size);
+        REQUIRE(output.good());
+    };
+
+    const std::string prefix =
+        "/tmp/knowhere-lemur-owned-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto base_file = prefix + ".index";
+    const auto meta_file = prefix + ".meta";
+    const auto raw_file = prefix + ".raw";
+    write_file(base_file, index_type);
+    write_file(meta_file, knowhere::meta::EMB_LIST_META);
+    write_file(raw_file, knowhere::meta::EMB_LIST_RAW_INDEX);
+
+    auto mmap_index = make_index();
+    auto load_config = config;
+    load_config["enable_mmap"] = true;
+    load_config["emb_list_meta_file_path"] = meta_file;
+    load_config["emb_list_raw_index_file_path"] = raw_file;
+    REQUIRE(mmap_index.DeserializeFromFile(base_file, load_config) == knowhere::Status::success);
+    check_search(mmap_index);
+    if (cosine) {
+        knowhere::BinarySet resaved;
+        REQUIRE(mmap_index.Serialize(resaved) == knowhere::Status::success);
+        require_cosine_raw_index(resaved);
+    }
+
+    std::remove(base_file.c_str());
+    std::remove(meta_file.c_str());
+    std::remove(raw_file.c_str());
 }
 
 TEST_CASE("EmbList serialization format by index version", "[emb_list][serialization][version]") {
