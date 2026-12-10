@@ -327,18 +327,57 @@ class IndexNode : public Object {
         return false;
     }
 
+    virtual bool
+    SupportsFilterStrategy(FilterStrategy strategy) const {
+        return strategy == FilterStrategy::Pre;
+    }
+
+    // Checks base-class row-domain invariants required before a backend can
+    // evaluate segment row offsets directly without EmbList or IdMap relayout.
+    bool
+    CanPrepareDeferredFilter() const {
+        const auto& id_map = GetIdMap();
+        return emb_list_offset_ == nullptr && id_map.InToOutIds().empty() &&
+               id_map.InToOutIds(IdMap::Domain::EMB_LIST).empty();
+    }
+
     // Projects a public-id bitset to the backend id domain.
     virtual expected<PreparedBitset>
     PrepareBitset(BitsetView bitset) const {
-        // This is a transport foundation release, not a backend rollout.
-        // In particular, the legacy num_bits()==0 early return below is not a
-        // valid callback-only preparation. Reject instead of losing projection.
+        const auto& id_map = GetIdMap();
         if (!bitset.is_bitmap()) {
-            return expected<PreparedBitset>::Err(Status::not_implemented,
-                                                 "Backend filter preparation is not yet adapted for deferred filters");
+            // In deferred mode, bitset carries mandatory visibility exclusions only
+            // (e.g. MVCC deletes) while scalar predicates live in candidate_evaluator().
+            // 1) Reject unadapted backends so mandatory-only bits are never mistaken
+            //    for a complete pre-filter bitmap.
+            if (!SupportsFilterStrategy(bitset.filter_strategy())) {
+                return expected<PreparedBitset>::Err(Status::not_implemented,
+                                                     "Backend filter preparation is not adapted for deferred filters");
+            }
+            // 2) CandidateEvaluatorView evaluates segment row offsets directly, so
+            //    only native 1:1 row-addressed indexes (without emb_list, id_map
+            //    relayout, or id_offset windows) are permitted.
+            if (!CanPrepareDeferredFilter() || bitset.has_out_ids() || bitset.id_offset() != 0) {
+                return expected<PreparedBitset>::Err(Status::not_implemented,
+                                                     "Deferred filter requires native row-level index");
+            }
+            // 3) Return before the bitmap-only num_bits()==0 shortcut below so an
+            //    all-visible segment (no mandatory bitmap) keeps its evaluator; when
+            //    mandatory exclusions exist, compute their exact count via mandatory_data().
+            PreparedBitset prepared(bitset);
+            if (bitset.num_bits() != 0) {
+                if (bitset.mandatory_data() == nullptr) {
+                    const auto msg = std::string("mandatory bitset data is null while bitset size is non-zero");
+                    LOG_KNOWHERE_ERROR_ << msg;
+                    return expected<PreparedBitset>::Err(Status::invalid_args, msg);
+                }
+                if (NeedBitsetExactCount()) {
+                    CalcBitsetCount(prepared.bitset, id_map, 0, std::numeric_limits<size_t>::max());
+                }
+            }
+            return prepared;
         }
         PreparedBitset prepared(bitset);
-        const auto& id_map = GetIdMap();
         // A sealed validity bitmap may omit trailing NULL rows. Keep the caller's
         // query boundary even when it extends beyond the represented valid IDs.
         if (bitset.num_bits() == 0) {
@@ -672,7 +711,7 @@ class IndexNode : public Object {
     CalcBitsetCount(BitsetView& bitset, const IdMap& id_map, size_t offset = 0,
                     size_t bitset_count = std::numeric_limits<size_t>::max()) const {
         // Exact filter counts are reported in the backend vector domain.
-        if (bitset.num_bits() == 0 || bitset.data() == nullptr) {
+        if (bitset.num_bits() == 0 || bitset.mandatory_data() == nullptr) {
             return;
         }
 
@@ -695,7 +734,7 @@ class IndexNode : public Object {
                     return true;
                 }
                 const auto bit = static_cast<size_t>(out_id);
-                return bit >= bitset.num_bits() || bit_is_set(bitset.data(), bit);
+                return bit >= bitset.num_bits() || bit_is_set(bitset.mandatory_data(), bit);
             };
 
             const auto& in_to_out_ids = id_map.InToOutIds();
