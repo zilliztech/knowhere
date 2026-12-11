@@ -153,9 +153,10 @@ Run(const fs::path& directory, const fs::path& meta_path, int bits, const fs::pa
         Require(*std::max_element(frozen.begin(), frozen.end()) < kDocuments, "Frozen candidate out of range");
     }
     auto set_candidates = [&](const auto& flat) {
-        DataSet::EmbListCandidates candidates(kQueries);
+        EmbListCandidates candidates;
+        candidates.rows.resize(kQueries);
         for (size_t q = 0; q < kQueries; ++q) {
-            candidates[q].assign(flat.begin() + q * budget, flat.begin() + (q + 1) * budget);
+            candidates.rows[q].assign(flat.begin() + q * budget, flat.begin() + (q + 1) * budget);
         }
         data->SetEmbListCandidates(std::move(candidates));
     };
@@ -214,8 +215,8 @@ Run(const fs::path& directory, const fs::path& meta_path, int bits, const fs::pa
                                 std::find(begin, ranked.begin() + i, ranked[i]) == ranked.begin() + i,
                             "Invalid top ten");
                     const auto candidates = data->GetEmbListCandidates();
-                    if (candidates) {
-                        const auto& row = (*candidates)[q];
+                    if (candidates != nullptr) {
+                        const auto& row = candidates->rows[q];
                         Require(std::find(row.begin(), row.end(), ranked[i]) != row.end(), "Outside shortlist");
                     }
                     hits += std::find(truth[q].begin(), truth[q].end(), ranked[i]) != truth[q].end();

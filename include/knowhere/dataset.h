@@ -27,6 +27,7 @@
 
 #include "comp/index_param.h"
 #include "knowhere/comp/cluster_data.h"
+#include "knowhere/comp/emb_list_data.h"
 #include "knowhere/comp/search_hint.h"
 #include "knowhere/range_util.h"
 #include "knowhere/sparse_utils.h"
@@ -139,13 +140,13 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
 
     void
     SetEmbListDenseVectors(const float* data, int64_t rows, int64_t dim) {
-        Set("emb_list_dense_vectors", EmbListDenseVectors{data, rows, dim});
+        Set(kEmbListDenseVectorsField, EmbListDenseVectors{data, rows, dim});
     }
 
     std::optional<EmbListDenseVectors>
     GetEmbListDenseVectors() const {
         std::shared_lock lock(mutex_);
-        auto it = data_.find("emb_list_dense_vectors");
+        auto it = data_.find(kEmbListDenseVectorsField);
         if (it == data_.end()) {
             return std::nullopt;
         }
@@ -158,20 +159,17 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         return *ptr;
     }
 
-    // One ranked row of compact document IDs per query list. An empty row selects no documents.
-    using EmbListCandidates = std::vector<std::vector<size_t>>;
-
     void
     SetEmbListCandidates(EmbListCandidates candidates) {
         auto owned = std::make_shared<const EmbListCandidates>(std::move(candidates));
         std::unique_lock lock(mutex_);
-        data_["emb_list_candidates"] = Var(std::in_place_type<std::any>, std::move(owned));
+        data_[kEmbListCandidatesField] = Var(std::in_place_type<std::any>, std::move(owned));
     }
 
     std::shared_ptr<const EmbListCandidates>
     GetEmbListCandidates() const {
         std::shared_lock lock(mutex_);
-        auto it = data_.find("emb_list_candidates");
+        auto it = data_.find(kEmbListCandidatesField);
         if (it == data_.end()) {
             return nullptr;
         }
@@ -188,7 +186,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     ClearEmbListCandidates() {
         std::unique_lock lock(mutex_);
-        data_.erase("emb_list_candidates");
+        data_.erase(kEmbListCandidatesField);
     }
 
     void

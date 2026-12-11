@@ -458,7 +458,7 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
 
         auto candidates = data->GetEmbListCandidates();
         const size_t nq = offsets.num_el(), k = config->k.value(), dim = data->GetDim(), docs = GetDocCount();
-        if ((candidates != nullptr && candidates->size() != nq) || nq > SIZE_MAX / sizeof(int64_t) / k) {
+        if ((candidates != nullptr && candidates->rows.size() != nq) || nq > SIZE_MAX / sizeof(int64_t) / k) {
             return expected<DataSetPtr>::Err(Status::invalid_args, "invalid SiftMax query batch");
         }
 
@@ -531,7 +531,7 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
                     checkCancellation(context);
                     if (candidates != nullptr) {
                         visible.clear();
-                        for (auto doc : (*candidates)[q]) {
+                        for (auto doc : candidates->rows[q]) {
                             if (doc >= docs) {
                                 throw std::invalid_argument("invalid SiftMax candidate document ID");
                             }

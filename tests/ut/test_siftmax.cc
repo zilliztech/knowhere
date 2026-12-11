@@ -87,7 +87,7 @@ TEST_CASE("SiftMax public reranking matches the core before and after reload", "
     const std::array<float, 9> dense_queries{1, 0, 0, 0, 1, 0, 0, 0, 1};
     query->SetEmbListDenseVectors(dense_queries.data(), 3, 3);
 
-    const DataSet::EmbListCandidates candidates{{3, 0, 3, 1, 2}, {2}, {}};
+    const EmbListCandidates candidates{.rows = {{3, 0, 3, 1, 2}, {2}, {}}};
     query->SetEmbListCandidates(candidates);
 
     auto rot = std::make_unique<faiss::RandomRotationMatrix>(2, 2);
@@ -112,10 +112,10 @@ TEST_CASE("SiftMax public reranking matches the core before and after reload", "
             REQUIRE(found.value()->GetRows() == 3);
             REQUIRE(found.value()->GetDim() == 2);
 
-            for (size_t q = 0; q < candidates.size(); ++q) {
+            for (size_t q = 0; q < candidates.rows.size(); ++q) {
                 std::vector<siftmax::RankedDocument> expected;
                 std::vector<size_t> visible;
-                for (size_t id : candidates[q]) {
+                for (size_t id : candidates.rows[q]) {
                     if ((mask & (1 << public_ids[id])) == 0) {
                         visible.push_back(id);
                     }
@@ -161,13 +161,13 @@ TEST_CASE("SiftMax public reranking matches the core before and after reload", "
         REQUIRE(none.value()->GetIds()[0] == -1);
 
         // An explicit empty document or empty candidate row must produce no hits for a nonempty query.
-        query->SetEmbListCandidates({{1}, {}, {}});
+        query->SetEmbListCandidates({.rows = {{1}, {}, {}}});
         auto explicit_empty = index.Search(query, native_config, nullptr);
         REQUIRE(explicit_empty.has_value());
         REQUIRE(explicit_empty.value()->GetIds()[0] == -1);
         REQUIRE(explicit_empty.value()->GetIds()[2] == -1);
 
-        query->SetEmbListCandidates({{3}, {2}, {}});
+        query->SetEmbListCandidates({.rows = {{3}, {2}, {}}});
         auto replay = index.Search(query, native_config, BitsetView(&mask, 7));
         REQUIRE(replay.has_value());
         for (int i = 0; i < 6; ++i) {
@@ -392,9 +392,9 @@ TEST_CASE("SiftMax public reranking matches the core before and after reload", "
         REQUIRE(NewIndex().value().Deserialize(short_blob, config) != Status::success);
     }
     SECTION("Candidate and metric validation") {
-        query->SetEmbListCandidates({{0}});
+        query->SetEmbListCandidates({.rows = {{0}}});
         REQUIRE_FALSE(built.value().Search(query, config, nullptr).has_value());
-        query->SetEmbListCandidates({{4}, {}, {}});
+        query->SetEmbListCandidates({.rows = {{4}, {}, {}}});
         REQUIRE_FALSE(built.value().Search(query, config, nullptr).has_value());
 
         query->ClearEmbListCandidates();
@@ -437,7 +437,7 @@ TEST_CASE("SiftMax search relaxes the propagated bound per call", "[emb_list][si
     const std::array tokens{1.f, 0.f, 0.6f, 0.8f};
     const std::array<size_t, 2> query_offsets{0, 2};
     auto query = Lists(tokens.data(), 2, query_offsets);
-    query->SetEmbListCandidates({{0, 1}});
+    query->SetEmbListCandidates({.rows = {{0, 1}}});
     auto check_winner = [&](int64_t expected) {
         auto result = index.Search(query, options, nullptr);
         REQUIRE(result.has_value());
@@ -580,12 +580,12 @@ TEST_CASE("SiftMax searches dense and token rows on the search pool", "[emb_list
 
     // An error in a worker must reach the caller with its original status.
     auto query = Lists(tokens.data(), 2, offsets);
-    query->SetEmbListCandidates({{0}, {tokens.size()}, {2}});
+    query->SetEmbListCandidates({.rows = {{0}, {tokens.size()}, {2}}});
     const auto invalid = index.Search(query, config, nullptr);
     REQUIRE_FALSE(invalid.has_value());
     REQUIRE(invalid.error() == Status::invalid_args);
 
-    query->SetEmbListCandidates({{0}, {1}, {2}});
+    query->SetEmbListCandidates({.rows = {{0}, {1}, {2}}});
     folly::CancellationSource source;
     milvus::OpContext context(source.getToken());
     source.requestCancellation();
@@ -642,9 +642,9 @@ TEST_CASE("SiftMax optional dense index follows the candidate source across relo
     };
 
     // An explicit exhaustive list provides the reference for a token-only scan with a filter and a shortlist cap.
-    query->SetEmbListCandidates({{0, 1, 2}, {0, 1, 2}});
+    query->SetEmbListCandidates({.rows = {{0, 1, 2}, {0, 1, 2}}});
     auto all = search(index, query);
-    query->SetEmbListCandidates({{2}, {}});
+    query->SetEmbListCandidates({.rows = {{2}, {}}});
     auto explicit_rows = search(index, query);
     REQUIRE(explicit_rows->GetIds()[0] == 2);
     REQUIRE(explicit_rows->GetIds()[2] == -1);
@@ -701,7 +701,7 @@ TEST_CASE("SiftMax optional dense index follows the candidate source across relo
         REQUIRE(from_file.value().DeserializeFromFile(primary, file_options) == Status::success);
         compare(search(from_file.value(), queries), expected);
 
-        query->SetEmbListCandidates({{2}, {}});
+        query->SetEmbListCandidates({.rows = {{2}, {}}});
         compare(search(from_binary.value(), query), explicit_rows);
         compare(search(from_file.value(), query), explicit_rows);
         query->ClearEmbListCandidates();
@@ -840,7 +840,7 @@ TEST_CASE("SiftMax public pair settings match multi-block core scores", "[emb_li
 
             auto supplied = candidates;
             supplied.push_back(0);
-            query->SetEmbListCandidates({supplied});
+            query->SetEmbListCandidates({.rows = {supplied}});
             for (auto* handle : {&index.value(), &loaded.value()}) {
                 auto found = handle->Search(query, options, filter);
                 REQUIRE(found.has_value());
@@ -861,7 +861,7 @@ TEST_CASE("SiftMax public pair settings match multi-block core scores", "[emb_li
     for (const float bad : {2.f, std::numeric_limits<float>::quiet_NaN()}) {
         invalid_rows.back() = bad;
         for (const auto& ids : {std::vector<size_t>{}, std::vector<size_t>{0, 2}}) {
-            invalid->SetEmbListCandidates({ids});
+            invalid->SetEmbListCandidates({.rows = {ids}});
             const auto found = index.value().Search(invalid, options, filter);
             REQUIRE_FALSE(found.has_value());
             REQUIRE(found.error() == Status::invalid_args);
@@ -905,7 +905,7 @@ TEST_CASE("SiftMax accepts only FP32 document and query tokens", "[emb_list][sif
     REQUIRE(index.has_value());
     REQUIRE(index.value().Build(data, options) == Status::success);
 
-    data->SetEmbListCandidates({{0}, {}});
+    data->SetEmbListCandidates({.rows = {{0}, {}}});
     auto result = index.value().Search(data, options, nullptr);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetIds()[0] == 0);
