@@ -271,7 +271,7 @@ TEST_CASE("SiftMax public reranking matches the core before and after reload", "
             // Legacy TokenANN metadata consists of the offset count followed by the offsets.
             const auto lists = std::make_shared<EmbListOffset>(std::vector<size_t>{0, 2, 2, 4, 6});
             const size_t size = EmbListOffsetByteSize(lists);
-            auto bytes = std::make_shared<uint8_t[]>(size);
+            auto bytes = std::shared_ptr<uint8_t[]>(new uint8_t[size]{});
             SerializeEmbListOffsetToBytes(lists, bytes.get());
             damaged.Append(meta::EMB_LIST_META, bytes, size);
         }
@@ -282,7 +282,7 @@ TEST_CASE("SiftMax public reranking matches the core before and after reload", "
             damaged.Append(meta::EMB_LIST_META, bytes, meta->size);
         }
         SECTION("Trailing dense byte") {
-            auto bytes = std::make_shared<uint8_t[]>(flat->size + 1);
+            auto bytes = std::shared_ptr<uint8_t[]>(new uint8_t[flat->size + 1]{});
             std::memcpy(bytes.get(), flat->data.get(), flat->size);
             damaged.Append(built.value().Type(), bytes, flat->size + 1);
         }
