@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 
@@ -338,8 +339,11 @@ TEST_CASE("SiftMax batches 128-dimensional centroid terms with conservative boun
                 const ScoreBounds seed{lowest, lowest};
                 const auto expected = ScoreSignRowScalar(store, doc, token, lookup, seed);
                 const auto observed = ScoreSignRow(store, doc, token, lookup, seed);
-                CHECK(observed.lower == expected.lower);
-                CHECK(observed.upper == expected.upper);
+                // Allow for rounding across several SIMD operations. Without a LUT both calls use the scalar path.
+                const float tolerance =
+                    token.packed_lut.size() == 0 ? 0.f : 10.f * std::numeric_limits<float>::epsilon();
+                CHECK(std::abs(observed.lower - expected.lower) <= tolerance);
+                CHECK(std::abs(observed.upper - expected.upper) <= tolerance);
             };
             check_bounds(query.tokens[q]);
             QueryToken without_lut;
