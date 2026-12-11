@@ -74,7 +74,7 @@ PrepareProgressiveQuery(std::span<const float> query_tokens, const TokenStore& s
             const float lower = dot_slack < 1.f ? std::clamp(dot / kUnitIpLimit - dot_slack, -1.f, 1.f) : -1.f;
             const float sine =
                 std::nextafter(std::sqrt(std::fma(-lower, lower, 1.f)), std::numeric_limits<float>::max());
-            prepared.angles[i * n + j] = prepared.angles[j * n + i] = {lower, sine};
+            prepared.angles[i * n + j] = prepared.angles[j * n + i] = {.cosine_lower = lower, .sine_upper = sine};
         }
     }
 

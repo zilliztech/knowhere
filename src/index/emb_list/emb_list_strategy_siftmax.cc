@@ -29,6 +29,7 @@
 #include <optional>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 
 #include "io/memory_io.h"
 #include "knowhere/bitsetview_idselector.h"
@@ -186,7 +187,7 @@ ReadRotation(std::span<const uint8_t>& input, size_t dim) {
     }
 
     auto rotation = faiss::read_VectorTransform_up(&reader);
-    if (!rotation->is_trained || rotation->d_in != static_cast<int>(dim) || rotation->d_out != static_cast<int>(dim)) {
+    if (!rotation->is_trained || std::cmp_not_equal(rotation->d_in, dim) || std::cmp_not_equal(rotation->d_out, dim)) {
         throw std::invalid_argument("invalid SiftMax rotation");
     }
 
@@ -289,7 +290,7 @@ class NonEmptyDocumentSelector final : public faiss::IDSelector {
         : offsets_(offsets), filter_(filter) {
     }
 
-    bool
+    [[nodiscard]] bool
     is_member(faiss::idx_t id) const override {
         return offsets_[id] != offsets_[id + 1] && (filter_ == nullptr || filter_->is_member(id));
     }
@@ -325,7 +326,7 @@ RunSearchWorkers(size_t nq, Worker worker) {
 
 class SiftMaxEmbListStrategy final : public EmbListStrategy {
  public:
-    std::string
+    [[nodiscard]] std::string
     Type() const override {
         return meta::EMB_LIST_STRATEGY_SIFTMAX;
     }
@@ -339,17 +340,17 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
         return true;
     }
 
-    const faiss::Index*
+    [[nodiscard]] const faiss::Index*
     DenseIndex() const {
         return dense_.get();
     }
 
-    int64_t
+    [[nodiscard]] int64_t
     Dim() const {
         return store_.rotation != nullptr ? store_.rotation->d_in : 0;
     }
 
-    int64_t
+    [[nodiscard]] int64_t
     Size() const {
         if (store_.rotation == nullptr) {
             return 0;
@@ -378,14 +379,14 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
         const auto dense = data->GetEmbListDenseVectors();
         if (!dense.has_value()) {
             // No document vectors will be passed to a first-stage index.
-            return EmbListBuildShape{0, 0};
+            return EmbListBuildShape{.rows = 0, .dim = 0};
         }
-        if (dense->data == nullptr || dense->rows != static_cast<int64_t>(docs) || dense->dim <= 0 ||
+        if (dense->data == nullptr || std::cmp_not_equal(dense->rows, docs) || dense->dim <= 0 ||
             dense->dim > INT32_MAX) {
             return expected<EmbListBuildShape>::Err(Status::invalid_args, "expected one FP32 MiniLM row per document");
         }
 
-        return EmbListBuildShape{dense->rows, dense->dim};
+        return EmbListBuildShape{.rows = dense->rows, .dim = dense->dim};
     }
 
     expected<std::optional<DataSetPtr>>
@@ -405,7 +406,8 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
             std::min(rows, std::bit_floor(static_cast<size_t>(4 * std::sqrt(rows)))));
 
         try {
-            const siftmax::CorpusView corpus{Rows(data), offsets.offset, dim};
+            const siftmax::CorpusView corpus{
+                .tokens = Rows(data), .doc_token_offsets = offsets.offset, .dimension = dim};
             auto rotation = std::make_unique<faiss::RandomRotationMatrix>(dim, dim);
             rotation->init(42);
 
@@ -426,7 +428,7 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
         }
     }
 
-    bool
+    [[nodiscard]] bool
     NeedsBaseIndexIDMap() const override {
         return false;
     }
@@ -478,7 +480,7 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
             if (search_dense) {
                 const auto dense_queries = data->GetEmbListDenseVectors();
                 if (!dense_queries.has_value() || dense_queries->data == nullptr || nq == 0 ||
-                    dense_queries->rows != static_cast<int64_t>(nq) || dense_queries->dim != dense_->d) {
+                    std::cmp_not_equal(dense_queries->rows, nq) || dense_queries->dim != dense_->d) {
                     return expected<DataSetPtr>::Err(Status::invalid_args,
                                                      "expected one matching FP32 MiniLM row per query");
                 }
@@ -638,12 +640,12 @@ class SiftMaxEmbListStrategy final : public EmbListStrategy {
         return Status::success;
     }
 
-    int64_t
+    [[nodiscard]] int64_t
     GetDocCount() const override {
         return store_.doc_token_offsets.size() - 1;
     }
 
-    std::shared_ptr<EmbListOffset>
+    [[nodiscard]] std::shared_ptr<EmbListOffset>
     GetEmbListOffset() const override {
         return offsets_;
     }

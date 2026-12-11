@@ -168,8 +168,9 @@ SiftMax loads its token store and optional Flat index into RAM. Leave `enable_mm
 For a paired index, pass the combined byte sizes of the EmbList metadata and the Flat file to
 `EstimateLoadResource()`. Its file-size estimate excludes derived in-memory tables and temporary load allocations.
 
-For search, supply unit-normalized FP32 query tokens and offsets. Explicit candidate rows set with `SetEmbListCandidates()` take precedence.
-Each row contains compact document IDs, and an empty row selects zero documents. With candidates omitted, a populated
+For search, supply unit-normalized FP32 query tokens and offsets. To supply explicit candidates, fill
+`knowhere::EmbListCandidates::rows` with one ranked row of compact document IDs per query list and pass the struct
+to `SetEmbListCandidates()`. These rows take precedence. An empty row selects zero documents. With candidates omitted, a populated
 Flat index uses one MiniLM query vector per query to retrieve a shortlist. An attached empty Flat index returns zero
 hits. With the Flat index detached, SiftMax searches all eligible documents.
 

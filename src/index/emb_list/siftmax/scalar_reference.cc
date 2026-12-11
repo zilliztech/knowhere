@@ -31,7 +31,7 @@ ScalarReference::Train(const CorpusView& corpus, size_t centroid_count, int rota
 
     auto rotation = std::make_unique<faiss::RandomRotationMatrix>(corpus.dimension, corpus.dimension);
     rotation->init(rotation_seed);
-    return ScalarReference(corpus, std::move(clusters), std::move(rotation), bits);
+    return {corpus, std::move(clusters), std::move(rotation), bits};
 }
 
 ScalarReference
@@ -58,7 +58,7 @@ ScalarReference::FromFrozen(const CorpusView& corpus, ClusteringResult clusters,
         throw std::invalid_argument("Frozen SiftMax rotation must preserve inner products");
     }
     rotation->is_trained = true;
-    return ScalarReference(corpus, std::move(clusters), std::move(rotation), bits);
+    return {corpus, std::move(clusters), std::move(rotation), bits};
 }
 
 ScalarReference::ScalarReference(const CorpusView& corpus, ClusteringResult clusters,
@@ -161,7 +161,7 @@ ScalarReference::Rerank(std::span<const float> query, std::span<const size_t> ca
     std::vector<float> rotated(query.size());
     rotation_->apply_noalloc(query.size() / dim, query.data(), rotated.data());
     std::vector<float> residual(dim);
-    std::vector<RankedDocument> results;
+    std::vector<RankedDocument> scored;
     std::unordered_set<size_t> seen;
     for (const size_t doc : candidates) {
         if (doc >= offsets_.size() - 1) {
@@ -180,12 +180,11 @@ ScalarReference::Rerank(std::span<const float> query, std::span<const size_t> ca
             }
             sum += best;
         }
-        results.push_back({doc, sum});
+        scored.push_back({.doc_id = doc, .maxsim = sum});
     }
 
-    std::stable_sort(results.begin(), results.end(),
-                     [](const RankedDocument& a, const RankedDocument& b) { return a.maxsim > b.maxsim; });
-    results.resize(std::min(k, results.size()));
+    std::vector<RankedDocument> results;
+    SelectTopDocuments(scored, k, results);
     return results;
 }
 

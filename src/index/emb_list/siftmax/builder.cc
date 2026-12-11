@@ -20,6 +20,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace knowhere::siftmax {
 
@@ -87,7 +88,7 @@ ClusterTokens(const CorpusView& corpus, size_t centroid_count, ClusteringResult&
         const size_t count = std::min(labels.size(), rows - begin);
         index.assign(count, corpus.tokens.data() + begin * corpus.dimension, labels.data());
         for (size_t i = 0; i < count; ++i) {
-            if (labels[i] < 0 || static_cast<size_t>(labels[i]) >= centroid_count) {
+            if (labels[i] < 0 || std::cmp_greater_equal(labels[i], centroid_count)) {
                 throw std::runtime_error("Faiss returned an invalid SiftMax cluster assignment");
             }
             result.token_centroid_ids.push_back(static_cast<uint32_t>(labels[i]));

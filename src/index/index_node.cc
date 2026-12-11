@@ -16,6 +16,7 @@
 #include <fstream>
 #include <queue>
 #include <unordered_set>
+#include <utility>
 
 #include "faiss/cppcontrib/knowhere/IndexCosine.h"
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
@@ -517,7 +518,7 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
 
 IndexNode::EmbListMetaHeader
 IndexNode::ParseEmbListMetaHeader(const uint8_t* data, int64_t size) {
-    if (data == nullptr || size < static_cast<int64_t>(sizeof(int64_t))) {
+    if (data == nullptr || std::cmp_less(size, sizeof(int64_t))) {
         throw std::invalid_argument("short EmbList header");
     }
 

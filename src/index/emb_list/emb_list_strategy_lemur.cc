@@ -17,6 +17,7 @@
 #include <numeric>
 #include <random>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "faiss/cppcontrib/knowhere/IndexCosine.h"
@@ -434,8 +435,8 @@ class LemurEmbListStrategy : public EmbListStrategy {
                         1.0f, gram.data(), final_hidden_dim_, rhs.data(), block_docs);
 
             // rhs now holds W^T [final_hidden_dim_, block_docs]. Write one row per document for the ANN index.
-            for (size_t d = 0; d < static_cast<size_t>(block_docs); ++d) {
-                for (size_t h = 0; h < static_cast<size_t>(final_hidden_dim_); ++h) {
+            for (size_t d = 0; std::cmp_less(d, block_docs); ++d) {
+                for (size_t h = 0; std::cmp_less(h, final_hidden_dim_); ++h) {
                     document_weights[(first_doc + d) * final_hidden_dim_ + h] = rhs[h * block_docs + d];
                 }
             }
@@ -932,7 +933,7 @@ class LemurEmbListStrategy : public EmbListStrategy {
  private:
     // Peak of the simultaneously live LEMUR buffers. The caller's corpus, allocator overhead,
     // thread stacks and library-internal workspaces are outside this estimate.
-    size_t
+    [[nodiscard]] size_t
     EstimateTrainingPeak(size_t offsets_bytes, std::span<const size_t> corpus, std::span<const size_t> selected,
                          size_t encoder_samples, size_t fit_samples, bool stream_fit_labels, size_t block_capacity,
                          size_t label_workers) const {

@@ -165,17 +165,35 @@ RefineDocuments(const TokenStore& store, const PreparedQuery& query, std::span<c
             sum += RefineTokenMaximum(store, doc, query.tokens[q], mode, scratch, stats,
                                       centroids.Row(q, sign_computations));
         }
-        ranked.push_back({doc, sum});
+        ranked.push_back({.doc_id = doc, .maxsim = sum});
     }
 
-    // Keep the first-stage order when quantized MaxSim scores tie.
-    std::stable_sort(ranked.begin(), ranked.end(),
-                     [](const RankedDocument& a, const RankedDocument& b) { return a.maxsim > b.maxsim; });
-    ranked.resize(std::min(k, ranked.size()));
-    results = std::move(ranked);
+    SelectTopDocuments(ranked, k, results);
 }
 
 }  // namespace
+
+void
+SelectTopDocuments(std::span<const RankedDocument> scored, size_t k, std::vector<RankedDocument>& results) {
+    const size_t count = std::min(k, scored.size());
+    // A stable sort would also preserve the first-stage order for equal MaxSim scores:
+    // results.assign(scored.begin(), scored.end());
+    // std::stable_sort(results.begin(), results.end(),
+    //                  [](const RankedDocument& a, const RankedDocument& b) { return a.maxsim > b.maxsim; });
+    // results.resize(count);
+    // libstdc++ 12 implements stable_sort using the deprecated std::get_temporary_buffer, which clang-tidy 22
+    // reports as an error in CI. Use the original candidate position to break ties in partial_sort instead.
+    std::vector<size_t> order(scored.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::partial_sort(order.begin(), order.begin() + count, order.end(), [&](size_t a, size_t b) {
+        return scored[a].maxsim == scored[b].maxsim ? a < b : scored[a].maxsim > scored[b].maxsim;
+    });
+
+    results.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        results[i] = scored[order[i]];
+    }
+}
 
 void
 RerankExhaustive(const TokenStore& store, const PreparedQuery& query, std::span<const size_t> candidate_doc_ids,
@@ -207,14 +225,15 @@ ScanDocument(const TokenStore& store, const PreparedQuery& query, size_t doc_id,
     }
 
     if (threshold.has_value()) {
-        std::fill(maxima.begin(), maxima.end(), ScoreBounds{-kUnitIpLimit, kUnitIpLimit});
+        std::fill(maxima.begin(), maxima.end(), ScoreBounds{.lower = -kUnitIpLimit, .upper = kUnitIpLimit});
     }
     float scanned_upper = 0.f;
     for (size_t pos = 0; pos < n; ++pos) {
         const size_t q = query.scan_order.empty() ? pos : query.scan_order[pos];
         const auto centroid_row = centroids.Row(q, sign_computations);
-        const auto bounds = ScoreSignRow(store, doc_id, query.tokens[q], centroid_row, {-kUnitIpLimit, -kUnitIpLimit});
-        maxima[q] = {std::min(kUnitIpLimit, bounds.lower), std::min(kUnitIpLimit, bounds.upper)};
+        const auto bounds = ScoreSignRow(store, doc_id, query.tokens[q], centroid_row,
+                                         {.lower = -kUnitIpLimit, .upper = -kUnitIpLimit});
+        maxima[q] = {.lower = std::min(kUnitIpLimit, bounds.lower), .upper = std::min(kUnitIpLimit, bounds.upper)};
         if (!threshold.has_value() || pos + 1 == n) {
             continue;
         }
@@ -236,7 +255,7 @@ ScanDocument(const TokenStore& store, const PreparedQuery& query, size_t doc_id,
         // when the score summed in original token order would tie or exceed it. We intentionally tolerate
         // this rounding noise near the cutoff to avoid re-summing every row on each proposed rejection.
         if (partial < *threshold) {
-            document = {std::numeric_limits<float>::lowest(), partial};
+            document = {.lower = std::numeric_limits<float>::lowest(), .upper = partial};
             return pos + 1;
         }
     }
@@ -248,7 +267,7 @@ ScanDocument(const TokenStore& store, const PreparedQuery& query, size_t doc_id,
         lower += bounds.lower;
         upper += bounds.upper;
     }
-    document = {std::nextafter(lower, std::numeric_limits<float>::lowest()), RoundUp(upper)};
+    document = {.lower = std::nextafter(lower, std::numeric_limits<float>::lowest()), .upper = RoundUp(upper)};
     return n;
 }
 
@@ -431,7 +450,7 @@ RefineByUpperBound(const TokenStore& store, const PreparedQuery& query, std::spa
 
     results.resize(filled);
     while (filled != 0) {
-        results[filled - 1] = {documents[-heap_ids.front()], heap.front()};
+        results[filled - 1] = {.doc_id = documents[-heap_ids.front()], .maxsim = heap.front()};
         faiss::minheap_pop(filled--, heap.data(), heap_ids.data());
     }
 }

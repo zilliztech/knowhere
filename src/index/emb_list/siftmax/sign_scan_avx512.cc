@@ -59,9 +59,9 @@ LoadFactors(const uint8_t* base) {
     const auto correction = _mm512_permutex2var_ps(first, correction_indices, second);
     const auto error = _mm512_permutex2var_ps(first, error_indices, second);
     // Replace lanes whose field lies in floats 32–47 with values from the third vector.
-    return {_mm512_mask_permutexvar_ps(multiplier, 0xf800, multiplier_indices, third),
-            _mm512_mask_permutexvar_ps(correction, 0xf800, correction_indices, third),
-            _mm512_mask_permutexvar_ps(error, 0xfc00, error_indices, third)};
+    return {.multiplier = _mm512_mask_permutexvar_ps(multiplier, 0xf800, multiplier_indices, third),
+            .correction = _mm512_mask_permutexvar_ps(correction, 0xf800, correction_indices, third),
+            .error = _mm512_mask_permutexvar_ps(error, 0xfc00, error_indices, third)};
 }
 
 struct LaneCentroidTerms {
@@ -86,7 +86,7 @@ LoadCentroidTerms(const uint32_t* centroid_ids, CentroidLookup centroids, __mmas
     const auto center_distance = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), mask, terms, centroids.row, 4);
     terms = _mm512_add_epi32(terms, one);
     const auto center_slack = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), mask, terms, centroids.row, 4);
-    return {center_ip, center_distance, center_slack};
+    return {.ip = center_ip, .distance = center_distance, .slack = center_slack};
 }
 
 struct SignRowHandler {
@@ -112,7 +112,7 @@ struct SignRowHandler {
     size_t first = 0;
 
     // Endpoint maxima before the final outward rounding.
-    ScoreBounds bounds{kLowest, kLowest};
+    ScoreBounds bounds{.lower = kLowest, .upper = kLowest};
 
     void
     set_block_origin(size_t, size_t token) {
@@ -162,7 +162,12 @@ ScoreBounds
 ReduceSignRowAvx512(const uint8_t* blocks, size_t stride, size_t sign_bytes, std::span<const uint32_t> centroid_ids,
                     const QueryToken& query, CentroidLookup centroids) {
     const size_t padded_tokens = (centroid_ids.size() + kLanes - 1) / kLanes * kLanes;
-    SignRowHandler handler{blocks, stride, sign_bytes, centroid_ids, query, centroids};
+    SignRowHandler handler{.blocks = blocks,
+                           .stride = stride,
+                           .sign_bytes = sign_bytes,
+                           .centroid_ids = centroid_ids,
+                           .query = query,
+                           .centroids = centroids};
     const faiss::DummyScaler<faiss::SIMDLevel::AVX512> scaler;
     faiss::kernel_accumulate_block_loop<1, faiss::SIMDLevel::AVX512>(padded_tokens, 2 * sign_bytes, blocks,
                                                                      query.packed_lut.data(), handler, scaler, stride);
@@ -260,7 +265,7 @@ MakeCentroidTermsBatchAvx512(const CentroidQueryBatch& rows, const float* center
         if ((fallback & (1u << i)) != 0) {
             terms[i] = MakeCentroidTerms(rows[i], center, dim, norms[i], center_norm, dots[i], error);
         } else {
-            terms[i] = {dots[i], distances[i], errors[i]};
+            terms[i] = {.ip = dots[i], .distance_upper = distances[i], .ip_error = errors[i]};
         }
     }
     return terms;
@@ -279,7 +284,8 @@ ScoreSignRowAvx512(const TokenStore& store, size_t doc_id, const QueryToken& que
 uint32_t
 ScoreReferenceGateMaskAvx512(PackedSignRow row, size_t first, const QueryToken& query, CentroidLookup centroids,
                              float best, std::span<float, kLanes> gates) {
-    ReferenceGateHandler handler{row, first, query, centroids, best, gates};
+    ReferenceGateHandler handler{
+        .row = row, .first = first, .query = query, .centroids = centroids, .best = best, .gates = gates};
     const faiss::DummyScaler<faiss::SIMDLevel::AVX512> scaler;
     faiss::kernel_accumulate_block_loop<1, faiss::SIMDLevel::AVX512>(
         kLanes, 2 * row.sign_bytes, row.blocks + first / kLanes * row.stride, query.packed_lut.data(), handler, scaler,

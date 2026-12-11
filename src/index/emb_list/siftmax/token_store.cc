@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 #include "builder.h"
 
@@ -71,7 +72,7 @@ ComputeVectorNorm(std::span<const float> row) {
     for (const float value : row) {
         squared += value * value;
     }
-    return {squared, std::sqrt(squared)};
+    return {.squared = squared, .length = std::sqrt(squared)};
 }
 
 void
@@ -104,7 +105,7 @@ EncodeTokenStore(const CorpusView& corpus, const ClusteringResult& clusters,
     ValidateRaBitQBits(bits);
     corpus.Validate();
     clusters.Validate(corpus);
-    if (rotation == nullptr || !rotation->is_trained || rotation->d_in != static_cast<int>(corpus.dimension) ||
+    if (rotation == nullptr || !rotation->is_trained || std::cmp_not_equal(rotation->d_in, corpus.dimension) ||
         rotation->d_out < rotation->d_in) {
         throw std::invalid_argument("SiftMax requires an initialized IP-preserving rotation for the input dimension");
     }

@@ -116,7 +116,7 @@ ComputeBlockCentroid(size_t id, const float* center, std::span<const float> quer
         const float delta = q - center[j];
         squared += delta * delta;
     }
-    return {id, ip, std::sqrt(squared)};
+    return {.id = id, .ip = ip, .distance = std::sqrt(squared)};
 }
 
 CentroidRoundoff
@@ -129,8 +129,11 @@ MakeCentroidRoundoff(size_t dim) {
     const float distance_u = distance_ops * float_u;
     const float norm_ops = (2.f * dim + 12.f) * float_u;
     const float norm_roundoff = norm_ops / (1.f - 2.f * norm_ops);
-    return {dot_u / (1 - dot_u) * (1 + norm_roundoff), norm_roundoff, dot_ops * min_normal, distance_ops * min_normal,
-            1 / (1 - distance_u / (1 - distance_u))};
+    return {.dot = dot_u / (1 - dot_u) * (1 + norm_roundoff),
+            .norm_identity = norm_roundoff,
+            .dot_floor = dot_ops * min_normal,
+            .distance_floor = distance_ops * min_normal,
+            .direct_inflation = 1 / (1 - distance_u / (1 - distance_u))};
 }
 
 template <bool Upper>
@@ -165,7 +168,7 @@ MakeCentroidTerms(const float* query, const float* center, size_t dim, VectorNor
         squared_upper = (direct + error.distance_floor) * error.direct_inflation;
     }
     const float distance = std::sqrt(std::max(0.0f, squared_upper));
-    return {dot, WidenScore<true>(distance), WidenScore<true>(dot_error)};
+    return {.ip = dot, .distance_upper = WidenScore<true>(distance), .ip_error = WidenScore<true>(dot_error)};
 }
 
 namespace {
@@ -328,7 +331,9 @@ QueryCentroidTable::Prepare(const TokenStore& store, const PreparedQuery& query,
 
 CentroidLookup
 QueryCentroidTable::Row(size_t token, size_t* sign_computations) const {
-    return {slots_.data(), width_ == 0 ? nullptr : terms_.data() + token * width_, sign_computations};
+    return {.slots = slots_.data(),
+            .row = width_ == 0 ? nullptr : terms_.data() + token * width_,
+            .sign_computations = sign_computations};
 }
 
 size_t
@@ -366,7 +371,8 @@ ScoreSignBlock(const TokenStore& store, size_t doc_id, size_t block_in_doc, cons
 ScoreBounds
 MergeWidenedSignBounds(ScoreBounds bounds, ScoreBounds raw) {
     // Widening is monotone, so widening the maxima preserves the lane-by-lane result.
-    return {std::max(bounds.lower, WidenScore<false>(raw.lower)), std::max(bounds.upper, WidenScore<true>(raw.upper))};
+    return {.lower = std::max(bounds.lower, WidenScore<false>(raw.lower)),
+            .upper = std::max(bounds.upper, WidenScore<true>(raw.upper))};
 }
 
 ScoreBounds

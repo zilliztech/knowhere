@@ -27,6 +27,10 @@ struct RankedDocument {
     float maxsim = std::numeric_limits<float>::lowest();
 };
 
+// Return the top k scores in descending order, keeping the input order on ties.
+void
+SelectTopDocuments(std::span<const RankedDocument> scored, size_t k, std::vector<RankedDocument>& results);
+
 // Exhaustive control for one prepared query. Use ScoreRefinedToken for every eligible pair and return the top k
 // documents by the sum of the per-query-token maxima.
 void

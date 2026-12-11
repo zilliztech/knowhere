@@ -253,6 +253,18 @@ if(__X86_64)
         PROPERTIES
         COMPILE_DEFINITIONS "FAISS_ENABLE_DD;COMPILE_SIMD_AVX2;COMPILE_SIMD_AVX512"
         COMPILE_OPTIONS "-mavx2;-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-ffp-contract=off")
+
+    # GCC PR target/116512: vzeroupper can clear the upper half of combine4x2()'s
+    # return value. ASan exposes this in FastScan. Both sources can emit the helper.
+    if(WITH_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+       ((CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12.5) OR
+        (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 13 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13.4) OR
+        (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 14 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14.3)))
+        set_property(SOURCE
+            src/index/emb_list/siftmax/sign_scan_avx512.cc
+            thirdparty/faiss/faiss/impl/fast_scan/impl-avx512.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -mno-vzeroupper)
+    endif()
 endif()
 
 if(__LOONGARCH64)
