@@ -396,9 +396,11 @@ MinHashLSH::Load(MinHashLSHLoadParams* params) {
     std::vector<size_t> band_index_ofs(band_);
     reader.read((char*)band_index_ofs.data(), band_index_ofs.size() * sizeof(size_t));
     size_t bloom_filter_num = params->global_bloom_filter ? 1 : this->band_;
+    // a shared filter holds the keys of all bands
+    size_t keys_per_filter = params->global_bloom_filter ? this->ntotal_ * this->band_ : this->ntotal_;
     bloom_.reserve(bloom_filter_num);
     for (size_t i = 0; i < bloom_filter_num; i++) {
-        bloom_.emplace_back(this->ntotal_, params->false_positive_prob);
+        bloom_.emplace_back(keys_per_filter, params->false_positive_prob);
     }
     auto band_mmap_addr = params->hash_code_in_memory ? nullptr : this->mmap_data_;
     for (size_t i = 0; i < band_; i++) {
