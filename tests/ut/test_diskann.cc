@@ -217,6 +217,43 @@ TEST_CASE("Valid diskann build params test", "[diskann]") {
                 std::max(pq_code_budget_gb, 1.0f * ratio));
         REQUIRE(diskCfg.search_cache_budget_gb == std::max(search_cache_budget_gb, 1.0f * ratio));
     }
+
+    SECTION("Default and explicit-only PQ navigation budget resolution") {
+        for (const char* index_type : {kNativeDiskANNType, "AISAQ"}) {
+            CAPTURE(index_type);
+            {
+                knowhere::Json test_json = {{"dim", kDim},
+                                            {"metric_type", "L2"},
+                                            {"index_prefix", kL2IndexPrefix},
+                                            {"data_path", kRawDataPath},
+                                            {"vec_field_size_gb", 1.0f}};
+                auto cfg = knowhere::IndexStaticFaced<float>::CreateConfig(index_type, version);
+                std::string msg;
+                REQUIRE(knowhere::Config::FormatAndCheck(*cfg, test_json, &msg) == knowhere::Status::success);
+                REQUIRE(knowhere::Config::Load(*cfg, test_json, knowhere::PARAM_TYPE::TRAIN, &msg) ==
+                        knowhere::Status::success);
+                const auto& diskCfg = static_cast<const knowhere::DiskANNConfig&>(*cfg);
+                REQUIRE(static_cast<const knowhere::PQNavigationConfig&>(*diskCfg.navigation).pq_code_budget_gb ==
+                        0.125f);
+            }
+            {
+                knowhere::Json test_json = {{"dim", kDim},
+                                            {"metric_type", "L2"},
+                                            {"index_prefix", kL2IndexPrefix},
+                                            {"data_path", kRawDataPath},
+                                            {"vec_field_size_gb", 1.0f},
+                                            {"pq_code_budget_gb", 0.01f}};
+                auto cfg = knowhere::IndexStaticFaced<float>::CreateConfig(index_type, version);
+                std::string msg;
+                REQUIRE(knowhere::Config::FormatAndCheck(*cfg, test_json, &msg) == knowhere::Status::success);
+                REQUIRE(knowhere::Config::Load(*cfg, test_json, knowhere::PARAM_TYPE::TRAIN, &msg) ==
+                        knowhere::Status::success);
+                const auto& diskCfg = static_cast<const knowhere::DiskANNConfig&>(*cfg);
+                REQUIRE(static_cast<const knowhere::PQNavigationConfig&>(*diskCfg.navigation).pq_code_budget_gb ==
+                        0.01f);
+            }
+        }
+    }
 }
 
 TEST_CASE("Invalid diskann params test", "[diskann]") {
@@ -1871,6 +1908,59 @@ TEST_CASE("Test_AiSAQ_IP_rerank_reads_only_the_stored_coordinates", "[diskann]")
     SECTION("bf16") {
         REQUIRE(AiSAQ_ip_knn_recall<knowhere::bf16>() >= kAiSAQIpRecall);
     }
+}
+
+TEST_CASE("Test_AiSAQ_default_build_and_search", "[diskann]") {
+    fs::remove_all(kDir);
+    fs::remove(kDir);
+    REQUIRE_NOTHROW(fs::create_directory(kDir));
+    REQUIRE_NOTHROW(fs::create_directory(kL2IndexDir));
+    auto version = GenTestVersionList();
+
+    knowhere::Json base_json = {
+        {"dim", kDim},
+        {"metric_type", knowhere::metric::L2},
+        {"k", kK},
+    };
+
+    auto base_ds = GenDataSet(kNumRows, kDim, 30);
+    auto query_ds = GenDataSet(kNumQueries, kDim, 42);
+    WriteRawDataToDisk<knowhere::fp32>(kRawDataPath, static_cast<const knowhere::fp32*>(base_ds->GetTensor()), kNumRows,
+                                       kDim);
+    auto gt = knowhere::BruteForce::Search<knowhere::fp32>(base_ds, query_ds, base_json, nullptr);
+    REQUIRE(gt.has_value());
+
+    const float vec_field_size_gb = static_cast<float>(sizeof(knowhere::fp32)) * kDim * kNumRows / (1024 * 1024 * 1024);
+    knowhere::Json build_json = {
+        {"dim", kDim},
+        {"metric_type", knowhere::metric::L2},
+        {"index_prefix", kL2IndexPrefix},
+        {"data_path", kRawDataPath},
+        {"vec_field_size_gb", vec_field_size_gb},
+        {"build_dram_budget_gb", 16.0},
+    };
+    knowhere::Json deserialize_json = {
+        {"metric_type", knowhere::metric::L2},
+        {"index_prefix", kL2IndexPrefix},
+    };
+    knowhere::Json search_json = {
+        {"dim", kDim},
+        {"metric_type", knowhere::metric::L2},
+        {"k", kK},
+        {"index_prefix", kL2IndexPrefix},
+    };
+
+    std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
+    auto pack = knowhere::Pack(file_manager);
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::fp32>("AISAQ", version, pack).value();
+    knowhere::DataSetPtr no_data = nullptr;
+    REQUIRE(index.Build(no_data, build_json) == knowhere::Status::success);
+    knowhere::BinarySet binset;
+    REQUIRE(index.Serialize(binset) == knowhere::Status::success);
+    REQUIRE(index.Deserialize(binset, deserialize_json) == knowhere::Status::success);
+    auto res = index.Search(query_ds, search_json, nullptr);
+    REQUIRE(res.has_value());
+    REQUIRE(GetKNNRecall(*gt.value(), *res.value()) >= AiSAQKnnRecall);
 }
 
 template <typename DataType>
