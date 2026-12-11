@@ -145,6 +145,9 @@ GetInverseVecNorms(const DataSetPtr& base) {
 
 void
 PrepareBitsetForInternalRange(BitsetView& bitset, size_t num_internal_ids, size_t internal_id_offset) {
+    if (bitset.enumerable()) {
+        bitset.EnsureDense();
+    }
     if (bitset.has_out_ids()) {
         return;
     }
@@ -789,6 +792,9 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
             larger_is_closer = false;
         }
 
+        if (bitset.enumerable()) {
+            bitset.EnsureDense();
+        }
         std::vector<BitsetView> chunk_bitsets(num_chunk);
         for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
             auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
@@ -1600,6 +1606,9 @@ BruteForceAnnIteratorOnChunkImpl(const DataSetPtr base_dataset, const DataSetPtr
     std::shared_ptr<float[]> inv_norms = GetInverseVecNorms<DataType>(base_dataset);
     auto bitset_state = std::make_shared<PreparedBitsetState>();
     auto xb_id_offset = base_dataset->GetTensorBeginId();
+    if (bitset_.enumerable()) {
+        (void)bitset_.data();
+    }
     bitset_state->chunk_bitsets.resize(num_chunk);
     for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
         const size_t num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
