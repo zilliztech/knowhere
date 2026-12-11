@@ -251,8 +251,9 @@ class PreparedBitsetIterator : public IndexNode::iterator {
 
 inline void
 WrapIteratorsWithPreparedBitset(std::vector<IndexNode::IteratorPtr>& iterators,
-                                const std::shared_ptr<const IndexNode::PreparedBitset>& bitset) {
-    if (bitset == nullptr || !bitset->bitset.has_out_ids()) {
+                                const std::shared_ptr<const IndexNode::PreparedBitset>& bitset,
+                                bool keep_prepared_owner = false) {
+    if (bitset == nullptr || (!bitset->bitset.has_out_ids() && !keep_prepared_owner)) {
         return;
     }
     for (auto& iterator : iterators) {
@@ -548,7 +549,12 @@ Index<T>::Search(const DataSetPtr dataset, const Json& json, const BitsetView& b
             return expected<DataSetPtr>::Err(Status::invalid_args,
                                              "Deferred filter search does not support embedding-list metrics");
         }
-        auto bitset_or = this->node->PrepareBitset(bitset_);
+        BitsetView input_bitset = bitset_;
+        if (input_bitset.is_sorted_list() && cfg->metric_type.has_value() &&
+            get_el_metric_type(cfg->metric_type.value()).has_value()) {
+            input_bitset.EnsureDense();
+        }
+        auto bitset_or = this->node->PrepareBitset(input_bitset);
         if (!bitset_or.has_value()) {
             return expected<DataSetPtr>::Err(bitset_or.error(), bitset_or.what());
         }
@@ -599,7 +605,12 @@ Index<T>::AnnIterator(const DataSetPtr dataset, const Json& json, const BitsetVi
         if (status != Status::success) {
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(status, msg);
         }
-        auto bitset_or = this->node->PrepareBitset(bitset_);
+        BitsetView input_bitset = bitset_;
+        if (input_bitset.is_sorted_list() && cfg->metric_type.has_value() &&
+            get_el_metric_type(cfg->metric_type.value()).has_value()) {
+            input_bitset.EnsureDense();
+        }
+        auto bitset_or = this->node->PrepareBitset(input_bitset);
         if (!bitset_or.has_value()) {
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(bitset_or.error(),
                                                                                     bitset_or.what());
@@ -619,7 +630,7 @@ Index<T>::AnnIterator(const DataSetPtr dataset, const Json& json, const BitsetVi
                                                         use_knowhere_search_pool, op_context);
 #endif
         if (res.has_value()) {
-            WrapIteratorsWithPreparedBitset(res.value(), prepared_bitset);
+            WrapIteratorsWithPreparedBitset(res.value(), prepared_bitset, bitset_.is_sorted_list());
         }
         return res;
     });
@@ -640,7 +651,12 @@ Index<T>::RangeSearch(const DataSetPtr dataset, const Json& json, const BitsetVi
         if (status != Status::success) {
             return expected<DataSetPtr>::Err(status, std::move(msg));
         }
-        auto bitset_or = this->node->PrepareBitset(bitset_);
+        BitsetView input_bitset = bitset_;
+        if (input_bitset.is_sorted_list() && cfg->metric_type.has_value() &&
+            get_el_metric_type(cfg->metric_type.value()).has_value()) {
+            input_bitset.EnsureDense();
+        }
+        auto bitset_or = this->node->PrepareBitset(input_bitset);
         if (!bitset_or.has_value()) {
             return expected<DataSetPtr>::Err(bitset_or.error(), bitset_or.what());
         }
@@ -699,7 +715,11 @@ Index<T>::CalcDistByIDs(const DataSetPtr dataset, const BitsetView& bitset, cons
             return expected<DataSetPtr>::Err(Status::not_implemented,
                                              "Distance consumers are not yet adapted for deferred filters");
         }
-        auto bitset_or = this->node->PrepareBitset(bitset);
+        BitsetView input_bitset = bitset;
+        if (input_bitset.is_sorted_list()) {
+            input_bitset.EnsureDense();
+        }
+        auto bitset_or = this->node->PrepareBitset(input_bitset);
         if (!bitset_or.has_value()) {
             return expected<DataSetPtr>::Err(bitset_or.error(), bitset_or.what());
         }

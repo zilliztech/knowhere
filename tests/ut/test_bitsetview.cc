@@ -11,13 +11,24 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "knowhere/bitsetview.h"
+#include "knowhere/comp/brute_force.h"
+#include "knowhere/comp/index_param.h"
+#include "knowhere/dataset.h"
+#include "knowhere/index/index_factory.h"
+#include "knowhere/index/index_node.h"
+#include "knowhere/index/index_node_data_mock_wrapper.h"
+#include "knowhere/index/index_node_thread_pool_wrapper.h"
+#include "knowhere/sparse_utils.h"
+#include "knowhere/utils.h"
 
 namespace {
 
@@ -337,4 +348,782 @@ TEST_CASE("BitsetView counts filtered bits in non-byte-aligned valid range", "[b
     REQUIRE(bitset.count() == 9);
     REQUIRE(bitset.filter_ratio() == Catch::Approx(9.0f / 14.0f));
     REQUIRE_FALSE(bitset.empty());
+}
+
+namespace {
+
+struct SortedListTestFixture {
+    size_t universe = 0;
+    std::vector<int32_t> valid_ids;
+    std::vector<uint8_t> dense_bytes;
+
+    static std::shared_ptr<SortedListTestFixture>
+    Create(size_t universe, const std::vector<int32_t>& valid_ids) {
+        auto fixture = std::make_shared<SortedListTestFixture>();
+        fixture->universe = universe;
+        fixture->valid_ids = valid_ids;
+        fixture->dense_bytes.assign((universe + 7) / 8, 0xFF);
+        for (int32_t id : valid_ids) {
+            const auto pos = static_cast<size_t>(id);
+            fixture->dense_bytes[pos >> 3] &= static_cast<uint8_t>(~(1U << (pos & 7)));
+        }
+        if ((universe & 7) != 0 && !fixture->dense_bytes.empty()) {
+            const uint8_t tail_mask = static_cast<uint8_t>((1U << (universe & 7)) - 1);
+            fixture->dense_bytes.back() &= tail_mask;
+        }
+        return fixture;
+    }
+
+    knowhere::BitsetView
+    MakeView(const std::shared_ptr<SortedListTestFixture>& owner) const {
+        return knowhere::BitsetView::FromSortedValidIds(owner, valid_ids.empty() ? nullptr : valid_ids.data(),
+                                                        valid_ids.size(), universe);
+    }
+
+    knowhere::BitsetView
+    MakeDenseReferenceView() const {
+        return knowhere::BitsetView(dense_bytes.data(), universe, universe - valid_ids.size());
+    }
+};
+
+class EnumerableFakeIndexNode : public knowhere::IndexNode {
+ public:
+    bool supports_enumerable = false;
+    bool exact_filter_count = true;
+    int64_t payload_count = 0;
+
+    knowhere::Status
+    Train(const knowhere::DataSetPtr, std::shared_ptr<knowhere::Config>, bool) override {
+        return knowhere::Status::success;
+    }
+
+    knowhere::Status
+    Add(const knowhere::DataSetPtr, std::shared_ptr<knowhere::Config>, bool) override {
+        return knowhere::Status::success;
+    }
+
+    knowhere::expected<knowhere::DataSetPtr>
+    Search(const knowhere::DataSetPtr, std::unique_ptr<knowhere::Config>, const knowhere::BitsetView&,
+           milvus::OpContext*) const override {
+        return knowhere::expected<knowhere::DataSetPtr>::Err(knowhere::Status::not_implemented, "not implemented");
+    }
+
+    knowhere::expected<knowhere::DataSetPtr>
+    GetVectorByIds(const knowhere::DataSetPtr, milvus::OpContext*) const override {
+        return knowhere::expected<knowhere::DataSetPtr>::Err(knowhere::Status::not_implemented, "not implemented");
+    }
+
+    bool
+    HasRawData(const std::string&) const override {
+        return false;
+    }
+
+    knowhere::expected<knowhere::DataSetPtr>
+    GetIndexMeta(std::unique_ptr<knowhere::Config>) const override {
+        return knowhere::expected<knowhere::DataSetPtr>::Err(knowhere::Status::not_implemented, "not implemented");
+    }
+
+    knowhere::Status
+    Serialize(knowhere::BinarySet&) const override {
+        return knowhere::Status::success;
+    }
+
+    knowhere::Status
+    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>, milvus::OpContext*) override {
+        return knowhere::Status::success;
+    }
+
+    knowhere::Status
+    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>, milvus::OpContext*) override {
+        return knowhere::Status::success;
+    }
+
+    std::unique_ptr<knowhere::BaseConfig>
+    CreateConfig() const override {
+        return std::make_unique<knowhere::BaseConfig>();
+    }
+
+    int64_t
+    Dim() const override {
+        return 2;
+    }
+
+    int64_t
+    Size() const override {
+        return 0;
+    }
+
+    int64_t
+    Count() const override {
+        return payload_count;
+    }
+
+    std::string
+    Type() const override {
+        return "ENUMERABLE_FAKE_INDEX";
+    }
+
+    bool
+    NeedBitsetExactCount() const override {
+        return exact_filter_count;
+    }
+
+    bool
+    SupportsEnumerableFilter() const override {
+        return supports_enumerable;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("BitsetView FromSortedValidIds validates factory arguments and universe bounds", "[bitset][enumerable]") {
+    auto fixture = SortedListTestFixture::Create(16, {1, 9, 15});
+    constexpr size_t kMaxUniverse = knowhere::BitsetView::kMaxEnumerableUniverse;
+    const int32_t single_zero = 0;
+
+    // Invalid universe / count / null combinations.
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, nullptr, 1, 16), std::invalid_argument);
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, &single_zero, 0, 0), std::invalid_argument);
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, nullptr, 0, kMaxUniverse + 1),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, fixture->valid_ids.data(), 17, 16),
+                      std::invalid_argument);
+
+    // Out-of-range or non-ascending endpoint checks.
+    const std::vector<int32_t> negative_ids = {-1, 2};
+    const std::vector<int32_t> oob_ids = {1, 16};
+    const std::vector<int32_t> desc_ids = {9, 3};
+    const std::vector<int32_t> eq_endpoints = {5, 5};
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, negative_ids.data(), 2, 16),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, oob_ids.data(), 2, 16), std::invalid_argument);
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, desc_ids.data(), 2, 16), std::invalid_argument);
+    REQUIRE_THROWS_AS(knowhere::BitsetView::FromSortedValidIds(fixture, eq_endpoints.data(), 2, 16),
+                      std::invalid_argument);
+
+    // Empty valid set allows nullptr valid_ids and reports all rows filtered.
+    auto empty_valid = knowhere::BitsetView::FromSortedValidIds(nullptr, nullptr, 0, 16);
+    REQUIRE(empty_valid.is_sorted_list());
+    REQUIRE(empty_valid.enumerable());
+    REQUIRE(empty_valid.sorted_valid_count() == 0);
+    REQUIRE(empty_valid.sorted_valid_ids() == nullptr);
+    REQUIRE(empty_valid.count() == 16);
+    REQUIRE_FALSE(empty_valid.empty());
+
+    auto max_view = knowhere::BitsetView::FromSortedValidIds(nullptr, &single_zero, 1, kMaxUniverse);
+    REQUIRE(max_view.is_sorted_list());
+    REQUIRE(max_view.enumerable());
+    REQUIRE(max_view.num_bits() == kMaxUniverse);
+    REQUIRE(max_view.count() == kMaxUniverse - 1);
+
+    auto view = fixture->MakeView(fixture);
+    REQUIRE(view.is_sorted_list());
+    REQUIRE(view.enumerable());
+    REQUIRE(view.is_bitmap());
+    REQUIRE_FALSE(view.supports_direct_test(16));
+    REQUIRE(view.sorted_valid_count() == 3);
+    REQUIRE(view.sorted_valid_ids()[0] == 1);
+    REQUIRE(view.sorted_valid_ids()[1] == 9);
+    REQUIRE(view.sorted_valid_ids()[2] == 15);
+}
+
+TEST_CASE("BitsetView sorted-list enforces explicit EnsureDense and forbids implicit const bitmap access",
+          "[bitset][enumerable]") {
+    SECTION("unconverted const BitsetView throws logic_error on raw bitmap and test methods") {
+        auto fixture = SortedListTestFixture::Create(70, {2, 33, 68});
+        const knowhere::BitsetView const_view = fixture->MakeView(fixture);
+
+        REQUIRE(const_view.is_sorted_list());
+        REQUIRE(const_view.enumerable());
+        REQUIRE_THROWS_AS(const_view.data(), std::logic_error);
+        REQUIRE_THROWS_AS(const_view.test(2), std::logic_error);
+        REQUIRE_THROWS_AS(const_view.DenseSubview(0, 64), std::logic_error);
+        REQUIRE_THROWS_AS(const_view.get_first_valid_index(), std::logic_error);
+        REQUIRE_THROWS_AS(const_view.next_valid_index(0), std::logic_error);
+        REQUIRE_THROWS_AS(const_view.previous_valid_index(70), std::logic_error);
+        REQUIRE_THROWS_AS(const_view.range_all_filtered(0, 10), std::logic_error);
+        REQUIRE_THROWS_AS(const_view.to_string(0, 4), std::logic_error);
+    }
+
+    SECTION("explicit EnsureDense materializes Knowhere-owned Dense bitmap once with masked tail bits") {
+        auto fixture = SortedListTestFixture::Create(70, {2, 33, 68});
+        knowhere::BitsetView view = fixture->MakeView(fixture);
+
+        view.EnsureDense();
+        const uint8_t* ptr_after_first = view.data();
+        REQUIRE(ptr_after_first != nullptr);
+        REQUIRE_FALSE(view.is_sorted_list());
+        REQUIRE_FALSE(view.enumerable());
+        REQUIRE(view.supports_direct_test(70));
+        REQUIRE_THROWS_AS(view.sorted_valid_ids(), std::logic_error);
+        REQUIRE_THROWS_AS(view.sorted_valid_count(), std::logic_error);
+
+        // Idempotent second call retains the same owned buffer.
+        view.EnsureDense();
+        REQUIRE(view.data() == ptr_after_first);
+
+        // Verify exact bit-by-bit match including tail bits [70, 72) masked to 0.
+        REQUIRE(std::vector<uint8_t>(view.data(), view.data() + view.byte_size()) == fixture->dense_bytes);
+        REQUIRE_FALSE(view.test(2));
+        REQUIRE(view.test(0));
+        REQUIRE_FALSE(view.test_direct(33));
+        REQUIRE(view.test_direct(34));
+        REQUIRE(view.get_first_valid_index() == 2);
+        REQUIRE(view.next_valid_index(3) == 33);
+        REQUIRE(view.next_valid_index(34) == 68);
+        REQUIRE(view.next_valid_index(69) == 70);
+        REQUIRE(view.previous_valid_index(68).value() == 33);
+        REQUIRE(view.range_all_filtered(3, 33));
+        REQUIRE_FALSE(view.range_all_filtered(2, 33));
+        REQUIRE(view.to_string(0, 4) == "1101");
+
+        // Multi-block (> 512 bits) forward/backward scan after EnsureDense().
+        auto block_fixture = SortedListTestFixture::Create(1300, {700});
+        knowhere::BitsetView block_view = block_fixture->MakeView(block_fixture);
+        block_view.EnsureDense();
+        REQUIRE(block_view.next_valid_index(0) == 700);
+        REQUIRE(block_view.previous_valid_index(1300).value() == 700);
+        REQUIRE_FALSE(block_view.previous_valid_index(700).has_value());
+
+        // Mid-array unsorted/duplicate violation caught during EnsureDense().
+        const std::vector<int32_t> bad_interior = {1, 8, 8, 12};
+        auto bad_view = knowhere::BitsetView::FromSortedValidIds(nullptr, bad_interior.data(), 4, 16);
+        REQUIRE_THROWS_AS(bad_view.EnsureDense(), std::invalid_argument);
+    }
+
+    SECTION("set_id_offset, set_out_ids, and set_candidate_evaluator enforce representation invariants") {
+        auto fixture = SortedListTestFixture::Create(16, {3, 10});
+
+        auto offset_view = fixture->MakeView(fixture);
+        offset_view.set_id_offset(2);
+        REQUIRE_FALSE(offset_view.is_sorted_list());
+        REQUIRE_FALSE(offset_view.enumerable());
+        REQUIRE_FALSE(offset_view.test(1));
+
+        auto mapped_view = fixture->MakeView(fixture);
+        auto out_ids = MakeIdArray({10, 4});
+        mapped_view.set_out_ids(out_ids, 2);
+        REQUIRE_FALSE(mapped_view.is_sorted_list());
+        REQUIRE_FALSE(mapped_view.enumerable());
+        REQUIRE_FALSE(mapped_view.test(0));
+        REQUIRE(mapped_view.test(1));
+
+        auto eval_view = fixture->MakeView(fixture);
+        int dummy_ctx = 1;
+        knowhere::CandidateEvaluatorView ev;
+        ev.row_count = 16;
+        ev.estimated_filter_ratio = 0.5F;
+        ev.context = &dummy_ctx;
+        ev.create_worker = [](const void*, void** out) noexcept {
+            *out = reinterpret_cast<void*>(1);
+            return knowhere::CandidateEvalStatus::Success;
+        };
+        ev.destroy_worker = [](void*) noexcept {};
+        ev.eval_batch = [](void*, const int32_t*, size_t, const uint64_t*, uint64_t*) noexcept {
+            return knowhere::CandidateEvalStatus::Success;
+        };
+        REQUIRE_THROWS_AS(eval_view.set_candidate_evaluator(&ev, knowhere::FilterStrategy::In), std::invalid_argument);
+    }
+}
+
+TEST_CASE("BitsetView DenseSubview validates bounds, retains EnsureDense owner, and propagates require_id_boundary",
+          "[bitset][enumerable]") {
+    knowhere::BitsetView null_backed(nullptr, 16);
+    REQUIRE_THROWS_AS(null_backed.DenseSubview(8, 8), std::invalid_argument);
+    REQUIRE(null_backed.DenseSubview(8, 0).empty());
+
+    auto fixture = SortedListTestFixture::Create(16, {8, 9, 10, 11, 12, 13, 14, 15});
+    std::weak_ptr<SortedListTestFixture> weak_fixture = fixture;
+    auto view = fixture->MakeView(fixture);
+    view.set_require_id_boundary(true);
+
+    // PrefixView slices sorted-list prefix [0, 10) in O(log V) zero-copy while keeping require_id_boundary_.
+    {
+        auto prefix_view = view.PrefixView(10);
+        REQUIRE(prefix_view.is_sorted_list());
+        REQUIRE(prefix_view.enumerable());
+        REQUIRE(prefix_view.num_bits() == 10);
+        REQUIRE(prefix_view.sorted_valid_count() == 2);
+        REQUIRE(prefix_view.sorted_valid_ids()[0] == 8);
+        REQUIRE(prefix_view.sorted_valid_ids()[1] == 9);
+    }
+
+    // Must call EnsureDense() explicitly before DenseSubview().
+    REQUIRE_THROWS_AS(view.DenseSubview(8, 8), std::logic_error);
+    view.EnsureDense();
+    // EnsureDense() replaces external sorted-list owner with internal Dense vector owner.
+    fixture.reset();
+    REQUIRE(weak_fixture.expired());
+
+    REQUIRE_THROWS_AS(view.DenseSubview(3, 8), std::invalid_argument);
+    REQUIRE_THROWS_AS(view.DenseSubview(16, 1), std::invalid_argument);
+
+    // Slice [8, 16) has zero filtered bits, so require_id_boundary_ must keep empty() false.
+    knowhere::BitsetView subview = view.DenseSubview(8, 8);
+    view = {};
+
+    subview.count_filtered_bits(0, 8);
+    REQUIRE(subview.count() == 0);
+    REQUIRE(subview.size() == 8);
+    REQUIRE_FALSE(subview.empty());
+    REQUIRE_FALSE(subview.test(7));
+    REQUIRE(subview.test(8));
+}
+
+TEST_CASE("BitsetView sorted-list count_filtered_bits, PrepareBitset, BruteForce, and FlatIndexNode integration",
+          "[bitset][enumerable][count]") {
+    SECTION("count_filtered_bits fast path handles bit_count >= num_bits and falls back on subrange/valid_bitmap") {
+        auto fixture = SortedListTestFixture::Create(16, {2, 7, 14});
+        auto view = fixture->MakeView(fixture);
+
+        view.set_vector_count(8);
+        view.set_filter_count(0);
+        view.count_filtered_bits(0, 16);
+        REQUIRE(view.is_sorted_list());
+        REQUIRE(view.enumerable());
+        REQUIRE(view.size() == 16);
+        REQUIRE(view.count() == 13);
+        REQUIRE_FALSE(view.empty());
+
+        view.count_filtered_bits(0, 24);
+        REQUIRE(view.is_sorted_list());
+        REQUIRE(view.enumerable());
+        REQUIRE(view.size() == 16);
+        REQUIRE(view.count() == 13);
+
+        auto subrange_view = view;
+        subrange_view.count_filtered_bits(0, 8);
+        REQUIRE_FALSE(subrange_view.is_sorted_list());
+        REQUIRE_FALSE(subrange_view.enumerable());
+        REQUIRE(subrange_view.size() == 8);
+        REQUIRE(subrange_view.count() == 6);
+
+        auto valid_bm = MakeBitmap(16, {0, 2, 7, 10});
+        auto valid_view = view;
+        valid_view.count_filtered_bits(0, 16, valid_bm.data());
+        REQUIRE_FALSE(valid_view.is_sorted_list());
+        REQUIRE_FALSE(valid_view.enumerable());
+        REQUIRE(valid_view.size() == 4);
+        REQUIRE(valid_view.count() == 2);
+    }
+
+    SECTION("IndexNode::PrepareBitset and wrappers gate sorted-list views") {
+        auto fixture = SortedListTestFixture::Create(16, {1, 5, 12});
+
+        EnumerableFakeIndexNode capable_node;
+        capable_node.supports_enumerable = true;
+        capable_node.payload_count = 20;  // Count() > num_bits_ stays sorted-list
+        auto prepared_capable = capable_node.PrepareBitset(fixture->MakeView(fixture));
+        REQUIRE(prepared_capable.has_value());
+        REQUIRE(prepared_capable.value().bitset.is_sorted_list());
+        REQUIRE(prepared_capable.value().bitset.enumerable());
+        REQUIRE(prepared_capable.value().bitset.size() == 20);
+        REQUIRE(prepared_capable.value().bitset.count() == 17);
+
+        auto mock_node = std::make_unique<EnumerableFakeIndexNode>();
+        mock_node->supports_enumerable = true;
+        knowhere::IndexNodeDataMockWrapper<knowhere::fp16> mock_wrapper(std::move(mock_node));
+        REQUIRE(mock_wrapper.SupportsEnumerableFilter());
+
+        auto pool_node = std::make_unique<EnumerableFakeIndexNode>();
+        pool_node->supports_enumerable = true;
+        knowhere::IndexNodeThreadPoolWrapper pool_wrapper(std::move(pool_node), 1);
+        REQUIRE(pool_wrapper.SupportsEnumerableFilter());
+
+        EnumerableFakeIndexNode fallback_node;
+        fallback_node.supports_enumerable = false;
+        fallback_node.payload_count = 16;
+        auto prepared_fallback = fallback_node.PrepareBitset(fixture->MakeView(fixture));
+        REQUIRE(prepared_fallback.has_value());
+        REQUIRE_FALSE(prepared_fallback.value().bitset.is_sorted_list());
+        REQUIRE_FALSE(prepared_fallback.value().bitset.enumerable());
+        REQUIRE(prepared_fallback.value().bitset.count() == 13);
+    }
+
+    SECTION("BruteForce::Search / SearchOnChunkWithBuf / SearchSparse enumerate sorted-list identically to Dense") {
+        constexpr int64_t nb = 12;
+        constexpr int64_t nq = 2;
+        constexpr int64_t dim = 4;
+        std::vector<float> base(nb * dim);
+        for (int64_t i = 0; i < nb; ++i) {
+            base[i * dim + 0] = static_cast<float>(i + 1);
+            base[i * dim + 1] = static_cast<float>((i % 3) + 1);
+            base[i * dim + 2] = static_cast<float>((i % 5) + 1);
+            base[i * dim + 3] = 1.0F;
+        }
+        const std::vector<float> queries = {
+            2.0F, 2.0F, 2.0F, 1.0F, 10.0F, 2.0F, 1.0F, 1.0F,
+        };
+        auto base_ds = knowhere::GenDataSet(nb, dim, base.data());
+        auto query_ds = knowhere::GenDataSet(nq, dim, queries.data());
+
+        auto fixture = SortedListTestFixture::Create(nb, {1, 3, 4, 7, 9, 10});
+        const auto sorted_view = fixture->MakeView(fixture);
+        const auto dense_view = fixture->MakeDenseReferenceView();
+
+        for (const auto& metric : {knowhere::metric::L2, knowhere::metric::IP, knowhere::metric::COSINE}) {
+            CAPTURE(metric);
+            const knowhere::Json conf = {
+                {knowhere::meta::DIM, dim},
+                {knowhere::meta::METRIC_TYPE, metric},
+                {knowhere::meta::TOPK, 4},
+            };
+            auto res_sorted =
+                knowhere::BruteForce::Search<knowhere::fp32>(base_ds, query_ds, conf, sorted_view, nullptr);
+            auto res_dense = knowhere::BruteForce::Search<knowhere::fp32>(base_ds, query_ds, conf, dense_view, nullptr);
+            REQUIRE(res_sorted.has_value());
+            REQUIRE(res_dense.has_value());
+            // Sorted-list view remained unconverted!
+            REQUIRE(sorted_view.is_sorted_list());
+            for (int i = 0; i < nq * 4; ++i) {
+                REQUIRE(res_sorted.value()->GetIds()[i] == res_dense.value()->GetIds()[i]);
+                REQUIRE(res_sorted.value()->GetDistance()[i] ==
+                        Catch::Approx(res_dense.value()->GetDistance()[i]).margin(1e-5F));
+            }
+        }
+
+        // Chunked offset window (xb_id_offset > 0) and empty valid set (valid_count == 0).
+        auto chunk_ds = knowhere::GenDataSet(6, dim, base.data() + 6 * dim);
+        chunk_ds->SetTensorBeginId(6);
+        const knowhere::Json l2_conf = {
+            {knowhere::meta::DIM, dim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+            {knowhere::meta::TOPK, 4},
+        };
+        auto chunk_sorted =
+            knowhere::BruteForce::Search<knowhere::fp32>(chunk_ds, query_ds, l2_conf, sorted_view, nullptr);
+        auto chunk_dense =
+            knowhere::BruteForce::Search<knowhere::fp32>(chunk_ds, query_ds, l2_conf, dense_view, nullptr);
+        REQUIRE(chunk_sorted.has_value());
+        REQUIRE(chunk_dense.has_value());
+        REQUIRE(std::vector<int64_t>(chunk_sorted.value()->GetIds(), chunk_sorted.value()->GetIds() + nq * 4) ==
+                std::vector<int64_t>(chunk_dense.value()->GetIds(), chunk_dense.value()->GetIds() + nq * 4));
+
+        auto empty_valid_view = knowhere::BitsetView::FromSortedValidIds(nullptr, nullptr, 0, nb);
+        auto empty_res =
+            knowhere::BruteForce::Search<knowhere::fp32>(base_ds, query_ds, l2_conf, empty_valid_view, nullptr);
+        REQUIRE(empty_res.has_value());
+        for (int i = 0; i < nq * 4; ++i) {
+            REQUIRE(empty_res.value()->GetIds()[i] == -1);
+        }
+
+        // Multi-chunk SearchOnChunkWithBuf with an empty middle chunk [4, 8) skipped.
+        auto multi_fixture = SortedListTestFixture::Create(12, {1, 2, 9, 11});
+        const float* chunk_ptrs[3] = {base.data(), base.data() + 4 * dim, base.data() + 8 * dim};
+        const size_t chunk_lims[4] = {0, 4, 8, 12};
+        auto multi_ds = knowhere::GenDataSet(12, dim, chunk_ptrs);
+        multi_ds->SetIsChunk(true);
+        multi_ds->SetNumChunk(3);
+        multi_ds->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(chunk_lims));
+        for (const auto& metric : {knowhere::metric::L2, knowhere::metric::COSINE}) {
+            const knowhere::Json mconf = {
+                {knowhere::meta::DIM, dim},
+                {knowhere::meta::METRIC_TYPE, metric},
+                {knowhere::meta::TOPK, 3},
+            };
+            std::vector<int64_t> ids_s(nq * 3, -1), ids_d(nq * 3, -1);
+            std::vector<float> dis_s(nq * 3, 0.0F), dis_d(nq * 3, 0.0F);
+            REQUIRE(knowhere::BruteForce::SearchOnChunkWithBuf<knowhere::fp32>(
+                        multi_ds, query_ds, ids_s.data(), dis_s.data(), mconf, multi_fixture->MakeView(multi_fixture),
+                        nullptr) == knowhere::Status::success);
+            REQUIRE(knowhere::BruteForce::SearchOnChunkWithBuf<knowhere::fp32>(
+                        multi_ds, query_ds, ids_d.data(), dis_d.data(), mconf, multi_fixture->MakeDenseReferenceView(),
+                        nullptr) == knowhere::Status::success);
+            REQUIRE(ids_s == ids_d);
+            for (size_t i = 0; i < dis_s.size(); ++i) {
+                REQUIRE(dis_s[i] == Catch::Approx(dis_d[i]).margin(1e-5F));
+            }
+        }
+
+        // Binary BruteForce (HAMMING & JACCARD) + Substructure fallback.
+        constexpr int64_t bin_dim = 16;
+        const std::vector<uint8_t> bin_base = {
+            0x0F, 0x00, 0x3F, 0x00, 0xFF, 0x0F, 0xAA, 0x55, 0x01, 0x80, 0xFF, 0xFF,
+        };
+        const std::vector<uint8_t> bin_q = {0x3F, 0x00};
+        auto bin_base_ds = knowhere::GenDataSet(6, bin_dim, bin_base.data());
+        auto bin_q_ds = knowhere::GenDataSet(1, bin_dim, bin_q.data());
+        auto bin_fixture = SortedListTestFixture::Create(6, {0, 1, 2, 4, 5});
+        for (const auto& bmetric :
+             {knowhere::metric::HAMMING, knowhere::metric::JACCARD, knowhere::metric::SUBSTRUCTURE}) {
+            const knowhere::Json bconf = {
+                {knowhere::meta::DIM, bin_dim},
+                {knowhere::meta::METRIC_TYPE, bmetric},
+                {knowhere::meta::TOPK, 3},
+            };
+            auto bs = knowhere::BruteForce::Search<knowhere::bin1>(bin_base_ds, bin_q_ds, bconf,
+                                                                   bin_fixture->MakeView(bin_fixture), nullptr);
+            auto bd = knowhere::BruteForce::Search<knowhere::bin1>(bin_base_ds, bin_q_ds, bconf,
+                                                                   bin_fixture->MakeDenseReferenceView(), nullptr);
+            REQUIRE(bs.has_value());
+            REQUIRE(bd.has_value());
+            REQUIRE(std::vector<int64_t>(bs.value()->GetIds(), bs.value()->GetIds() + 3) ==
+                    std::vector<int64_t>(bd.value()->GetIds(), bd.value()->GetIds() + 3));
+        }
+
+        // BruteForce RangeSearch and AnnIterator edge-case Dense fallback.
+        const knowhere::Json rconf = {
+            {knowhere::meta::DIM, dim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+            {knowhere::meta::RADIUS, 100.0F},
+        };
+        auto rs_sorted =
+            knowhere::BruteForce::RangeSearch<knowhere::fp32>(base_ds, query_ds, rconf, sorted_view, nullptr);
+        auto rs_dense =
+            knowhere::BruteForce::RangeSearch<knowhere::fp32>(base_ds, query_ds, rconf, dense_view, nullptr);
+        REQUIRE(rs_sorted.has_value());
+        REQUIRE(rs_dense.has_value());
+        const size_t total_hits = rs_dense.value()->GetLims()[nq];
+        REQUIRE(rs_sorted.value()->GetLims()[nq] == total_hits);
+
+        auto it_sorted =
+            knowhere::BruteForce::AnnIterator<knowhere::fp32>(base_ds, query_ds, l2_conf, sorted_view, false);
+        auto it_dense =
+            knowhere::BruteForce::AnnIterator<knowhere::fp32>(base_ds, query_ds, l2_conf, dense_view, false);
+        REQUIRE(it_sorted.has_value());
+        REQUIRE(it_dense.has_value());
+        while (it_dense.value()[0]->HasNext().value()) {
+            REQUIRE(it_sorted.value()[0]->HasNext().value());
+            REQUIRE(it_sorted.value()[0]->Next().value().first == it_dense.value()[0]->Next().value().first);
+        }
+
+        // SparseRow BruteForce enumeration.
+        std::vector<knowhere::sparse::SparseRow<float>> sp_rows(4);
+        sp_rows[0] = knowhere::sparse::SparseRow<float>(2);
+        sp_rows[0].set_at(0, 0, 1.0F);
+        sp_rows[0].set_at(1, 2, 2.0F);
+        sp_rows[1] = knowhere::sparse::SparseRow<float>(2);
+        sp_rows[1].set_at(0, 0, 3.0F);
+        sp_rows[1].set_at(1, 1, 1.0F);
+        sp_rows[2] = knowhere::sparse::SparseRow<float>(1);
+        sp_rows[2].set_at(0, 1, 5.0F);
+        sp_rows[3] = knowhere::sparse::SparseRow<float>(2);
+        sp_rows[3].set_at(0, 0, 2.0F);
+        sp_rows[3].set_at(1, 2, 4.0F);
+        std::vector<knowhere::sparse::SparseRow<float>> sp_q(1);
+        sp_q[0] = knowhere::sparse::SparseRow<float>(2);
+        sp_q[0].set_at(0, 0, 1.0F);
+        sp_q[0].set_at(1, 2, 1.0F);
+        auto sp_base_ds = knowhere::GenDataSet(4, 3, sp_rows.data());
+        sp_base_ds->SetIsSparse(true);
+        auto sp_q_ds = knowhere::GenDataSet(1, 3, sp_q.data());
+        sp_q_ds->SetIsSparse(true);
+        auto sp_fix = SortedListTestFixture::Create(4, {1, 3});
+        const knowhere::Json sp_conf = {
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::IP},
+            {knowhere::meta::TOPK, 2},
+        };
+        auto sp_s = knowhere::BruteForce::SearchSparse(sp_base_ds, sp_q_ds, sp_conf, sp_fix->MakeView(sp_fix), nullptr);
+        auto sp_d =
+            knowhere::BruteForce::SearchSparse(sp_base_ds, sp_q_ds, sp_conf, sp_fix->MakeDenseReferenceView(), nullptr);
+        REQUIRE(sp_s.has_value());
+        REQUIRE(sp_d.has_value());
+        REQUIRE(std::vector<int64_t>(sp_s.value()->GetIds(), sp_s.value()->GetIds() + 2) ==
+                std::vector<int64_t>(sp_d.value()->GetIds(), sp_d.value()->GetIds() + 2));
+
+        // FlatIndexNode (FLAT L2/IP/COSINE + RangeSearch fallback, BIN_FLAT HAMMING/JACCARD).
+        const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+        for (const auto& fmetric : {knowhere::metric::L2, knowhere::metric::IP, knowhere::metric::COSINE}) {
+            auto flat_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>("FLAT", version);
+            REQUIRE(flat_idx.has_value());
+            REQUIRE(flat_idx.value().Node()->SupportsEnumerableFilter());
+            const knowhere::Json fconf = {
+                {knowhere::meta::DIM, dim},
+                {knowhere::meta::METRIC_TYPE, fmetric},
+                {knowhere::meta::TOPK, 4},
+            };
+            REQUIRE(flat_idx.value().Build(base_ds, fconf) == knowhere::Status::success);
+            auto fs = flat_idx.value().Search(query_ds, fconf, sorted_view);
+            auto fd = flat_idx.value().Search(query_ds, fconf, dense_view);
+            REQUIRE(fs.has_value());
+            REQUIRE(fd.has_value());
+            for (int i = 0; i < nq * 4; ++i) {
+                REQUIRE(fs.value()->GetIds()[i] == fd.value()->GetIds()[i]);
+                REQUIRE(fs.value()->GetDistance()[i] == Catch::Approx(fd.value()->GetDistance()[i]).margin(1e-5F));
+            }
+            if (fmetric == knowhere::metric::L2) {
+                auto frs = flat_idx.value().RangeSearch(query_ds, rconf, sorted_view);
+                auto frd = flat_idx.value().RangeSearch(query_ds, rconf, dense_view);
+                REQUIRE(frs.has_value());
+                REQUIRE(frd.has_value());
+                REQUIRE(frs.value()->GetLims()[nq] == frd.value()->GetLims()[nq]);
+            }
+        }
+
+        for (const auto& bmetric : {knowhere::metric::HAMMING, knowhere::metric::JACCARD}) {
+            auto bflat = knowhere::IndexFactory::Instance().Create<knowhere::bin1>("BIN_FLAT", version);
+            REQUIRE(bflat.has_value());
+            REQUIRE(bflat.value().Node()->SupportsEnumerableFilter());
+            const knowhere::Json bconf = {
+                {knowhere::meta::DIM, bin_dim},
+                {knowhere::meta::METRIC_TYPE, bmetric},
+                {knowhere::meta::TOPK, 3},
+            };
+            REQUIRE(bflat.value().Build(bin_base_ds, bconf) == knowhere::Status::success);
+            auto bfs = bflat.value().Search(bin_q_ds, bconf, bin_fixture->MakeView(bin_fixture));
+            auto bfd = bflat.value().Search(bin_q_ds, bconf, bin_fixture->MakeDenseReferenceView());
+            REQUIRE(bfs.has_value());
+            REQUIRE(bfd.has_value());
+            REQUIRE(std::vector<int64_t>(bfs.value()->GetIds(), bfs.value()->GetIds() + 3) ==
+                    std::vector<int64_t>(bfd.value()->GetIds(), bfd.value()->GetIds() + 3));
+        }
+
+#ifdef KNOWHERE_WITH_CARDINAL
+        // Cardinal v2 HNSW: direct SortedList enumeration for Search, RangeSearch, and AnnIterator,
+        // plus explicit EnsureDense() fallback for SearchHints, MultiTenant, EmbList, and legacy HNSW_DEPRECATED.
+        {
+            constexpr int64_t c_nb = 64;
+            constexpr int64_t c_dim = 8;
+            std::vector<float> c_base(c_nb * c_dim);
+            std::vector<int64_t> cluster_ids(c_nb);
+            std::vector<float> cluster_dists(c_nb, 0.1F);
+            for (int64_t i = 0; i < c_nb; ++i) {
+                cluster_ids[i] = i / 16;
+                for (int64_t d = 0; d < c_dim; ++d) {
+                    c_base[i * c_dim + d] = static_cast<float>((i + 1) * (d + 1)) * 0.1F;
+                }
+            }
+            const std::vector<float> c_queries = {
+                0.5F, 1.0F, 1.5F, 2.0F, 2.5F, 3.0F, 3.5F, 4.0F, 3.0F, 6.0F, 9.0F, 12.0F, 15.0F, 18.0F, 21.0F, 24.0F,
+            };
+            auto c_base_ds = knowhere::GenDataSet(c_nb, c_dim, c_base.data());
+            c_base_ds->SetClusterData(knowhere::ClusterData{cluster_ids, cluster_dists});
+            auto c_q_ds = knowhere::GenDataSet(2, c_dim, c_queries.data());
+
+            auto c_fix = SortedListTestFixture::Create(c_nb, {2, 5, 11, 19, 27, 35, 48, 61});
+            const auto c_sorted = c_fix->MakeView(c_fix);
+            const auto c_dense = c_fix->MakeDenseReferenceView();
+
+            const auto v2_version = knowhere::Version::GetMaximumVersion().VersionNumber();
+            for (const auto& cmetric : {knowhere::metric::L2, knowhere::metric::COSINE}) {
+                auto c_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW,
+                                                                                       v2_version);
+                REQUIRE(c_idx.has_value());
+                const knowhere::Json c_build_conf = {
+                    {knowhere::meta::DIM, c_dim},
+                    {knowhere::meta::METRIC_TYPE, cmetric},
+                    {"M", 8},
+                    {"efConstruction", 40},
+                };
+                REQUIRE(c_idx.value().Build(c_base_ds, c_build_conf) == knowhere::Status::success);
+
+                const knowhere::Json c_sconf = {
+                    {knowhere::meta::DIM, c_dim},
+                    {knowhere::meta::METRIC_TYPE, cmetric},
+                    {knowhere::meta::TOPK, 5},
+                    {"ef", 32},
+                };
+                auto cs = c_idx.value().Search(c_q_ds, c_sconf, c_sorted);
+                auto cd = c_idx.value().Search(c_q_ds, c_sconf, c_dense);
+                REQUIRE(cs.has_value());
+                REQUIRE(cd.has_value());
+                REQUIRE(c_sorted.is_sorted_list());
+                for (int i = 0; i < 2 * 5; ++i) {
+                    REQUIRE(cs.value()->GetIds()[i] == cd.value()->GetIds()[i]);
+                    REQUIRE(cs.value()->GetDistance()[i] == Catch::Approx(cd.value()->GetDistance()[i]).margin(1e-3F));
+                }
+
+                if (cmetric == knowhere::metric::L2) {
+                    // Cardinal RangeSearch via AnnIterator + BruteForceSearcher::NextWithWorkspaceImpl enumeration.
+                    const knowhere::Json c_rconf = {
+                        {knowhere::meta::DIM, c_dim},
+                        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                        {knowhere::meta::RADIUS, 5000.0F},
+                        {"ef", 32},
+                    };
+                    auto crs = c_idx.value().RangeSearch(c_q_ds, c_rconf, c_sorted);
+                    auto crd = c_idx.value().RangeSearch(c_q_ds, c_rconf, c_dense);
+                    REQUIRE(crs.has_value());
+                    REQUIRE(crd.has_value());
+                    REQUIRE(crs.value()->GetLims()[2] == crd.value()->GetLims()[2]);
+
+                    // Cardinal AnnIterator direct SortedList enumeration.
+                    auto cit_s = c_idx.value().AnnIterator(c_q_ds, c_sconf, c_sorted, false);
+                    auto cit_d = c_idx.value().AnnIterator(c_q_ds, c_sconf, c_dense, false);
+                    REQUIRE(cit_s.has_value());
+                    REQUIRE(cit_d.has_value());
+                    for (int q = 0; q < 2; ++q) {
+                        while (cit_d.value()[q]->HasNext().value()) {
+                            REQUIRE(cit_s.value()[q]->HasNext().value());
+                            REQUIRE(cit_s.value()[q]->Next().value().first == cit_d.value()[q]->Next().value().first);
+                        }
+                    }
+
+                    // Edge case 1: SearchHints attached -> PrepareFilterChecker triggers EnsureDense() fallback
+                    // cleanly.
+                    auto hinted_q = knowhere::GenDataSet(2, c_dim, c_queries.data());
+                    hinted_q->SetSearchHints({knowhere::SearchHint{{0, 1}}, knowhere::SearchHint{{2, 3}}});
+                    auto chs = c_idx.value().Search(hinted_q, c_sconf, c_sorted);
+                    auto chd = c_idx.value().Search(hinted_q, c_sconf, c_dense);
+                    REQUIRE(chs.has_value());
+                    REQUIRE(chd.has_value());
+                    REQUIRE(std::vector<int64_t>(chs.value()->GetIds(), chs.value()->GetIds() + 10) ==
+                            std::vector<int64_t>(chd.value()->GetIds(), chd.value()->GetIds() + 10));
+                }
+            }
+
+            // Edge case 2: Routed Cardinal v1 (version 8 -> HNSW_V1) & legacy FAISS HNSW_DEPRECATED -> EnsureDense()
+            // once.
+            constexpr int32_t kRoutedV1Version = 8;
+            for (const auto& [fb_name, fb_ver] :
+                 {std::pair<const char*, int32_t>{knowhere::IndexEnum::INDEX_HNSW, kRoutedV1Version},
+                  std::pair<const char*, int32_t>{"HNSW_DEPRECATED", v2_version}}) {
+                auto legacy_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(fb_name, fb_ver);
+                REQUIRE(legacy_idx.has_value());
+                REQUIRE_FALSE(legacy_idx.value().Node()->SupportsEnumerableFilter());
+                const knowhere::Json leg_conf = {
+                    {knowhere::meta::DIM, c_dim},
+                    {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                    {"M", 8},
+                    {"efConstruction", 40},
+                    {knowhere::meta::TOPK, 5},
+                    {"ef", 32},
+                };
+                auto plain_base_ds = knowhere::GenDataSet(c_nb, c_dim, c_base.data());
+                REQUIRE(legacy_idx.value().Build(plain_base_ds, leg_conf) == knowhere::Status::success);
+                auto ls = legacy_idx.value().Search(c_q_ds, leg_conf, c_sorted);
+                auto ld = legacy_idx.value().Search(c_q_ds, leg_conf, c_dense);
+                REQUIRE(ls.has_value());
+                REQUIRE(ld.has_value());
+                REQUIRE(std::vector<int64_t>(ls.value()->GetIds(), ls.value()->GetIds() + 10) ==
+                        std::vector<int64_t>(ld.value()->GetIds(), ld.value()->GetIds() + 10));
+            }
+
+            // Edge case 3: EmbList (MAX_SIM_L2) on Cardinal HNSW -> Index<T>::Search triggers EnsureDense().
+            std::vector<size_t> el_offsets = {0};
+            for (size_t list_i = 0; list_i < 16; ++list_i) {
+                el_offsets.push_back((list_i + 1) * 4);
+            }
+            auto el_base_ds = knowhere::GenDataSet(c_nb, c_dim, c_base.data());
+            el_base_ds->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(el_offsets.data()));
+            el_base_ds->Set(knowhere::meta::EMB_LIST_COUNT, int64_t{16});
+            const std::vector<size_t> q_el_offsets = {0, 1, 2};
+            auto el_q_ds = knowhere::GenDataSet(2, c_dim, c_queries.data());
+            el_q_ds->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(q_el_offsets.data()));
+            el_q_ds->Set(knowhere::meta::EMB_LIST_COUNT, int64_t{2});
+            el_q_ds->Set(knowhere::meta::NQ, int64_t{2});
+
+            auto el_idx =
+                knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, v2_version);
+            REQUIRE(el_idx.has_value());
+            const knowhere::Json el_conf = {
+                {knowhere::meta::DIM, c_dim},
+                {knowhere::meta::METRIC_TYPE, "MAX_SIM_L2"},
+                {"M", 8},
+                {"efConstruction", 40},
+                {knowhere::meta::TOPK, 3},
+                {"ef", 32},
+            };
+            REQUIRE(el_idx.value().Build(el_base_ds, el_conf) == knowhere::Status::success);
+            REQUIRE_FALSE(el_idx.value().Node()->SupportsEnumerableFilter());
+            auto el_fix = SortedListTestFixture::Create(16, {1, 4, 9, 14});
+            auto els = el_idx.value().Search(el_q_ds, el_conf, el_fix->MakeView(el_fix));
+            auto eld = el_idx.value().Search(el_q_ds, el_conf, el_fix->MakeDenseReferenceView());
+            REQUIRE(els.has_value());
+            REQUIRE(eld.has_value());
+            REQUIRE(std::vector<int64_t>(els.value()->GetIds(), els.value()->GetIds() + 6) ==
+                    std::vector<int64_t>(eld.value()->GetIds(), eld.value()->GetIds() + 6));
+        }
+#endif
+    }
 }
