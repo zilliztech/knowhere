@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <random>
 #include <string>
 #include <vector>
 
@@ -225,6 +226,60 @@ TEST_CASE("MinHashLSH filtered self-search with duplicate signatures", "[minhash
         auto excluded = index.Search(query, config, knowhere::BitsetView(bitset_data.data(), rows));
         REQUIRE(excluded.has_value());
         REQUIRE(excluded.value()->GetIds()[0] == -1);
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("MinHashLSH self-search finds every row after parallel load", "[minhash_lsh_index]") {
+    // Band filters are filled by parallel tasks in Load; a lost bit makes Search skip a band holding the key.
+    constexpr uint32_t rows = 200000;
+    constexpr uint32_t hash_dim = 16;
+    constexpr uint32_t hash_bits = 32;
+    constexpr uint32_t dim = hash_dim * hash_bits;
+    const auto dir = kDir + "_parallel_load";
+    const auto raw_path = dir + "/raw_data";
+    const auto index_dir = dir + "/index";
+    fs::remove_all(dir);
+    REQUIRE(fs::create_directories(index_dir));
+
+    std::mt19937 rng(42);
+    std::vector<uint32_t> signatures(static_cast<size_t>(rows) * hash_dim);
+    for (auto& v : signatures) {
+        v = rng();
+    }
+    WriteRawDataToDisk<knowhere::bin1>(raw_path, reinterpret_cast<const knowhere::bin1*>(signatures.data()), rows, dim);
+    auto query = knowhere::GenDataSet(rows, dim, signatures.data());
+    knowhere::Json config = {{"dim", dim},
+                             {"metric_type", knowhere::metric::MHJACCARD},
+                             {"k", 1},
+                             {"mh_lsh_band", 1},
+                             {"mh_element_bit_width", hash_bits},
+                             {"mh_search_with_jaccard", false},
+                             {"mh_lsh_code_in_mem", true},
+                             {"mh_lsh_aligned_block_size", 4096},
+                             {"with_raw_data", false},
+                             {"data_path", raw_path},
+                             {"index_prefix", index_dir}};
+    const auto version = GenTestVersionList();
+    std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
+    auto pack = knowhere::Pack(file_manager);
+    knowhere::BinarySet binary_set;
+    {
+        auto index = knowhere::IndexFactory::Instance().Create<knowhere::bin1>("MINHASH_LSH", version, pack).value();
+        REQUIRE(index.Build(nullptr, config) == knowhere::Status::success);
+        REQUIRE(index.Serialize(binary_set) == knowhere::Status::success);
+    }
+    for (int run = 0; run < 3; ++run) {
+        auto index = knowhere::IndexFactory::Instance().Create<knowhere::bin1>("MINHASH_LSH", version, pack).value();
+        REQUIRE(index.Deserialize(binary_set, config) == knowhere::Status::success);
+        auto res = index.Search(query, config, nullptr);
+        REQUIRE(res.has_value());
+        size_t missed = 0;
+        for (uint32_t i = 0; i < rows; ++i) {
+            missed += res.value()->GetDistance()[i] != 1.0f;
+        }
+        CAPTURE(run);
+        REQUIRE(missed == 0);
     }
     fs::remove_all(dir);
 }
