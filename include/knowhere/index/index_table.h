@@ -149,6 +149,9 @@ static std::set<std::pair<std::string, VecType>> legal_knowhere_index = {
     {IndexEnum::INDEX_SPARSE_WAND, VecType::VECTOR_SPARSE_FLOAT},
     //  minhash index
     {IndexEnum::INDEX_MINHASH_LSH, VecType::VECTOR_BINARY},
+
+    // SiftMax
+    {meta::EMB_LIST_STRATEGY_SIFTMAX, VecType::VECTOR_FLOAT},
 };
 
 static std::set<std::string> legal_support_mmap_knowhere_index = {
@@ -192,6 +195,7 @@ static std::set<std::string> legal_support_emb_list_knowhere_index = {
 #ifdef KNOWHERE_WITH_CARDINAL
     IndexEnum::INDEX_CARDINAL_TIERED,
 #endif
+    meta::EMB_LIST_STRATEGY_SIFTMAX,
 };
 
 KNOWHERE_SET_STATIC_GLOBAL_INDEX_TABLE(0, KNOWHERE_STATIC_INDEX, legal_knowhere_index)

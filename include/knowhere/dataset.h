@@ -27,6 +27,7 @@
 
 #include "comp/index_param.h"
 #include "knowhere/comp/cluster_data.h"
+#include "knowhere/comp/emb_list_data.h"
 #include "knowhere/comp/search_hint.h"
 #include "knowhere/range_util.h"
 #include "knowhere/sparse_utils.h"
@@ -122,6 +123,70 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     ClearClusterData() {
         std::unique_lock lock(mutex_);
         data_.erase(kClusterDataField);
+    }
+
+    // Borrowed row-major FP32 vectors, one per compact document or query list.
+    // The caller keeps the data alive until Build or Search completes.
+    struct EmbListDenseVectors {
+        // First coordinate of the caller-owned FP32 matrix.
+        const float* data = nullptr;
+
+        // Number of compact documents at build time or query lists at search time.
+        int64_t rows = 0;
+
+        // Number of coordinates in each row.
+        int64_t dim = 0;
+    };
+
+    void
+    SetEmbListDenseVectors(const float* data, int64_t rows, int64_t dim) {
+        Set(kEmbListDenseVectorsField, EmbListDenseVectors{data, rows, dim});
+    }
+
+    std::optional<EmbListDenseVectors>
+    GetEmbListDenseVectors() const {
+        std::shared_lock lock(mutex_);
+        auto it = data_.find(kEmbListDenseVectorsField);
+        if (it == data_.end()) {
+            return std::nullopt;
+        }
+
+        auto ptr = std::any_cast<EmbListDenseVectors>(std::get_if<std::any>(&it->second));
+        if (ptr == nullptr) {
+            throw std::invalid_argument("invalid EmbList dense vector field");
+        }
+
+        return *ptr;
+    }
+
+    void
+    SetEmbListCandidates(EmbListCandidates candidates) {
+        auto owned = std::make_shared<const EmbListCandidates>(std::move(candidates));
+        std::unique_lock lock(mutex_);
+        data_[kEmbListCandidatesField] = Var(std::in_place_type<std::any>, std::move(owned));
+    }
+
+    std::shared_ptr<const EmbListCandidates>
+    GetEmbListCandidates() const {
+        std::shared_lock lock(mutex_);
+        auto it = data_.find(kEmbListCandidatesField);
+        if (it == data_.end()) {
+            return nullptr;
+        }
+
+        auto holder = std::get_if<std::any>(&it->second);
+        auto candidates = std::any_cast<std::shared_ptr<const EmbListCandidates>>(holder);
+        if (candidates == nullptr) {
+            throw std::invalid_argument("invalid ranked document candidates");
+        }
+
+        return *candidates;
+    }
+
+    void
+    ClearEmbListCandidates() {
+        std::unique_lock lock(mutex_);
+        data_.erase(kEmbListCandidatesField);
     }
 
     void
