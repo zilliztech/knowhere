@@ -34,6 +34,7 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/knowhere_check.h"
 #include "knowhere/comp/knowhere_config.h"
+#include "knowhere/context.h"
 #include "knowhere/index/index_factory.h"
 #include "simd/hook.h"
 #include "utils.h"
@@ -4151,4 +4152,51 @@ TEST_CASE("SINDI sealed E5M7 parallel packing preserves cross-dimension pairs an
     REQUIRE((blob->data[offset + 2 * packed_bytes - 1] & 0xf0) == 0);
     auto restored = IndexFactory::Instance().Create<sparse_u32_f32>(type, 11).value();
     REQUIRE(restored.Deserialize(bytes, Json{{"metric_type", "IP"}}) == Status::success);
+}
+
+TEST_CASE("Sparse index search stops for a cancelled request", "[sparse][cancellation]") {
+    const auto nb = 500;
+    const auto dim = 500;
+    const auto topk = 5;
+    const auto nq = 16;
+    const auto version = GenTestVersionList();
+
+    const auto name = GENERATE(std::string(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX),
+                               std::string(knowhere::IndexEnum::INDEX_SPARSE_WAND),
+                               std::string(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX_CC),
+                               std::string(knowhere::IndexEnum::INDEX_SPARSE_WAND_CC));
+    const auto metric = GENERATE(std::string(knowhere::metric::IP), std::string(knowhere::metric::BM25));
+    CAPTURE(name, metric);
+
+    const bool bm25 = metric == knowhere::metric::BM25;
+    const auto train_ds =
+        bm25 ? GenSparseDataSetWithMaxVal(nb, dim, 0.97f, 256, true) : GenSparseDataSet(nb, dim, 0.97f);
+    const auto query_ds =
+        bm25 ? GenSparseDataSetWithMaxVal(nq, dim, 0.99f, 256, true) : GenSparseDataSet(nq, dim, 0.99f);
+
+    knowhere::Json json;
+    json[knowhere::meta::DIM] = dim;
+    json[knowhere::meta::METRIC_TYPE] = metric;
+    json[knowhere::meta::TOPK] = topk;
+    json[knowhere::meta::BM25_K1] = 1.2;
+    json[knowhere::meta::BM25_B] = 0.75;
+    json[knowhere::meta::BM25_AVGDL] = 100;
+
+    auto idx = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(name, version).value();
+    REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
+
+    folly::CancellationSource source;
+    milvus::OpContext op_context(source.getToken());
+
+    // Neither a missing context nor one that is not cancelled changes a search.
+    REQUIRE(idx.Search(query_ds, json, nullptr, nullptr).has_value());
+    REQUIRE(idx.Search(query_ds, json, nullptr, &op_context).has_value());
+
+    source.requestCancellation();
+    const auto cancelled = idx.Search(query_ds, json, nullptr, &op_context);
+    REQUIRE_FALSE(cancelled.has_value());
+    REQUIRE(cancelled.error() == knowhere::Status::cancelled);
+
+    // The index is unaffected: a later request without the token still runs.
+    REQUIRE(idx.Search(query_ds, json, nullptr, nullptr).has_value());
 }
