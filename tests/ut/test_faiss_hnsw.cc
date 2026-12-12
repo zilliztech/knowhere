@@ -2749,14 +2749,22 @@ TEST_CASE("HNSW partition-key grouping validates its threshold", "[faiss_hnsw][s
         REQUIRE(knowhere::Config::Load(cfg, conf, knowhere::PARAM_TYPE::TRAIN) == knowhere::Status::success);
         REQUIRE(cfg.partition_key_isolation_min_rows.has_value());
     }
+    knowhere::BaseConfig base;
     knowhere::FaissHnswSqConfig sq;
     knowhere::FaissHnswPqConfig pq;
     knowhere::FaissHnswPrqConfig prq;
-    for (const auto* cfg : std::vector<const knowhere::Config*>{&sq, &pq, &prq}) {
-        knowhere::Json conf = {{key, 128}, {"metric_type", "L2"}, {"dim", 4}};
-        REQUIRE(knowhere::Config::FormatAndCheck(*cfg, conf) == knowhere::Status::invalid_args);
-        conf.erase(key);
+    for (auto* cfg : std::vector<knowhere::Config*>{&base, &sq, &pq, &prq}) {
+        REQUIRE(cfg->__DICT__.find(key) == cfg->__DICT__.end());
+        for (const knowhere::Json& value : {knowhere::Json(128), knowhere::Json(0), knowhere::Json("invalid")}) {
+            CAPTURE(value);
+            knowhere::Json conf = {{key, value}, {"metric_type", "L2"}, {"dim", 32}};
+            REQUIRE(knowhere::Config::FormatAndCheck(*cfg, conf) == knowhere::Status::success);
+            REQUIRE(conf[key] == value);
+            REQUIRE(knowhere::Config::Load(*cfg, conf, knowhere::PARAM_TYPE::TRAIN) == knowhere::Status::success);
+        }
+        knowhere::Json conf = {{"metric_type", "L2"}, {"dim", 32}};
         REQUIRE(knowhere::Config::FormatAndCheck(*cfg, conf) == knowhere::Status::success);
+        REQUIRE(knowhere::Config::Load(*cfg, conf, knowhere::PARAM_TYPE::TRAIN) == knowhere::Status::success);
     }
 #ifndef KNOWHERE_WITH_CARDINAL
     auto data = GenDataSet(128, 4, uint64_t{42});
