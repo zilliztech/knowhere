@@ -127,6 +127,11 @@ class IndexNodeThreadPoolWrapper : public IndexNode {
         return index_node_->NeedBitsetExactCount();
     }
 
+    bool
+    SupportsEnumerableFilter() const override {
+        return index_node_->SupportsEnumerableFilter();
+    }
+
     IdMap&
     GetIdMap() override {
         return index_node_->GetIdMap();

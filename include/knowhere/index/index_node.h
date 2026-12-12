@@ -332,6 +332,11 @@ class IndexNode : public Object {
         return strategy == FilterStrategy::Pre;
     }
 
+    virtual bool
+    SupportsEnumerableFilter() const {
+        return false;
+    }
+
     // Checks base-class row-domain invariants required before a backend can
     // evaluate segment row offsets directly without EmbList or IdMap relayout.
     bool
@@ -383,10 +388,17 @@ class IndexNode : public Object {
         if (bitset.num_bits() == 0) {
             return prepared;
         }
-        if (bitset.data() == nullptr) {
+        // An owned enumerable filter is valid without a materialized bitmap.
+        // Calling data() only to validate it would eagerly create that bitmap.
+        if (!bitset.enumerable() && bitset.data() == nullptr) {
             const auto msg = std::string("bitset data is null while bitset size is non-zero");
             LOG_KNOWHERE_ERROR_ << msg;
             return expected<PreparedBitset>::Err(Status::invalid_args, msg);
+        }
+        if (bitset.enumerable() && !SupportsEnumerableFilter()) {
+            LOG_KNOWHERE_DEBUG_ << "[SparseFilter] Backend " << Type()
+                                << " does not support enumerable filter; fallback to Dense once";
+            prepared.bitset.EnsureDense();
         }
 
         PrepareBitsetMap(prepared, id_map);
@@ -711,7 +723,7 @@ class IndexNode : public Object {
     CalcBitsetCount(BitsetView& bitset, const IdMap& id_map, size_t offset = 0,
                     size_t bitset_count = std::numeric_limits<size_t>::max()) const {
         // Exact filter counts are reported in the backend vector domain.
-        if (bitset.num_bits() == 0 || bitset.mandatory_data() == nullptr) {
+        if (bitset.num_bits() == 0 || (!bitset.enumerable() && bitset.mandatory_data() == nullptr)) {
             return;
         }
 
@@ -725,6 +737,9 @@ class IndexNode : public Object {
 
         const auto& valid_bitmap = id_map.ValidBitmap();
         if (emb_list_offset_ != nullptr) {
+            if (bitset.is_bitmap()) {
+                bitset.EnsureDense();
+            }
             auto bit_is_set = [](const uint8_t* data, size_t bit) { return (data[bit >> 3] & (1U << (bit & 7))) != 0; };
 
             auto is_valid_out_id = [&](int64_t out_id) { return id_map.IsValidOutId(out_id); };
