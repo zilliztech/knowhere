@@ -31,6 +31,7 @@
 #include "io/memory_io.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "knowhere/context.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
 #include "knowhere/index/index_factory.h"
@@ -355,8 +356,7 @@ class SparseInvertedIndexNode : public IndexNode {
 
     [[nodiscard]] expected<DataSetPtr>
     Search(const DataSetPtr dataset, std::unique_ptr<Config> config, const BitsetView& bitset,
-           milvus::OpContext* /*op_context*/
-    ) const override {
+           milvus::OpContext* op_context) const override {
         if (!index_) {
             LOG_KNOWHERE_ERROR_ << "Could not search uninitialized " << Type() << " index";
             return expected<DataSetPtr>::Err(Status::empty_index, "index is not initialized");
@@ -403,6 +403,9 @@ class SparseInvertedIndexNode : public IndexNode {
         futs.reserve(nq);
         for (int64_t idx = 0; idx < nq; ++idx) {
             futs.emplace_back(search_pool_->push([&, idx = idx, p_id = p_id.get(), p_dist = p_dist.get()]() {
+                // Checked once per query, as the other indexes do, so that a
+                // cancelled request skips the queries that have not started.
+                knowhere::checkCancellation(op_context);
                 index_->search(queries[idx], k, p_dist + idx * k, p_id + idx * k, bitset, search_params);
             }));
         }
