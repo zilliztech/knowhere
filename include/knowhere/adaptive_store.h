@@ -119,7 +119,7 @@ class AdaptiveStore {
     void
     Clear() {
         dense_values_.Clear();
-        // Release the bucket array as well when a backend takes ownership of row translation.
+        // Release the bucket array as well when the reverse table is omitted or replaced.
         sparse_values_ = decltype(sparse_values_){};
         use_sparse_ = false;
     }

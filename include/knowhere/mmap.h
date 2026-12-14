@@ -19,7 +19,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -36,7 +35,7 @@ namespace knowhere {
 class MmapRegion {
  public:
     static std::shared_ptr<MmapRegion>
-    Create(std::string filepath, size_t byte_size) {
+    Create(const std::string& filepath, size_t byte_size) {
         if (filepath.empty()) {
             throw std::runtime_error("mmap region filepath is empty");
         }
@@ -48,12 +47,7 @@ class MmapRegion {
             std::filesystem::create_directories(parent_path);
         }
 
-        int fd = ::open(filepath.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd < 0 && errno == EEXIST) {
-            // An older mapping can still own this path after a reload.
-            filepath += ".XXXXXX";
-            fd = ::mkstemp(filepath.data());
-        }
+        const int fd = ::open(filepath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) {
             throw std::runtime_error(std::string("failed to create mmap region file: ") + std::strerror(errno));
         }

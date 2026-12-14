@@ -15,13 +15,11 @@
 #include <limits>
 #include <numeric>
 #include <string>
-#include <typeinfo>
 #include <utility>
 #include <vector>
 
 #include "folly/ScopeGuard.h"
 #include "folly/futures/Future.h"
-#include "index/sparse/sparse_index_config.h"
 #include "knowhere/comp/time_recorder.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
@@ -104,24 +102,9 @@ ValidateValidityInput(const LoadOptions& input) {
     return Status::success;
 }
 
-bool
-NeedsElementValidity(const LoadOptions& input, const std::string& metric_type) {
-    return input.embedding_list && input.validity.has_value() && !get_el_metric_type(metric_type).has_value();
-}
-
 Status
-PrepareNullableLoad(IndexNode* node, const LoadOptions& input, BaseConfig* config = nullptr) {
-    const bool element_validity = config && NeedsElementValidity(input, config->metric_type.value());
-    // Cardinal's tiered config inherits the sparse tuning fields and uses the common validity loader.
-    if (config && typeid(*config) == typeid(SparseInvertedIndexConfig)) {
-        auto& options = static_cast<SparseInvertedIndexConfig&>(*config).load_options;
-        options = input;
-        if (element_validity) {
-            options->validity.reset();
-        }
-        return Status::success;
-    }
-    if (input.validity && !element_validity) {
+PrepareNullableLoad(IndexNode* node, const LoadOptions& input) {
+    if (input.validity.has_value()) {
         auto& map = node->GetIdMap();
         node->SetIdMapType(IdMap::Type::SEALED);
         map.ConfigureMmap({.enable_in_to_out_ids = input.mmap.search_ids,
@@ -131,6 +114,11 @@ PrepareNullableLoad(IndexNode* node, const LoadOptions& input, BaseConfig* confi
         map.AddFromData(IdMapData::FromValidBitmap(validity.data, validity.logical_row_count));
     }
     return Status::success;
+}
+
+bool
+NeedsElementValidity(const LoadOptions& input, const std::string& metric_type) {
+    return input.embedding_list && input.validity.has_value() && !get_el_metric_type(metric_type).has_value();
 }
 
 Status
@@ -783,7 +771,9 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        RETURN_IF_ERROR(PrepareNullableLoad(node, options, cfg.get()));
+        if (!NeedsElementValidity(options, metric_type)) {
+            RETURN_IF_ERROR(PrepareNullableLoad(node, options));
+        }
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index", 2);
@@ -825,7 +815,9 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        RETURN_IF_ERROR(PrepareNullableLoad(node, options, cfg.get()));
+        if (!NeedsElementValidity(options, metric_type)) {
+            RETURN_IF_ERROR(PrepareNullableLoad(node, options));
+        }
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index from file", 2);
