@@ -514,7 +514,7 @@ TEST_CASE("SINDI nullable doc reorder composes IdMap cleanly", "[sparse][sindi][
     const auto* order =
         reinterpret_cast<const int32_t*>(compact_binary->data.get() + section.offset + 2 * sizeof(uint32_t));
 
-    // Deserialize with validity + mmap: only one forward mmap file should be created (no reverse table).
+    // Deserialize with validity + mmap: both forward and reverse mmap files should be created.
     char directory[] = "/tmp/knowhere_sindi_mapping_XXXXXX";
     REQUIRE(mkdtemp(directory) != nullptr);
     const auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
@@ -547,8 +547,10 @@ TEST_CASE("SINDI nullable doc reorder composes IdMap cleanly", "[sparse][sindi][
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         mapping_files.push_back(entry.path().filename().string());
     }
-    REQUIRE(mapping_files.size() == 1);
-    REQUIRE(mapping_files.front().starts_with("in_to_out_ids."));
+    std::sort(mapping_files.begin(), mapping_files.end());
+    REQUIRE(mapping_files.size() == 2);
+    REQUIRE(mapping_files[0].starts_with("in_to_out_ids."));
+    REQUIRE(mapping_files[1].starts_with("out_to_in_ids."));
 
     const int64_t requested[] = {composed[7], -1, composed[0], 1, composed[7], static_cast<int64_t>(logical_rows)};
     std::vector<int64_t> storage_ids;

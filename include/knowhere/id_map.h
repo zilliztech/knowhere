@@ -21,7 +21,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -192,7 +191,6 @@ class IdMap {
                     in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
                     PublishCounts(data.out_count, data.in_count);
                     vector_ids_ordered_ = false;
-                    reverse_map_omitted_ = false;
                     if (ids.empty()) {
                         out_to_in_ids_.Clear();
                         return;
@@ -310,13 +308,12 @@ class IdMap {
             in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
         }
         out_to_in_ids_.Set(ids.data(), ids.size(), out_count);
-        reverse_map_omitted_ = false;
     }
 
     // Composes a sealed backend storage-to-input permutation into the vector ID map so
     // filters, search results, and iterators translate storage IDs to public IDs in one lookup.
     void
-    FinalizeVectorIds(const int32_t* storage_to_input_order, size_t order_size, bool build_reverse = true) {
+    FinalizeVectorIds(const int32_t* storage_to_input_order, size_t order_size) {
         if (!IsEnabled()) {
             return;
         }
@@ -374,13 +371,7 @@ class IdMap {
         }
 
         in_to_out_ids_.Set(composed.data(), composed.size(), in_to_out_ids_mmap_file_paths_.Next(this));
-        if (build_reverse) {
-            out_to_in_ids_.Set(composed.data(), composed.size(), out_count);
-            reverse_map_omitted_ = false;
-        } else {
-            out_to_in_ids_.Clear();
-            reverse_map_omitted_ = true;
-        }
+        out_to_in_ids_.Set(composed.data(), composed.size(), out_count);
         vector_ids_ordered_ = true;
     }
 
@@ -416,7 +407,6 @@ class IdMap {
         in_to_out_ids_.Clear();
         out_to_in_ids_.Clear();
         vector_ids_ordered_ = false;
-        reverse_map_omitted_ = false;
     }
 
     void
@@ -645,34 +635,6 @@ class IdMap {
         // that have a stored vector payload; distance-refine callers already
         // pass storage ids and must not use this helper.
         compact_ids.clear();
-        if (reverse_map_omitted_ && count > 1) {
-            std::unordered_map<int32_t, int32_t> requested;
-            requested.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                if (IsValidOutId(out_ids[i])) {
-                    requested.emplace(static_cast<int32_t>(out_ids[i]), kInvalidId);
-                }
-            }
-            if (requested.empty()) {
-                return Status::success;
-            }
-            const auto ids = InToOutIds();
-            for (size_t i = 0; i < ids.size(); ++i) {
-                if (auto it = requested.find(ids[i]); it != requested.end()) {
-                    it->second = static_cast<int32_t>(i);
-                }
-            }
-            compact_ids.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                if (IsValidOutId(out_ids[i])) {
-                    if (auto it = requested.find(static_cast<int32_t>(out_ids[i]));
-                        it != requested.end() && it->second >= 0) {
-                        compact_ids.push_back(it->second);
-                    }
-                }
-            }
-            return Status::success;
-        }
         compact_ids.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             const auto compact_id = MapOutToIn(out_ids[i]);
@@ -768,19 +730,6 @@ class IdMap {
         if (out_count != 0 && static_cast<size_t>(out_id) >= out_count) {
             return kInvalidId;
         }
-        if (reverse_map_omitted_) {
-            if (!IsValidOutId(out_id)) {
-                return kInvalidId;
-            }
-            const auto ids = InToOutIds();
-            const auto target = static_cast<int32_t>(out_id);
-            for (size_t i = 0; i < ids.size(); ++i) {
-                if (ids[i] == target) {
-                    return static_cast<int32_t>(i);
-                }
-            }
-            return kInvalidId;
-        }
         return out_to_in_ids_.Get(static_cast<int32_t>(out_id));
     }
 
@@ -838,7 +787,6 @@ class IdMap {
         in_to_out_ebl_ids_mmap_file_paths_ = std::move(other.in_to_out_ebl_ids_mmap_file_paths_);
         mmap_configured_ = other.mmap_configured_;
         vector_ids_ordered_ = other.vector_ids_ordered_;
-        reverse_map_omitted_ = other.reverse_map_omitted_;
     }
 
     Type type_ = Type::DISABLED;
@@ -860,7 +808,6 @@ class IdMap {
     MmapFilePathGenerator in_to_out_ebl_ids_mmap_file_paths_;
     bool mmap_configured_ = false;
     bool vector_ids_ordered_ = false;
-    bool reverse_map_omitted_ = false;
 };
 
 }  // namespace knowhere

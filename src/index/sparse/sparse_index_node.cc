@@ -117,8 +117,7 @@ class SparseInvertedIndexNode : public IndexNode {
                 return Status::invalid_args;
             }
             try {
-                // Sealed SINDI has no raw-vector retrieval path; omit the persistent reverse table.
-                id_map.FinalizeVectorIds(order.data(), order.size(), /*build_reverse=*/false);
+                id_map.FinalizeVectorIds(order.data(), order.size());
             } catch (const std::exception& e) {
                 LOG_KNOWHERE_WARNING_ << "Failed to finalize reordered SINDI id map: " << e.what();
                 return Status::invalid_args;

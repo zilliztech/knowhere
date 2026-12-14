@@ -229,7 +229,7 @@ These ids must be translated before crossing back into common `IndexNode` behavi
 
 Composite nodes must apply the selected id-map type to every child that may consume nullable input. The outer node is still the public mapping boundary; child-specific maps are implementation details of that composite node.
 
-Sealed SINDI with document reordering composes its `storage_id -> input_id` permutation directly into the outer sealed `IdMap` during `FinalizeIdMap()`, keeping the serialized `SINDI_DOC_ORDER` section compact and omitting the persistent reverse lookup table because SINDI does not provide raw-vector retrieval. Filters, top-k search, range search, and iterators then use that single `storage_id -> public_id` array directly.
+Sealed SINDI with document reordering composes its `storage_id -> input_id` permutation directly into the outer sealed `IdMap` during `FinalizeIdMap()`, keeping the serialized `SINDI_DOC_ORDER` section compact. Filters, top-k search, range search, and iterators then use that single `storage_id -> public_id` array directly.
 
 ## 10. Mmap
 
