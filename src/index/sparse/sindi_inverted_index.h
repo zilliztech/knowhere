@@ -1058,9 +1058,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                 return Status::invalid_args;
             }
 
-            const uint32_t index_format_version =
-                doc_order_span_.empty() ? kInvertedIndexFileFormatVersion : kInvertedIndexFileFormatVersionDocOrder;
-            writer.write(&index_format_version, sizeof(uint32_t));
+            writer.write(&kInvertedIndexFileFormatVersion, sizeof(uint32_t));
             writer.write(&this->nr_rows_, sizeof(uint32_t));
             writer.write(&this->max_dim_, sizeof(uint32_t));
             writer.write(&this->nr_inner_dims_, sizeof(uint32_t));
@@ -1327,15 +1325,12 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                 return Status::invalid_serialized_index_type;
             }
 
-            bool expect_doc_order = false;
             auto file_header_handler = [&, this]() {
                 uint32_t index_format_version = 0;
                 reader.read(&index_format_version, sizeof(uint32_t));
-                if (index_format_version != kInvertedIndexFileFormatVersion &&
-                    index_format_version != kInvertedIndexFileFormatVersionDocOrder) {
+                if (index_format_version != kInvertedIndexFileFormatVersion) {
                     return Status::invalid_serialized_index_type;
                 }
-                expect_doc_order = index_format_version == kInvertedIndexFileFormatVersionDocOrder;
 
                 reader.read(&this->nr_rows_, sizeof(uint32_t));
                 reader.read(&this->max_dim_, sizeof(uint32_t));
@@ -1683,9 +1678,6 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
 
             if (auto status = sections_handler(); status != Status::success) {
                 return status;
-            }
-            if (expect_doc_order == doc_order_span_.empty()) {
-                return Status::invalid_serialized_index_type;
             }
 
             if (packed_ && is_bm25) {
@@ -2937,8 +2929,7 @@ class SindiInvertedIndex : public DimMapInvertedIndex<DataType, AllowIncremental
                 return value;
             };
 
-            if (size < 36 ||
-                (u32(0) != kInvertedIndexFileFormatVersion && u32(0) != kInvertedIndexFileFormatVersionDocOrder) ||
+            if (size < 36 || u32(0) != kInvertedIndexFileFormatVersion ||
                 u32(16) != static_cast<uint32_t>(packed_quant_type())) {
                 return false;
             }

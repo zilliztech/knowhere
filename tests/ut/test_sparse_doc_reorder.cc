@@ -288,7 +288,7 @@ TEST_CASE("SINDI doc reorder keeps results and row ids", "[sparse][sindi][reorde
     REQUIRE_FALSE(HasSection(base_bs.GetByName(type), InvertedIndexSectionType::SINDI_DOC_ORDER));
     REQUIRE(HasSection(bs.GetByName(type), InvertedIndexSectionType::SINDI_DOC_ORDER));
     REQUIRE(FormatVersion(base_bs.GetByName(type)) == knowhere::sparse::inverted::kInvertedIndexFileFormatVersion);
-    REQUIRE(FormatVersion(bs.GetByName(type)) == knowhere::sparse::inverted::kInvertedIndexFileFormatVersionDocOrder);
+    REQUIRE(FormatVersion(bs.GetByName(type)) == knowhere::sparse::inverted::kInvertedIndexFileFormatVersion);
 
     const knowhere::BitsetView no_filter;
     auto expected = base.Search(query_ds, search, nullptr);
@@ -446,9 +446,9 @@ TEST_CASE("SINDI doc reorder corrupt order section is rejected", "[sparse][sindi
     auto loaded = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
     REQUIRE(loaded.Deserialize(bs, build) == knowhere::Status::success);
 
-    SECTION("a file without the doc-order version") {
-        const uint32_t version = knowhere::sparse::inverted::kInvertedIndexFileFormatVersion;
-        std::memcpy(binary->data.get(), &version, sizeof(version));
+    SECTION("an unsupported file version") {
+        const uint32_t unknown_version = 99;
+        std::memcpy(binary->data.get(), &unknown_version, sizeof(unknown_version));
         auto rejected = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
         REQUIRE(rejected.Deserialize(bs, build) != knowhere::Status::success);
     }
