@@ -134,6 +134,7 @@ constexpr const char* EMB_LIST_RAW_INDEX = "EMB_LIST_RAW_INDEX";
 constexpr const char* EMB_LIST_STRATEGY_TOKENANN = "tokenann";
 constexpr const char* EMB_LIST_STRATEGY_MUVERA = "muvera";
 constexpr const char* EMB_LIST_STRATEGY_LEMUR = "lemur";
+constexpr const char* EMB_LIST_STRATEGY_SIFTMAX = "siftmax";
 
 // Representative query sample attached to a train DataSet, for OOD-aware training.
 // The tensor is ALWAYS fp32, regardless of the index data type, and is borrowed rather than owned by the DataSet:

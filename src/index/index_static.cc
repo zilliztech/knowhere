@@ -68,6 +68,10 @@ IndexStaticFaced<DataType>::ConfigCheck(const IndexType& indexType, const IndexV
 
         if constexpr (!std::is_same_v<DataType, knowhere::fp32>) {
             auto strategy = cfg->emb_list_strategy.value_or("");
+            if (indexType == meta::EMB_LIST_STRATEGY_SIFTMAX || strategy == meta::EMB_LIST_STRATEGY_SIFTMAX) {
+                msg = "SiftMax requires FP32 document and query tokens";
+                return Status::invalid_args;
+            }
             if (strategy == meta::EMB_LIST_STRATEGY_MUVERA || strategy == meta::EMB_LIST_STRATEGY_LEMUR) {
                 msg = "MUVERA/LEMUR strategies only support fp32 data type, got '" + strategy + "'";
                 return Status::invalid_args;

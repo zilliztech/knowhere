@@ -117,13 +117,16 @@ PrepareNullableLoad(IndexNode* node, const LoadOptions& input) {
 }
 
 bool
-NeedsElementValidity(const LoadOptions& input, const std::string& metric_type) {
-    return input.embedding_list && input.validity.has_value() && !get_el_metric_type(metric_type).has_value();
+HasListValidity(const LoadOptions& input, const std::string& metric_type) {
+    return input.validity.has_value() && (input.embedding_list || get_el_metric_type(metric_type).has_value());
 }
 
 Status
 FinalizeNullableLoad(IndexNode* node, const LoadOptions& input, const std::string& metric_type) {
-    if (NeedsElementValidity(input, metric_type)) {
+    if (input.validity.has_value() && get_el_metric_type(metric_type).has_value()) {
+        // The bitmap names documents in the incoming index. Publish it only after the strategy loads successfully.
+        RETURN_IF_ERROR(PrepareNullableLoad(node, input));
+    } else if (input.embedding_list && input.validity.has_value()) {
         // Null/empty lists contribute no vectors; individual elements cannot be null.
         const auto count = node->Count();
         if (count < 0 ||
@@ -794,7 +797,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        if (!NeedsElementValidity(options, metric_type)) {
+        if (!HasListValidity(options, metric_type)) {
             RETURN_IF_ERROR(PrepareNullableLoad(node, options));
         }
 
@@ -838,7 +841,7 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        if (!NeedsElementValidity(options, metric_type)) {
+        if (!HasListValidity(options, metric_type)) {
             RETURN_IF_ERROR(PrepareNullableLoad(node, options));
         }
 
