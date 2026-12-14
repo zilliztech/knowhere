@@ -362,21 +362,8 @@ Index<T>::ImportValidity(const ValidityView& input, const MappingMmapOptions& mm
         const LoadOptions options{.validity = input, .mmap = mmap};
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(mmap));
-        auto& map = node->GetIdMap();
-        auto replacement = map.PrepareValidityImport(IdMapData::FromValidBitmap(input.data, input.logical_row_count),
-                                                     {.enable_in_to_out_ids = mmap.search_ids,
-                                                      .enable_out_to_in_ids = mmap.retrieval_ids,
-                                                      .mmap_dir_path = mmap.directory});
-        const auto previous_type = map.type();
-        node->SetIdMapType(IdMap::Type::SEALED);
-        std::swap(map, replacement);
-        auto rollback = folly::makeGuard([&] {
-            map = std::move(replacement);
-            node->SetIdMapType(previous_type);
-        });
-        RETURN_IF_ERROR(node->FinalizeIdMap());
-        rollback.dismiss();
-        return Status::success;
+        RETURN_IF_ERROR(PrepareNullableLoad(node, options));
+        return this->node->FinalizeIdMap();
     });
 }
 

@@ -142,24 +142,6 @@ class IdMap {
         mmap_configured_ = true;
     }
 
-    // Stage a replacement bitmap separately so failed finalization can leave the live map intact.
-    IdMap
-    PrepareValidityImport(const IdMapData& data, IdMapMmapOptions mmap) const {
-        IdMap replacement;
-        replacement.SetType(Type::SEALED);
-        replacement.in_to_out_ebl_ids_ = in_to_out_ebl_ids_;
-        replacement.in_to_out_ids_mmap_file_paths_ = in_to_out_ids_mmap_file_paths_;
-        replacement.in_to_out_ebl_ids_mmap_file_paths_ = in_to_out_ebl_ids_mmap_file_paths_;
-        replacement.out_to_in_ids_.SetMmapFilePathGenerator(out_to_in_ids_.GetMmapFilePathGenerator());
-        replacement.mmap_configured_ = mmap_configured_;
-        if ((mmap.enable_in_to_out_ids || mmap.enable_out_to_in_ids) && HasData()) {
-            throw std::runtime_error("id map mmap must be configured before data is written");
-        }
-        replacement.ConfigureMmap(std::move(mmap));
-        replacement.AddFromData(data);
-        return replacement;
-    }
-
     void
     AddFromData(const IdMapData& data) {
         if (!IsEnabled()) {
@@ -208,7 +190,6 @@ class IdMap {
                     valid_bitmap_.Set(bitmap.data(), data.out_count);
                     in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
                     PublishCounts(data.out_count, data.in_count);
-                    explicit_input_ids_ = in_to_out_ids_;
                     vector_ids_ordered_ = false;
                     if (ids.empty()) {
                         out_to_in_ids_.Clear();
@@ -305,17 +286,18 @@ class IdMap {
             valid_count_.store(0, std::memory_order_release);
             return;
         }
-        if (!vector_ids_ordered_ && !in_to_out_ids_.empty()) {
-            return;
-        }
-        if (!explicit_input_ids_.empty()) {
-            out_to_in_ids_.Set(explicit_input_ids_.data(), explicit_input_ids_.size(), out_count);
-            in_to_out_ids_ = explicit_input_ids_;
-            vector_ids_ordered_ = false;
+        if (!in_to_out_ids_.empty()) {
             return;
         }
 
-        const auto ids = ValidPublicIds();
+        std::vector<int32_t> ids;
+        ids.reserve(InCount());
+        CheckPublicDomain(0, out_count);
+        for (size_t out_id = 0; out_id < out_count; ++out_id) {
+            if (PackedBit(valid_bitmap_, out_id)) {
+                ids.push_back(static_cast<int32_t>(out_id));
+            }
+        }
         valid_count_.store(ids.size(), std::memory_order_release);
         if (ids.empty()) {
             return;
@@ -326,7 +308,6 @@ class IdMap {
             in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
         }
         out_to_in_ids_.Set(ids.data(), ids.size(), out_count);
-        vector_ids_ordered_ = false;
     }
 
     // Composes a sealed backend storage-to-input permutation into the vector ID map so
@@ -350,10 +331,32 @@ class IdMap {
         if (out_count == 0 || valid_bitmap_.empty()) {
             throw std::runtime_error("id map order size exceeds valid count");
         }
-        // A bitmap defines compact input ids in ascending public-id order. FromIds can supply any order.
-        const auto base_ids = explicit_input_ids_.empty() ? ValidPublicIds() : std::vector<int32_t>{};
-        const auto* source = explicit_input_ids_.empty() ? base_ids.data() : explicit_input_ids_.data();
-        const auto source_size = explicit_input_ids_.empty() ? base_ids.size() : explicit_input_ids_.size();
+        if (vector_ids_ordered_) {
+            if (in_to_out_ids_.size() != order_size) {
+                throw std::runtime_error("id map order size mismatch");
+            }
+            return;
+        }
+
+        std::vector<int32_t> base_ids;
+        const int32_t* source = nullptr;
+        size_t source_size = 0;
+        const auto existing = in_to_out_ids_;
+        if (!existing.empty()) {
+            source = existing.data();
+            source_size = existing.size();
+        } else {
+            base_ids.reserve(InCount());
+            CheckPublicDomain(0, out_count);
+            for (size_t out_id = 0; out_id < out_count; ++out_id) {
+                if (PackedBit(valid_bitmap_, out_id)) {
+                    base_ids.push_back(static_cast<int32_t>(out_id));
+                }
+            }
+            valid_count_.store(base_ids.size(), std::memory_order_release);
+            source = base_ids.data();
+            source_size = base_ids.size();
+        }
         if (source_size != order_size) {
             throw std::runtime_error("id map order size does not match valid count");
         }
@@ -367,10 +370,6 @@ class IdMap {
             composed[i] = source[input_id];
         }
 
-        if (vector_ids_ordered_ && in_to_out_ids_.size() == order_size &&
-            std::equal(composed.begin(), composed.end(), in_to_out_ids_.data())) {
-            return;
-        }
         in_to_out_ids_.Set(composed.data(), composed.size(), in_to_out_ids_mmap_file_paths_.Next(this));
         out_to_in_ids_.Set(composed.data(), composed.size(), out_count);
         vector_ids_ordered_ = true;
@@ -405,7 +404,6 @@ class IdMap {
 
     void
     ClearIds() {
-        explicit_input_ids_.Clear();
         in_to_out_ids_.Clear();
         out_to_in_ids_.Clear();
         vector_ids_ordered_ = false;
@@ -759,20 +757,6 @@ class IdMap {
         return type == Type::GROWING ? BitmapArray::Type::APPEND_ARRAY : BitmapArray::Type::ARRAY;
     }
 
-    std::vector<int32_t>
-    ValidPublicIds() const {
-        const auto out_count = OutCount();
-        CheckPublicDomain(0, out_count);
-        std::vector<int32_t> ids;
-        ids.reserve(InCount());
-        for (size_t out_id = 0; out_id < out_count; ++out_id) {
-            if (PackedBit(valid_bitmap_, out_id)) {
-                ids.push_back(static_cast<int32_t>(out_id));
-            }
-        }
-        return ids;
-    }
-
     bool
     HasData() const {
         return OutCount() != 0 || InCount() != 0 || !in_to_out_ids_.empty() || !in_to_out_ebl_ids_.empty() ||
@@ -793,7 +777,6 @@ class IdMap {
     void
     MoveFrom(IdMap&& other) noexcept {
         type_ = other.type_;
-        explicit_input_ids_ = std::move(other.explicit_input_ids_);
         in_to_out_ids_ = std::move(other.in_to_out_ids_);
         in_to_out_ebl_ids_ = std::move(other.in_to_out_ebl_ids_);
         out_to_in_ids_ = std::move(other.out_to_in_ids_);
@@ -807,8 +790,6 @@ class IdMap {
     }
 
     Type type_ = Type::DISABLED;
-    // Retain the original FromIds array across backend layout changes. Bitmap input needs no extra array.
-    IdArray explicit_input_ids_;
     // Compact vector storage id -> public row id.
     IdArray in_to_out_ids_;
     // Compact base-vector storage id -> public embedding-list id. Only
