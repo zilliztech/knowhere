@@ -55,12 +55,12 @@ HasSection(const knowhere::BinaryPtr& binary, InvertedIndexSectionType type) {
 // Four topics with disjoint vocabularies, documents interleaved by topic. Each document
 // also carries two rare noise terms that fall below the feature document-frequency cut.
 knowhere::DataSetPtr
-GenTopicDataSet(int32_t docs_per_topic, std::vector<int>& topic_of) {
+GenTopicDataSet(int32_t docs_per_topic, std::vector<int>& topic_of, int seed = 7) {
     constexpr int kTopics = 4;
     constexpr int kTopicTerms = 64;
     constexpr int kTermsPerDoc = 12;
     constexpr int kNoiseTerms = 100;
-    std::mt19937 rng(7);
+    std::mt19937 rng(seed);
     std::uniform_int_distribution<int> topic_term(0, kTopicTerms - 1);
     std::uniform_int_distribution<int> noise_term(0, kNoiseTerms - 1);
     std::uniform_int_distribution<int> tf(1, 5);
@@ -560,7 +560,7 @@ TEST_CASE("SINDI nullable doc reorder composes IdMap cleanly", "[sparse][sindi][
     // ImportValidity on a compact reordered index composes cleanly and handles updates without double permutation.
     auto imported = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
     REQUIRE(imported.Deserialize(compact, cfg) == knowhere::Status::success);
-    REQUIRE(imported.ImportValidity(validity) == knowhere::Status::success);
+    REQUIRE(imported.ImportValidity(validity, mmap) == knowhere::Status::success);
     const auto imported_ids = imported.Node()->PrepareBitset(filter).value().bitset.get_out_ids();
     REQUIRE(std::equal(composed.data(), composed.data() + rows, imported_ids.data()));
 
@@ -575,11 +575,25 @@ TEST_CASE("SINDI nullable doc reorder composes IdMap cleanly", "[sparse][sindi][
         REQUIRE(odd_ids[i] == 2 * order[i] + 1);
     }
 
-    // Mismatched valid count must be rejected.
+    const auto query = GenSparseDataSet(1, train->GetDim(), 0.90, 99);
+    const knowhere::Json search{{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}, {knowhere::meta::TOPK, 10}};
+    const auto before = imported.Search(query, search, filter);
+    REQUIRE(before.has_value());
+    REQUIRE(before.value()->GetIds()[0] >= 0);
+
+    // Rejecting a replacement must preserve both ID directions, validity, and filtered search results.
     std::vector<uint8_t> bad_bitmap = bitmap;
     bad_bitmap[0] |= 2;
     const knowhere::ValidityView bad_validity{bad_bitmap.data(), bad_bitmap.size(), logical_rows};
     REQUIRE(imported.ImportValidity(bad_validity) == knowhere::Status::invalid_args);
+    REQUIRE(imported.ImportValidity({}) == knowhere::Status::invalid_args);
+
+    REQUIRE(imported.ValidCount().value() == rows);
+    REQUIRE(imported.ExportValidity().value()->packed_bits == odd_bitmap);
+    REQUIRE(imported.Node()->MapOutToIn(odd_ids[7]) == 7);
+    const auto after = imported.Search(query, search, filter);
+    REQUIRE(after.has_value());
+    REQUIRE(std::equal(before.value()->GetIds(), before.value()->GetIds() + 10, after.value()->GetIds()));
 
     // Explicit non-monotonic FromIds during Build composes without mutating retained input snapshots.
     std::vector<int32_t> explicit_ids(rows);
@@ -595,4 +609,49 @@ TEST_CASE("SINDI nullable doc reorder composes IdMap cleanly", "[sparse][sindi][
         REQUIRE(explicit_map.InToOutIds()[i] == explicit_ids[order[i]]);
     }
     REQUIRE(explicit_idx.Node()->MapOutToIn(explicit_ids[order[7]]) == 7);
+
+    // Reuse the node and its explicit public IDs with a different backend layout.
+    const bool reordered = GENERATE(false, true);
+    const bool from_file = GENERATE(false, true);
+    CAPTURE(reordered, from_file);
+    auto next_train = GenTopicDataSet(512, topics, 19);
+    next_train->SetIdMapData(knowhere::IdMapData::FromIds(explicit_ids.data(), rows, 16 * rows));
+    auto next_cfg = cfg;
+    next_cfg["sindi_doc_reorder"] = reordered ? "bp_kmeans" : "none";
+    auto reference = knowhere::IndexFactory::Instance().Create<knowhere::sparse_u32_f32>(type, kVersion).value();
+    REQUIRE(reference.Build(next_train, next_cfg) == knowhere::Status::success);
+    const auto expected_ids = reference.Node()->GetIdMap().InToOutIds();
+    REQUIRE_FALSE(std::equal(expected_ids.data(), expected_ids.data() + rows, explicit_map.InToOutIds().data()));
+    knowhere::BinarySet next;
+    REQUIRE(reference.Serialize(next) == knowhere::Status::success);
+    if (from_file) {
+        const auto path = std::filesystem::path(directory) / "sindi.idx";
+        const auto binary = next.GetByName(type);
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(binary->data.get()), binary->size);
+        REQUIRE(explicit_idx.DeserializeFromFile(path.string(), next_cfg) == knowhere::Status::success);
+    } else {
+        REQUIRE(explicit_idx.Deserialize(next, next_cfg) == knowhere::Status::success);
+    }
+
+    const auto actual_ids = explicit_idx.Node()->GetIdMap().InToOutIds();
+    REQUIRE(actual_ids.size() == rows);
+    REQUIRE(std::equal(expected_ids.data(), expected_ids.data() + rows, actual_ids.data()));
+    for (size_t i = 0; i < rows; ++i) {
+        REQUIRE(explicit_idx.Node()->MapOutToIn(expected_ids[i]) == static_cast<int64_t>(i));
+    }
+    const auto expected_hits = reference.Search(query, search, nullptr);
+    const auto actual_hits = explicit_idx.Search(query, search, nullptr);
+    REQUIRE(expected_hits.has_value());
+    REQUIRE(actual_hits.has_value());
+    REQUIRE(expected_hits.value()->GetIds()[0] >= 0);
+    REQUIRE(std::equal(expected_hits.value()->GetIds(), expected_hits.value()->GetIds() + 10,
+                       actual_hits.value()->GetIds()));
+
+    // The bitmap-only map must also be recomposed when reloading without a new validity payload.
+    REQUIRE(imported.Deserialize(next, next_cfg) == knowhere::Status::success);
+    REQUIRE(reference.ImportValidity(odd_validity) == knowhere::Status::success);
+    const auto bitmap_expected = reference.Node()->GetIdMap().InToOutIds();
+    const auto bitmap_actual = imported.Node()->GetIdMap().InToOutIds();
+    REQUIRE(bitmap_actual.size() == rows);
+    REQUIRE(std::equal(bitmap_expected.data(), bitmap_expected.data() + rows, bitmap_actual.data()));
 }

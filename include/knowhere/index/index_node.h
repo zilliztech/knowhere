@@ -481,9 +481,7 @@ class IndexNode : public Object {
      */
     virtual Status
     FinalizeIdMap() {
-        if (id_map_.InToOutIds().empty()) {
-            id_map_.FinalizeVectorIds();
-        }
+        id_map_.FinalizeVectorIds();
         if (emb_list_offset_ != nullptr && emb_list_strategy_ != nullptr && emb_list_strategy_->NeedsBaseIndexIDMap()) {
             id_map_.FinalizeEmbListIds(emb_list_offset_->offset.data(), emb_list_offset_->num_el());
         }

@@ -44,6 +44,11 @@ class AdaptiveStore {
         dense_values_.SetType(type_);
     }
 
+    const MmapFilePathGenerator&
+    GetMmapFilePathGenerator() const {
+        return mmap_file_paths_;
+    }
+
     void
     SetMmapFilePathGenerator(MmapFilePathGenerator mmap_file_paths) {
         mmap_file_paths_ = std::move(mmap_file_paths);
