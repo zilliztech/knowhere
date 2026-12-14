@@ -15,6 +15,7 @@
 #include <limits>
 #include <queue>
 
+#include "faiss/IndexFlat.h"
 #include "knowhere/index/index_node.h"
 #include "knowhere/log.h"
 
@@ -40,6 +41,11 @@ CreateEmbListStrategy(const std::string& strategy_type, const BaseConfig& config
     }
     LOG_KNOWHERE_ERROR_ << "Unknown emb_list strategy: " << strategy_type;
     return expected<EmbListStrategyPtr>::Err(Status::invalid_args, "unknown emb_list strategy: " + strategy_type);
+}
+
+std::unique_ptr<faiss::IndexFlat>
+EmbListStrategy::PrepareRawIndex(std::unique_ptr<faiss::IndexFlat> index, const std::string&) const {
+    return index;
 }
 
 Status

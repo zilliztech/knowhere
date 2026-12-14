@@ -15,7 +15,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <thread>
 #include <vector>
@@ -192,7 +195,7 @@ class SimpleMLP {
         // Gradients are zeroed inline: sgemm beta=0.0 overwrites dW, and db/dgamma/dbeta
         // are zeroed at the start of LinearBackward/LayerNormBackward.
 
-        float total_loss = 0.0f;
+        double total_loss = 0.0;
         float scale = 1.0f / batch_size;
 
         // Compute output gradient: d_output = 2 * (output - target) / output_dim
@@ -296,14 +299,18 @@ class SimpleMLP {
         // Pre-allocate all training buffers to avoid malloc in hot loop
         AllocateTrainingBuffers(batch_size);
 
-        std::vector<int64_t> indices(num_samples);
-        for (int64_t i = 0; i < num_samples; ++i) {
+        std::vector<int32_t> indices(num_samples);
+        for (int32_t i = 0; i < num_samples; ++i) {
             indices[i] = i;
         }
 
-        std::vector<float> batch_input(batch_size * input_dim_);
-        std::vector<float> batch_target(batch_size * output_dim_);
-        std::vector<float> batch_output(batch_size * output_dim_);
+        // A shuffled row offset in the full training matrix can exceed INT32_MAX.
+        const size_t input_width = input_dim_;
+        const size_t target_width = output_dim_;
+        const size_t batch_target_size = batch_size * target_width;
+        std::vector<float> batch_input(batch_size * input_width);
+        std::vector<float> batch_target(batch_target_size);
+        std::vector<float> batch_output(batch_target_size);
 
         std::mt19937 rng(seed_);
         float final_loss = 0.0f;
@@ -325,17 +332,18 @@ class SimpleMLP {
             float epoch_loss = 0.0f;
             int32_t num_batches = 0;
 
-            for (int32_t start = 0; start < num_samples; start += batch_size) {
-                int32_t actual_batch = std::min(batch_size, num_samples - start);
+            for (int32_t start = 0; start < num_samples;) {
+                const int32_t actual_batch = std::min(batch_size, num_samples - start);
 
                 // Gather batch
                 for (int32_t b = 0; b < actual_batch; ++b) {
-                    int32_t idx = indices[start + b];
-                    std::memcpy(batch_input.data() + b * input_dim_, X_train + idx * input_dim_,
-                                input_dim_ * sizeof(float));
-                    std::memcpy(batch_target.data() + b * output_dim_, y_train + idx * output_dim_,
-                                output_dim_ * sizeof(float));
+                    const size_t row = indices[start + b];
+                    std::memcpy(batch_input.data() + b * input_width, X_train + row * input_width,
+                                input_width * sizeof(float));
+                    std::memcpy(batch_target.data() + b * target_width, y_train + row * target_width,
+                                target_width * sizeof(float));
                 }
+                start += actual_batch;
 
                 Forward(batch_input.data(), actual_batch, batch_output.data());
 
@@ -410,6 +418,10 @@ class SimpleMLP {
      */
     void
     ReleaseTrainingBuffers() {
+        // Retrieval uses the feature extractor. Document weights are fitted separately.
+        W_out_.clear();
+        W_out_.shrink_to_fit();
+
         // Gradients
         d_fc_weights_.clear();
         d_fc_weights_.shrink_to_fit();
@@ -618,6 +630,7 @@ class SimpleMLP {
         }
 
         allocated_batch_size_ = batch_size;
+        const size_t rows = batch_size;
 
         // Find max dimension across all layers
         int32_t max_dim = input_dim_;
@@ -630,21 +643,23 @@ class SimpleMLP {
         buf_ln_out_.resize(num_layers_);
         buf_act_out_.resize(num_layers_);
         for (int32_t i = 0; i < num_layers_; ++i) {
-            buf_linear_out_[i].resize(batch_size * layer_dims_[i]);
-            buf_ln_out_[i].resize(batch_size * layer_dims_[i]);
-            buf_act_out_[i].resize(batch_size * layer_dims_[i]);
+            const size_t elements = rows * layer_dims_[i];
+            buf_linear_out_[i].resize(elements);
+            buf_ln_out_[i].resize(elements);
+            buf_act_out_[i].resize(elements);
         }
         // Backward pass buffers
-        buf_d_output_.resize(batch_size * output_dim_);
-        buf_d_hidden_.resize(batch_size * final_hidden_dim_);
+        buf_d_output_.resize(rows * output_dim_);
+        buf_d_hidden_.resize(rows * final_hidden_dim_);
         buf_d_act_.resize(num_layers_);
         buf_d_ln_.resize(num_layers_);
         buf_d_input_.resize(num_layers_);
         for (int32_t i = 0; i < num_layers_; ++i) {
             int32_t in_dim = (i == 0) ? input_dim_ : layer_dims_[i - 1];
-            buf_d_act_[i].resize(batch_size * layer_dims_[i]);
-            buf_d_ln_[i].resize(batch_size * layer_dims_[i]);
-            buf_d_input_[i].resize(batch_size * in_dim);
+            const size_t elements = rows * layer_dims_[i];
+            buf_d_act_[i].resize(elements);
+            buf_d_ln_[i].resize(elements);
+            buf_d_input_[i].resize(rows * in_dim);
         }
 
         // LayerNorm buffer

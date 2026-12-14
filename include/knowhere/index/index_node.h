@@ -59,10 +59,6 @@ struct OpContext;
 class ThreadPool;
 #endif
 
-namespace faiss {
-class IndexFlat;
-}  // namespace faiss
-
 namespace knowhere {
 
 class Interrupt;
