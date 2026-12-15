@@ -232,11 +232,7 @@ codebook_string_to_cuvs_codebook_gen(std::string const& codebook_string) {
 [[nodiscard]] inline auto
 build_algo_string_to_cagra_build_algo(std::string const& algo_string, int intermediate_graph_degree,
                                       int nn_descent_niter, cuvs::distance::DistanceType metric) {
-    std::variant<std::monostate, cuvs::neighbors::cagra::graph_build_params::ivf_pq_params,
-                 cuvs::neighbors::cagra::graph_build_params::nn_descent_params,
-                 cuvs::neighbors::cagra::graph_build_params::ace_params,
-                 cuvs::neighbors::cagra::graph_build_params::iterative_search_params>
-        result = cuvs::neighbors::cagra::graph_build_params::ivf_pq_params();
+    cuvs::neighbors::cagra::graph_build_params_t result = cuvs::neighbors::cagra::graph_build_params::ivf_pq_params();
     if (algo_string == "IVF_PQ") {
         result = cuvs::neighbors::cagra::graph_build_params::ivf_pq_params();
     } else if (algo_string == "NN_DESCENT") {

@@ -506,6 +506,9 @@ TEST_CASE("Test All GPU Index", "[search]") {
             json[knowhere::indexparam::INTERMEDIATE_GRAPH_DEGREE] = 32;
             json[knowhere::indexparam::GRAPH_DEGREE] = 32;
             json[knowhere::indexparam::ITOPK_SIZE] = 32;
+        } else if (name == knowhere::IndexEnum::INDEX_CUVS_IVFPQ) {
+            // The PQ codebook size (2^nbits) must not exceed the number of rows.
+            json[knowhere::indexparam::NBITS] = 4;
         }
         auto train_ds = GenDataSet(rows, dim, seed);
         REQUIRE(idx.Type() == name);

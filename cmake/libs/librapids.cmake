@@ -13,7 +13,7 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-set(RAPIDS_VERSION 26.10)
+set(RAPIDS_VERSION 26.12)
 set(rapids-cmake-version ${RAPIDS_VERSION})
 set(rapids-cmake-tag "v${RAPIDS_VERSION}.00")
 

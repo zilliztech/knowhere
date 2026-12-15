@@ -365,7 +365,7 @@ struct cuvs_index {
             dataset_owner = cuvs::neighbors::make_device_padded_dataset(
                 res, raft::make_host_matrix_view<T const, int64_t>(data.data_handle(), rows, cols));
         }
-        return dataset_owner->as_dataset_view();
+        return dataset_owner->view();
     }
 };
 
