@@ -1517,89 +1517,67 @@ TEST_CASE("Test IVF_RABITQ_FASTSCAN", "[ivf_rabitq_fastscan]") {
 
 #ifndef _MSC_VER
 TEST_CASE("Test Mmap IVF OnDiskInvertedLists Disables Background Prefetch", "[ivf][mmap]") {
-    const int64_t nb = 2000;
-    const int64_t nq = 512;
-    const int64_t dim = 36;
-    const int64_t nlist = 32;
-    const int64_t nprobe = 32;
-    const int64_t topk = 5;
-    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
-
-    const std::string mmap_path =
-        "/tmp/knowhere_ivf_mmap_prefetch_test_" + std::to_string(static_cast<long>(::getpid())) + ".idx";
     struct TempFileGuard {
         std::string path;
         ~TempFileGuard() {
             std::remove(path.c_str());
         }
-    } file_guard{mmap_path};
+    };
+    const std::string base_path =
+        "/tmp/knowhere_ivf_mmap_prefetch_test_" + std::to_string(static_cast<long>(::getpid()));
 
-    auto train_ds = GenDataSet(nb, dim);
-    auto query_ds = GenDataSet(nq, dim);
+    SECTION("cppcontrib OnDiskInvertedLists disables prefetch and matches in-memory Search/RangeSearch") {
+        const int64_t nb = 2000;
+        const int64_t nq = 512;
+        const int64_t dim = 36;
+        const int64_t nlist = 32;
+        const int64_t nprobe = 32;
+        const int64_t topk = 5;
+        const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
 
-    knowhere::Json cfg;
-    cfg[knowhere::meta::DIM] = dim;
-    cfg[knowhere::meta::METRIC_TYPE] = knowhere::metric::COSINE;
-    cfg[knowhere::indexparam::NLIST] = nlist;
-    cfg[knowhere::indexparam::NPROBE] = nprobe;
-    cfg[knowhere::meta::TOPK] = topk;
+        const std::string mmap_path = base_path + ".idx";
+        TempFileGuard file_guard{mmap_path};
 
-    knowhere::BinarySet bs;
-    {
-        auto build_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(
-            knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, version);
-        REQUIRE(build_idx.has_value());
-        REQUIRE(build_idx.value().Build(train_ds, cfg) == knowhere::Status::success);
-        REQUIRE(build_idx.value().Serialize(bs) == knowhere::Status::success);
+        auto train_ds = GenDataSet(nb, dim);
+        auto query_ds = GenDataSet(nq, dim);
 
-        auto binary = bs.GetByName(build_idx.value().Type());
-        REQUIRE(binary != nullptr);
-        std::ofstream out(mmap_path, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(binary->data.get()), static_cast<std::streamsize>(binary->size));
-        out.close();
-    }
+        knowhere::Json cfg;
+        cfg[knowhere::meta::DIM] = dim;
+        cfg[knowhere::meta::METRIC_TYPE] = knowhere::metric::COSINE;
+        cfg[knowhere::indexparam::NLIST] = nlist;
+        cfg[knowhere::indexparam::NPROBE] = nprobe;
+        cfg[knowhere::meta::TOPK] = topk;
 
-    SECTION("cppcontrib OnDiskInvertedLists sets prefetch_nthread=0 under IO_FLAG_MMAP") {
-        std::unique_ptr<faiss::Index> raw_idx(
-            faiss::cppcontrib::knowhere::read_index(mmap_path.c_str(), faiss::cppcontrib::knowhere::IO_FLAG_MMAP));
-        REQUIRE(raw_idx != nullptr);
-        auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw_idx.get());
-        REQUIRE(ivf != nullptr);
-        auto* ondisk = dynamic_cast<faiss::cppcontrib::knowhere::OnDiskInvertedLists*>(ivf->invlists);
-        REQUIRE(ondisk != nullptr);
-        REQUIRE(ondisk->read_only);
-        REQUIRE(ondisk->prefetch_nthread == 0);
-
-        const faiss::idx_t list_no = 0;
-        ondisk->prefetch_lists(&list_no, 1);
-    }
-
-    SECTION("baseline faiss OnDiskInvertedLists sets prefetch_nthread=0 under IO_FLAG_MMAP") {
-        const std::string vanilla_path = mmap_path + ".vanilla";
-        TempFileGuard vanilla_guard{vanilla_path};
+        knowhere::BinarySet bs;
         {
-            faiss::IndexFlatL2 quantizer(dim);
-            faiss::IndexIVFFlat vanilla_ivf(&quantizer, dim, nlist);
-            const auto* xb = static_cast<const float*>(train_ds->GetTensor());
-            vanilla_ivf.train(nb, xb);
-            vanilla_ivf.add(nb, xb);
-            faiss::write_index(&vanilla_ivf, vanilla_path.c_str());
+            auto build_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(
+                knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, version);
+            REQUIRE(build_idx.has_value());
+            REQUIRE(build_idx.value().Build(train_ds, cfg) == knowhere::Status::success);
+            REQUIRE(build_idx.value().Serialize(bs) == knowhere::Status::success);
+
+            auto binary = bs.GetByName(build_idx.value().Type());
+            REQUIRE(binary != nullptr);
+            std::ofstream out(mmap_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(binary->data.get()), static_cast<std::streamsize>(binary->size));
+            out.close();
         }
 
-        std::unique_ptr<faiss::Index> raw_idx(faiss::read_index(vanilla_path.c_str(), faiss::IO_FLAG_MMAP));
-        REQUIRE(raw_idx != nullptr);
-        auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw_idx.get());
-        REQUIRE(ivf != nullptr);
-        auto* ondisk = dynamic_cast<faiss::OnDiskInvertedLists*>(ivf->invlists);
-        REQUIRE(ondisk != nullptr);
-        REQUIRE(ondisk->read_only);
-        REQUIRE(ondisk->prefetch_nthread == 0);
+        {
+            std::unique_ptr<faiss::Index> raw_idx(
+                faiss::cppcontrib::knowhere::read_index(mmap_path.c_str(), faiss::cppcontrib::knowhere::IO_FLAG_MMAP));
+            REQUIRE(raw_idx != nullptr);
+            auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw_idx.get());
+            REQUIRE(ivf != nullptr);
+            auto* ondisk = dynamic_cast<faiss::cppcontrib::knowhere::OnDiskInvertedLists*>(ivf->invlists);
+            REQUIRE(ondisk != nullptr);
+            REQUIRE(ondisk->read_only);
+            REQUIRE(ondisk->prefetch_nthread == 0);
 
-        const faiss::idx_t list_no = 0;
-        ondisk->prefetch_lists(&list_no, 1);
-    }
+            const faiss::idx_t list_no = 0;
+            ondisk->prefetch_lists(&list_no, 1);
+        }
 
-    SECTION("concurrent high-nq Search and RangeSearch on mmap IVF_FLAT match in-memory results") {
         auto mem_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(
             knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, version);
         auto mmap_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(
@@ -1659,6 +1637,35 @@ TEST_CASE("Test Mmap IVF OnDiskInvertedLists Disables Background Prefetch", "[iv
         for (int64_t q = 0; q <= nq; ++q) {
             REQUIRE(act_range.value()->GetLims()[q] == exp_range.value()->GetLims()[q]);
         }
+    }
+
+    SECTION("baseline faiss OnDiskInvertedLists sets prefetch_nthread=0 under IO_FLAG_MMAP") {
+        const int64_t nb = 320;
+        const int64_t dim = 16;
+        const int64_t nlist = 8;
+        const std::string vanilla_path = base_path + ".vanilla.idx";
+        TempFileGuard vanilla_guard{vanilla_path};
+        {
+            auto train_ds = GenDataSet(nb, dim);
+            faiss::IndexFlatL2 quantizer(dim);
+            faiss::IndexIVFFlat vanilla_ivf(&quantizer, dim, nlist);
+            const auto* xb = static_cast<const float*>(train_ds->GetTensor());
+            vanilla_ivf.train(nb, xb);
+            vanilla_ivf.add(nb, xb);
+            faiss::write_index(&vanilla_ivf, vanilla_path.c_str());
+        }
+
+        std::unique_ptr<faiss::Index> raw_idx(faiss::read_index(vanilla_path.c_str(), faiss::IO_FLAG_MMAP));
+        REQUIRE(raw_idx != nullptr);
+        auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw_idx.get());
+        REQUIRE(ivf != nullptr);
+        auto* ondisk = dynamic_cast<faiss::OnDiskInvertedLists*>(ivf->invlists);
+        REQUIRE(ondisk != nullptr);
+        REQUIRE(ondisk->read_only);
+        REQUIRE(ondisk->prefetch_nthread == 0);
+
+        const faiss::idx_t list_no = 0;
+        ondisk->prefetch_lists(&list_no, 1);
     }
 }
 #endif
