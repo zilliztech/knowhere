@@ -258,6 +258,14 @@ struct OnDiskInvertedLists::OngoingPrefetch {
 int OnDiskInvertedLists::OngoingPrefetch::global_cs = 0;
 
 void OnDiskInvertedLists::prefetch_lists(const idx_t* list_nos, int n) const {
+    // Lock-free fast exit when background pthread prefetching is disabled
+    // (e.g. read-only mmap inverted lists in Knowhere) or when n <= 0.
+    // Returning before pf->prefetch_lists() avoids contending on per-index
+    // OngoingPrefetch::mutex and list_ids_mutex across concurrent search_pool_
+    // worker threads.
+    if (n <= 0 || prefetch_nthread <= 0 || pf == nullptr) {
+        return;
+    }
     pf->prefetch_lists(list_nos, n);
 }
 
@@ -713,6 +721,14 @@ InvertedLists* OnDiskInvertedListsIOHook::read(IOReader* f, int io_flags)
         const {
     OnDiskInvertedLists* od = new OnDiskInvertedLists();
     od->read_only = io_flags & IO_FLAG_READ_ONLY;
+    if (od->read_only) {
+        // Disable OngoingPrefetch background pthread spawning on read-only mmap
+        // inverted lists: Knowhere already parallelizes across queries via
+        // search_pool_, and spawning/joining up to 32 raw pthreads per query
+        // under a per-index mutex causes severe lock contention and thread
+        // creation storms under high nq.
+        od->prefetch_nthread = 0;
+    }
     READ1(od->nlist);
     READ1(od->code_size);
     // this is a POD object
@@ -770,6 +786,13 @@ InvertedLists* OnDiskInvertedListsIOHook::read_ArrayInvertedLists(
     ails->nlist = nlist;
     ails->code_size = code_size;
     ails->read_only = true;
+    // Disable OngoingPrefetch background pthread spawning for read-only
+    // IO_FLAG_MMAP inverted lists. Knowhere executes concurrent single-query
+    // search(1, ...) and iterator next_batch() tasks on search_pool_; leaving
+    // prefetch_nthread=32 serializes all workers on OngoingPrefetch::mutex and
+    // spawns/joins up to 32 OS threads per query (plus LockLevels mutex/condvar
+    // operations per probed list).
+    ails->prefetch_nthread = 0;
     ails->lists.resize(nlist);
 
     FileIOReader* reader = dynamic_cast<FileIOReader*>(f);

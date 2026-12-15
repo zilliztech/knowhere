@@ -1848,6 +1848,9 @@ IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filena
 
     int io_flags = 0;
     if (cfg.enable_mmap.value()) {
+        // Loads serialized ArrayInvertedLists ("ilar") as read-only mmap
+        // OnDiskInvertedLists (with prefetch_nthread = 0 so concurrent
+        // single-query search_pool_ tasks do not spawn OngoingPrefetch pthreads).
         io_flags |= faiss::cppcontrib::knowhere::IO_FLAG_MMAP;
     }
     try {
