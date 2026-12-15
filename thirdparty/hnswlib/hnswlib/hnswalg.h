@@ -40,6 +40,7 @@ enum class CagraSerializationVersion : int {
 // bit 0 marks the dataset; bit 1 marks source_indices (internal row to source ID mapping).
 // CAGRA v6 adds a uint32_t dataset kind (memory location and row layout) after the version; the rest matches v5.
 inline constexpr uint32_t cagra_content_dataset = uint32_t{1} << 0;
+inline constexpr uint32_t cagra_max_dataset_kind = 4;
 
 inline cuvs::distance::DistanceType
 deserialize_cagra_metric(std::istream& input) {
@@ -1111,7 +1112,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             case SerializationVersion::ContentMap:
                 break;
             case SerializationVersion::DatasetKind: {
-                [[maybe_unused]] auto dataset_kind = raft::detail::numpy_serializer::deserialize_scalar<uint32_t>(input);
+                auto dataset_kind = raft::detail::numpy_serializer::deserialize_scalar<uint32_t>(input);
+                if (dataset_kind > cuvs_knowhere_detail::cagra_max_dataset_kind) {
+                    throw std::runtime_error("Unsupported CAGRA dataset kind " + std::to_string(dataset_kind));
+                }
                 break;
             }
             default:

@@ -353,6 +353,8 @@ struct cuvs_index {
     template <typename T, typename DataMdspanT>
     auto static make_cagra_dataset(raft::resources const& res, DataMdspanT data, dataset_owner_type& dataset_owner)
         -> cuvs::neighbors::device_padded_dataset_view<T, int64_t> {
+        static_assert(std::is_same_v<typename DataMdspanT::layout_type, raft::row_major>,
+                      "make_cagra_dataset rebuilds the view from data_handle() and extents; rows must be contiguous");
         auto const rows = static_cast<int64_t>(data.extent(0));
         auto const cols = static_cast<int64_t>(data.extent(1));
         if constexpr (DataMdspanT::accessor_type::is_device_accessible) {
