@@ -19,6 +19,7 @@
 #include "index/sparse/block_max_data.h"
 #include "index/sparse/dim_map.h"
 #include "index/sparse/inverted_index_format.h"
+#include "index/sparse/row_sums_storage.h"
 #include "index/sparse/scorer.h"
 #include "index/sparse/searcher/block_max_maxscore.h"
 #include "index/sparse/searcher/block_max_wand.h"
@@ -77,9 +78,11 @@ struct InvertedIndexMetaData {
     using MetaDataFlags = uint32_t;
     MetaDataFlags flags_{FLAG_NONE};
 
-    std::vector<float> row_sums_;
+    RowSumsStorage row_sums_;
     std::vector<float> max_score_per_dim_container_;
     std::span<float> max_score_per_dim_;
+    std::vector<uint16_t> max_score_per_dim_fp16_container_;
+    std::span<const uint16_t> max_score_per_dim_fp16_;
     BlockMaxData block_max_data_;
 
     InvertedIndexMetaData() = default;
@@ -92,9 +95,12 @@ struct InvertedIndexMetaData {
           row_sums_(std::move(other.row_sums_)),
           max_score_per_dim_container_(std::move(other.max_score_per_dim_container_)),
           max_score_per_dim_(other.max_score_per_dim_),
+          max_score_per_dim_fp16_container_(std::move(other.max_score_per_dim_fp16_container_)),
+          max_score_per_dim_fp16_(other.max_score_per_dim_fp16_),
           block_max_data_(std::move(other.block_max_data_)) {
         refresh_max_score_per_dim_view_after_transfer();
         other.max_score_per_dim_ = std::span<float>();
+        other.max_score_per_dim_fp16_ = std::span<const uint16_t>();
     }
 
     InvertedIndexMetaData&
@@ -107,14 +113,19 @@ struct InvertedIndexMetaData {
         row_sums_ = std::move(other.row_sums_);
         max_score_per_dim_container_ = std::move(other.max_score_per_dim_container_);
         max_score_per_dim_ = other.max_score_per_dim_;
+        max_score_per_dim_fp16_container_ = std::move(other.max_score_per_dim_fp16_container_);
+        max_score_per_dim_fp16_ = other.max_score_per_dim_fp16_;
         block_max_data_ = std::move(other.block_max_data_);
         refresh_max_score_per_dim_view_after_transfer();
         other.max_score_per_dim_ = std::span<float>();
+        other.max_score_per_dim_fp16_ = std::span<const uint16_t>();
         return *this;
     }
 
     void
     resize_max_score_per_dim(size_t size, float value) {
+        max_score_per_dim_fp16_container_.clear();
+        max_score_per_dim_fp16_ = std::span<const uint16_t>();
         max_score_per_dim_container_.resize(size, value);
         max_score_per_dim_ = std::span<float>(max_score_per_dim_container_.data(), max_score_per_dim_container_.size());
     }
@@ -122,7 +133,62 @@ struct InvertedIndexMetaData {
     void
     set_max_score_per_dim_view(float* data, size_t size) {
         max_score_per_dim_container_.clear();
+        max_score_per_dim_fp16_container_.clear();
+        max_score_per_dim_fp16_ = std::span<const uint16_t>();
         max_score_per_dim_ = std::span<float>(data, size);
+    }
+
+    void
+    set_max_score_per_dim_fp16_view(const uint16_t* data, size_t size) {
+        max_score_per_dim_container_.clear();
+        max_score_per_dim_ = std::span<float>();
+        max_score_per_dim_fp16_container_.clear();
+        max_score_per_dim_fp16_ = std::span<const uint16_t>(data, size);
+    }
+
+    // Compress float32 max_score_per_dim into conservative rounded-up IEEE-754 fp16 iff every value
+    // is finite and lies in {0} U [kMinSafeUpperBoundFp16, kMaxSafeUpperBoundFp16].
+    // Guarantees decode(h) >= v and relative upper-bound inflation < 0.098%, with zero +inf / sign risks.
+    bool
+    compress_max_score_per_dim_fp16_if_safe() {
+        if (max_score_per_dim_.empty()) {
+            return false;
+        }
+        for (const float v : max_score_per_dim_) {
+            if (!is_safe_upper_bound_fp16(v)) {
+                return false;
+            }
+        }
+        max_score_per_dim_fp16_container_.resize(max_score_per_dim_.size());
+        for (size_t i = 0; i < max_score_per_dim_.size(); ++i) {
+            max_score_per_dim_fp16_container_[i] = encode_upper_bound_fp16(max_score_per_dim_[i]);
+        }
+        max_score_per_dim_fp16_ = std::span<const uint16_t>(max_score_per_dim_fp16_container_.data(),
+                                                            max_score_per_dim_fp16_container_.size());
+        std::vector<float>().swap(max_score_per_dim_container_);
+        max_score_per_dim_ = std::span<float>();
+        return true;
+    }
+
+    [[nodiscard]] bool
+    has_fp16_max_scores_per_dim() const noexcept {
+        return !max_score_per_dim_fp16_.empty();
+    }
+
+    [[nodiscard]] inline float
+    get_max_score_per_dim(uint32_t dim_id) const noexcept {
+        if (!max_score_per_dim_fp16_.empty()) {
+            return decode_upper_bound_fp16(max_score_per_dim_fp16_[dim_id]);
+        }
+        return max_score_per_dim_[dim_id];
+    }
+
+    [[nodiscard]] size_t
+    max_score_per_dim_byte_size() const noexcept {
+        if (!max_score_per_dim_fp16_.empty()) {
+            return max_score_per_dim_fp16_.size() * sizeof(uint16_t);
+        }
+        return max_score_per_dim_.size() * sizeof(float);
     }
 
     void
@@ -130,6 +196,10 @@ struct InvertedIndexMetaData {
         if (!max_score_per_dim_container_.empty()) {
             max_score_per_dim_ =
                 std::span<float>(max_score_per_dim_container_.data(), max_score_per_dim_container_.size());
+        }
+        if (!max_score_per_dim_fp16_container_.empty()) {
+            max_score_per_dim_fp16_ = std::span<const uint16_t>(max_score_per_dim_fp16_container_.data(),
+                                                                max_score_per_dim_fp16_container_.size());
         }
     }
 };
@@ -387,9 +457,9 @@ class InvertedIndex {
     /**
      * @brief Get the row sums
      *
-     * @return const std::vector<float>& The row sums
+     * @return const RowSumsStorage& The row sums
      */
-    [[nodiscard]] const std::vector<float>&
+    [[nodiscard]] const RowSumsStorage&
     get_row_sums() const {
         return meta_data_.row_sums_;
     }
@@ -441,7 +511,7 @@ class InvertedIndex {
      */
     float
     get_dim_max_score(std::uint32_t dim_id, DType dim_val) const {
-        return dim_val * meta_data_.max_score_per_dim_[dim_id];
+        return dim_val * meta_data_.get_max_score_per_dim(dim_id);
     }
 
     /**
@@ -720,35 +790,6 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         }
         default:
             LOG_KNOWHERE_ERROR_ << "Unsupported search algorithm";
-    }
-}
-
-/**
- * @brief Convert a value to its quantized representation
- *
- * @param val The value to quantize
- * @return QType The quantized value
- *
- * If QType and DType are different, performs quantization by clamping to QType range.
- * If QType and DType are the same, returns val unchanged.
- */
-template <typename DType, typename QType>
-QType
-get_quant_val(DType val) {
-    if constexpr (!std::is_same_v<QType, DType>) {
-        if (std::is_same_v<QType, fp16> && std::is_same_v<DType, float>) {
-            return static_cast<QType>(val);
-        }
-        const DType max_val = static_cast<DType>(std::numeric_limits<QType>::max());
-        if (val >= max_val) {
-            return std::numeric_limits<QType>::max();
-        } else if (val <= std::numeric_limits<QType>::min()) {
-            return std::numeric_limits<QType>::min();
-        } else {
-            return static_cast<QType>(val);
-        }
-    } else {
-        return val;
     }
 }
 
