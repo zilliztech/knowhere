@@ -25,6 +25,9 @@ jobs:
         uses: ./.github/actions/cache-restore
         with:
           os: ubuntu-22.04
+          # gcc-12 pinned via update-alternatives before install_deps.sh detects.
+          compiler: gcc12
+          config: gcc12-ut
       - name: Install GCC 12
         # GCC 11 (ubuntu-22.04 default) has incomplete C++20 support:
         # std::partial_ordering, std::strong_ordering, std::weak_ordering
@@ -44,3 +47,5 @@ jobs:
         uses: ./.github/actions/cache-save
         with:
           os: ubuntu-22.04
+          compiler: gcc12
+          config: gcc12-ut

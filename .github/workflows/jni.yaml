@@ -79,6 +79,11 @@ jobs:
             -s compiler.cppstd=20 -s:b compiler.cppstd=20 -s build_type=Release \
             -o '&:with_c_api=True' -o '&:with_jni=True' -o '&:with_c_api_tests=True' \
             -o '&:with_diskann=True' -c tools.build:jobs=2 --build=missing
+      - name: Clean Conan intermediate artifacts
+        # Drop build/source/download/temp folders so only the compiled binary
+        # packages (~/.conan2/p) are archived; conan re-fetches sources when a
+        # recipe needs rebuilding. Keeps the GitHub cache archive small.
+        run: conan cache clean "*" -b -s -d -t
       - uses: actions/cache/save@v4
         if: steps.conan-cache.outputs.cache-hit != 'true'
         with:

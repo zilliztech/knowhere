@@ -5,6 +5,14 @@ inputs:
     description: 'OS name'
     required: true
     default: 'ubuntu22.04'
+  compiler:
+    description: 'Effective Conan compiler setting of this job (e.g. gcc11, gcc12, clang, selfhosted). Scopes the shared Conan cache: package IDs depend on compiler.version, so jobs must only share a cache when they use the same compiler.'
+    required: false
+    default: 'generic'
+  config:
+    description: 'Full effective build configuration (compiler + WITH_* options). Scopes the ccache key: ccache hits depend on the exact compile command line, so each configuration must keep its own persisted hits.'
+    required: false
+    default: 'generic'
 
 runs:
   using: 'composite'
@@ -53,8 +61,14 @@ runs:
         # inside the restored tarball still detects thirdparty source changes
         # via its own content hashing, so compilation correctness is unaffected.
         # Key must match cache-save/action.yaml exactly for exact-key hits.
-        key: knowhere-${{ inputs.os }}-${{ github.job }}-${{ steps.cpu_feature.outputs.bucket }}-ccache-${{ hashFiles('src/**/*.cpp', 'src/**/*.cc', 'src/**/*.c', 'src/**/*.h', 'src/**/*.hpp', 'include/**/*.h', 'include/**/*.hpp', 'tests/**/*.cpp', 'tests/**/*.cc', 'tests/**/*.h', 'benchmark/**/*.cpp', 'benchmark/**/*.cc', 'benchmark/**/*.h', 'cmake/**', 'CMakeLists.txt', 'Makefile', 'conanfile.py') }}
-        restore-keys: knowhere-${{ inputs.os }}-${{ github.job }}-${{ steps.cpu_feature.outputs.bucket }}-ccache-
+        # The key deliberately omits github.job so that all knowhere jobs using
+        # the same build configuration share one cache; it IS scoped by inputs.config
+        # because ccache hits depend on the exact compile command line (WITH_ASAN
+        # and friends change the command hash). A config-scoped ccache means each
+        # configuration's hits persist instead of only the first job to save winning
+        # the immutable cache slot (save is skipped once the exact key exists).
+        key: knowhere-${{ inputs.os }}-${{ inputs.config }}-${{ steps.cpu_feature.outputs.bucket }}-ccache-${{ hashFiles('src/**/*.cpp', 'src/**/*.cc', 'src/**/*.c', 'src/**/*.h', 'src/**/*.hpp', 'include/**/*.h', 'include/**/*.hpp', 'tests/**/*.cpp', 'tests/**/*.cc', 'tests/**/*.h', 'benchmark/**/*.cpp', 'benchmark/**/*.cc', 'benchmark/**/*.h', 'cmake/**', 'CMakeLists.txt', 'Makefile', 'conanfile.py') }}
+        restore-keys: knowhere-${{ inputs.os }}-${{ inputs.config }}-${{ steps.cpu_feature.outputs.bucket }}-ccache-
     - name: Reset Conan package cache
       shell: bash
       run: rm -rf ~/.conan2/p
@@ -62,4 +76,8 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: ~/.conan2
-        key: knowhere-${{ inputs.os }}-${{ github.job }}-${{ steps.cpu_feature.outputs.bucket }}-conan2-${{ hashFiles('conanfile.py') }}
+        # Scoped by inputs.compiler: conan package IDs include compiler.version,
+        # so a cache built with gcc-11 must never be restored by a gcc-12 job
+        # (it would only contain wrong-compiler packages). Same-compiler jobs
+        # (e.g. analyzer and swig-build, both gcc-12) still share one cache.
+        key: knowhere-${{ inputs.os }}-${{ inputs.compiler }}-${{ steps.cpu_feature.outputs.bucket }}-conan2-${{ hashFiles('conanfile.py') }}
