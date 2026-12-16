@@ -512,7 +512,7 @@ class HnswIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         if (index_) {
             delete index_;
         }

@@ -238,8 +238,7 @@ struct GpuCuvsIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
-                milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override {
         RETURN_IF_ERROR(CheckCpuAdaptation(static_cast<const knowhere_config_type&>(*cfg)));
         auto result = Status::success;
         std::stringbuf buf;

@@ -106,8 +106,7 @@ class BaseFlatIndexNode : public IndexNode {
     }
 
     virtual Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config,
-                milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext* op_context) override {
         load_context = op_context;
         LOG_KNOWHERE_INFO_ << "BaseFlatIndexNode::Deserialize()";
         return Status::success;

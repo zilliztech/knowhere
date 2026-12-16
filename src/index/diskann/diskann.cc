@@ -166,11 +166,11 @@ class DiskANNIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context = nullptr) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override;
 
     Status
     DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
-                             milvus::OpContext* op_context = nullptr) override;
+                             milvus::OpContext* op_context) override;
 
     Status
     DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {

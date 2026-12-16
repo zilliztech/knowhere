@@ -41,6 +41,7 @@ static_assert(!HasIdMapSetter<Index<IndexNode>>);
 // Records backend calls and supplies errors for nullable Index API tests.
 class NullableFakeIndexNode : public IndexNode {
  public:
+    milvus::OpContext* load_context = nullptr;
     Status load_status = Status::success;
     Status finalize_status = Status::success;
     Status add_status = Status::success;
@@ -96,7 +97,8 @@ class NullableFakeIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet&, std::shared_ptr<Config>, milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet&, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
+        load_context = op_context;
         ++loads;
         if (throw_on_load) {
             throw std::bad_alloc();
@@ -441,6 +443,18 @@ TEST_CASE("Nullable Index loads element validity from list metadata", "[nullable
     const auto exported = index.ExportValidity().value().value();
     REQUIRE(exported.logical_row_count == payload_count);
     REQUIRE(exported.packed_bits == std::vector<uint8_t>{static_cast<uint8_t>((1U << payload_count) - 1)});
+}
+
+TEST_CASE("Embedding list deserialization forwards the load context and cancellation", "[emblist][load_context]") {
+    auto index = CreateNullableTestIndex();
+    auto* backend = static_cast<NullableFakeIndexNode*>(index.Node());
+    backend->load_status = Status::cancelled;
+    milvus::OpContext context;
+    const Json list_config{{meta::METRIC_TYPE, metric::MAX_SIM_L2}};
+
+    REQUIRE(index.Deserialize(BinarySet{}, list_config, {}, &context) == Status::cancelled);
+    REQUIRE(backend->load_context == &context);
+    REQUIRE(backend->finalizes == 0);
 }
 
 TEST_CASE("Nullable element load preserves backend failure", "[nullable][api][emblist][element]") {

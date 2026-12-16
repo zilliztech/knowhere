@@ -131,8 +131,7 @@ class GpuCuvsCagraHybridIndexNode : public GpuCuvsCagraIndexNode<DataType> {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
-                milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override {
         const GpuCuvsCagraConfig& cagra_cfg = static_cast<const GpuCuvsCagraConfig&>(*cfg);
         if (cagra_cfg.adapt_for_cpu.value()) {
             adapt_for_cpu = true;

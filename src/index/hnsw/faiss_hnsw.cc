@@ -222,8 +222,7 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config,
-                milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext* op_context) override {
         auto binary = binset.GetByName(Type());
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Invalid binary set.";
@@ -2385,8 +2384,7 @@ class HNSWIndexNodeWithFallback : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config,
-                milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext* op_context) override {
         if (use_base_index) {
             return base_index->Deserialize(binset, config, op_context);
         } else {
@@ -2604,7 +2602,7 @@ class HNSWIndexNodeWithFallback : public IndexNode {
 
     Status
     DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
-                             milvus::OpContext* op_context = nullptr) override {
+                             milvus::OpContext* op_context) override {
         if (use_base_index) {
             return base_index->DeserializeEmbListIfNeed(binset, std::move(config), op_context);
         } else {
@@ -3153,7 +3151,7 @@ class BaseFaissRegularIndexHNSWPQNodeTemplate : public BaseFaissRegularIndexHNSW
 class BaseFaissRegularIndexHNSWRaBitQNode : public BaseFaissRegularIndexHNSWNode {
  public:
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         auto binary = binset.GetByName(Type());
         if (!binary) {
             return Status::invalid_binary_set;

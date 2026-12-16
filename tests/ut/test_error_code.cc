@@ -63,8 +63,7 @@ class ThrowingIndexNode : public knowhere::IndexNode {
     }
 
     knowhere::Status
-    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>,
-                milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>, milvus::OpContext* op_context) override {
         throw std::runtime_error("boom deserialize");
     }
 

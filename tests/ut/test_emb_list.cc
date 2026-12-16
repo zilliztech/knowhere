@@ -4319,8 +4319,7 @@ class CancelAtRerankIndexNode : public knowhere::IndexNode {
         return knowhere::Status::not_implemented;
     }
     knowhere::Status
-    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>,
-                milvus::OpContext* op_context = nullptr) override {
+    Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>, milvus::OpContext* op_context) override {
         return knowhere::Status::not_implemented;
     }
     knowhere::Status
