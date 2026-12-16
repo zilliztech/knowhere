@@ -175,11 +175,11 @@ class FlattenInvertedIndex : public CRTPInvertedIndex<FlattenInvertedIndex<DType
         res += raw_index_vals_.size() * sizeof(QType);
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-            res += this->meta_data_.row_sums_.size() * sizeof(float);
+            res += this->meta_data_.row_sums_.byte_size();
         }
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
-            res += this->meta_data_.max_score_per_dim_.size() * sizeof(float);
+            res += this->meta_data_.max_score_per_dim_byte_size();
         }
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
@@ -387,6 +387,7 @@ FlattenInvertedIndex<DType, QType>::build_raw_index(MemoryIOReader& reader, bool
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
         }
+        this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
     }
 
     LOG_KNOWHERE_INFO_ << "FlattenInvertedIndex[index_id=" << this->index_id_ << "] building progress: 100%";
@@ -516,7 +517,7 @@ FlattenInvertedIndex<DType, QType>::add_row_to_index(const SparseRow<DType>& row
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        this->meta_data_.row_sums_.push_back(row_sum);
+        this->meta_data_.row_sums_.push_back_raw(row_sum);
     }
 }
 
@@ -533,8 +534,8 @@ FlattenInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t row
 
     std::vector<float>* row_sums = nullptr;
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        this->meta_data_.row_sums_.resize(this->nr_rows_);
-        row_sums = &this->meta_data_.row_sums_;
+        this->meta_data_.row_sums_.resize_raw(this->nr_rows_);
+        row_sums = &this->meta_data_.row_sums_.mutable_raw_vector();
     }
 
     std::vector<uint32_t>* dataset_nnz_stats = nullptr;
@@ -595,10 +596,15 @@ FlattenInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t row
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
         });
+        this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
         build_block_max_data(false, "");
+    }
+
+    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+        this->meta_data_.row_sums_.compress_in_place();
     }
 
     return Status::success;
@@ -649,15 +655,25 @@ FlattenInvertedIndex<DType, QType>::serialize(MemoryIOWriter& writer) const {
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        section_headers[curr_section_idx].type = InvertedIndexSectionType::ROW_SUMS;
-        section_headers[curr_section_idx].size = sizeof(float) * this->nr_rows_;
+        if (this->meta_data_.row_sums_.is_compressed()) {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::ROW_SUMS_COMPRESSED;
+            section_headers[curr_section_idx].size = this->meta_data_.row_sums_.compressed_section_size();
+        } else {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::ROW_SUMS;
+            section_headers[curr_section_idx].size = sizeof(float) * this->nr_rows_;
+        }
         assign_section_offset(section_headers[curr_section_idx], used_offset);
         curr_section_idx++;
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
-        section_headers[curr_section_idx].type = InvertedIndexSectionType::MAX_SCORES_PER_DIM;
-        section_headers[curr_section_idx].size = sizeof(float) * this->nr_inner_dims_;
+        if (this->meta_data_.has_fp16_max_scores_per_dim()) {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16;
+            section_headers[curr_section_idx].size = sizeof(uint16_t) * this->nr_inner_dims_;
+        } else {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::MAX_SCORES_PER_DIM;
+            section_headers[curr_section_idx].size = sizeof(float) * this->nr_inner_dims_;
+        }
         assign_section_offset(section_headers[curr_section_idx], used_offset);
         curr_section_idx++;
     }
@@ -699,13 +715,21 @@ FlattenInvertedIndex<DType, QType>::serialize(MemoryIOWriter& writer) const {
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
         write_padding_until(writer, section_headers[curr_section_idx].offset);
-        writer.write(this->meta_data_.row_sums_.data(), sizeof(float), this->nr_rows_);
+        if (this->meta_data_.row_sums_.is_compressed()) {
+            this->meta_data_.row_sums_.write_compressed_section(writer);
+        } else {
+            writer.write(this->meta_data_.row_sums_.raw_float_view().data(), sizeof(float), this->nr_rows_);
+        }
         curr_section_idx++;
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
         write_padding_until(writer, section_headers[curr_section_idx].offset);
-        writer.write(this->meta_data_.max_score_per_dim_.data(), sizeof(float), this->nr_inner_dims_);
+        if (this->meta_data_.has_fp16_max_scores_per_dim()) {
+            writer.write(this->meta_data_.max_score_per_dim_fp16_.data(), sizeof(uint16_t), this->nr_inner_dims_);
+        } else {
+            writer.write(this->meta_data_.max_score_per_dim_.data(), sizeof(float), this->nr_inner_dims_);
+        }
         curr_section_idx++;
     }
 
@@ -793,9 +817,19 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     break;
                 }
                 case InvertedIndexSectionType::ROW_SUMS: {
-                    reader.seekg(section_header.offset);
-                    this->meta_data_.row_sums_.resize(this->nr_rows_);
-                    reader.read(this->meta_data_.row_sums_.data(), sizeof(float), this->nr_rows_);
+                    if (auto status = this->meta_data_.row_sums_.load_legacy_float_section(
+                            reader.data() + section_header.offset, section_header.size, this->nr_rows_);
+                        status != Status::success) {
+                        return status;
+                    }
+                    break;
+                }
+                case InvertedIndexSectionType::ROW_SUMS_COMPRESSED: {
+                    if (auto status = this->meta_data_.row_sums_.load_compressed_section(
+                            reader.data() + section_header.offset, section_header.size, this->nr_rows_);
+                        status != Status::success) {
+                        return status;
+                    }
                     break;
                 }
                 case InvertedIndexSectionType::MAX_SCORES_PER_DIM: {
@@ -809,6 +843,20 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     }
                     this->meta_data_.set_max_score_per_dim_view(
                         reinterpret_cast<float*>(reader.data() + reader.tellg()), this->nr_inner_dims_);
+                    reader.advance(static_cast<size_t>(max_score_bytes));
+                    break;
+                }
+                case InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16: {
+                    reader.seekg(section_header.offset);
+                    const auto max_score_bytes = static_cast<uint64_t>(this->nr_inner_dims_) * sizeof(uint16_t);
+                    if (section_header.size < max_score_bytes) {
+                        LOG_KNOWHERE_ERROR_ << "Sparse inverted index MAX_SCORES_PER_DIM_FP16 section is truncated, "
+                                               "section_size="
+                                            << section_header.size << ", expected_bytes=" << max_score_bytes;
+                        return Status::invalid_serialized_index_type;
+                    }
+                    this->meta_data_.set_max_score_per_dim_fp16_view(
+                        reinterpret_cast<const uint16_t*>(reader.data() + reader.tellg()), this->nr_inner_dims_);
                     reader.advance(static_cast<size_t>(max_score_bytes));
                     break;
                 }
