@@ -309,6 +309,17 @@ class InvertedIndex {
         return false;
     }
 
+    // Internal storage_id -> compact input row_id permutation, empty unless reordered.
+    [[nodiscard]] virtual std::span<const int32_t>
+    doc_order() const noexcept {
+        return {};
+    }
+
+    // When true, the outer IdMap already maps storage_id <-> public_id directly.
+    virtual void
+    set_external_id_mapped(bool /*mapped*/) noexcept {
+    }
+
     // Derived caches may bind search to the scorer used during their construction.
     virtual bool
     has_matching_h2_bounds(const IndexScorerConfig&) const noexcept {

@@ -109,6 +109,29 @@ class SparseInvertedIndexNode : public IndexNode {
           index_version_(version) {
     }
 
+    Status
+    FinalizeIdMap() override {
+        const auto order = index_ ? index_->doc_order() : std::span<const int32_t>{};
+        auto& id_map = this->GetIdMap();
+        if (!order.empty() && id_map.IsEnabled() && id_map.type() == IdMap::Type::SEALED) {
+            if (id_map.InCount() != index_->nr_rows()) {
+                return Status::invalid_args;
+            }
+            try {
+                id_map.FinalizeVectorIds(order.data(), order.size());
+            } catch (const std::exception& e) {
+                LOG_KNOWHERE_WARNING_ << "Failed to finalize reordered SINDI id map: " << e.what();
+                return Status::invalid_args;
+            }
+            index_->set_external_id_mapped(true);
+            return Status::success;
+        }
+        if (index_) {
+            index_->set_external_id_mapped(false);
+        }
+        return IndexNode::FinalizeIdMap();
+    }
+
     // Override Build() to preserve the existing index if a compact build fails.
     // The default Build() calls Train(), which replaces index_ before Add() can
     // validate the data, fit the LUT and pack postings. Build a separate candidate
