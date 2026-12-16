@@ -11,6 +11,7 @@
 
 #include <pthread.h>
 
+#include <atomic>
 #include <cerrno>
 #include <unordered_set>
 
@@ -185,6 +186,11 @@ struct OnDiskInvertedLists::OngoingPrefetch {
     // mutex for the list of tasks
     pthread_mutex_t mutex;
 
+    // Tracks whether `threads` holds spawned pthreads waiting to be joined,
+    // allowing lock-free fast exit when prefetching is disabled and idle
+    // while still draining active threads on `n <= 0` or dynamic disable.
+    std::atomic<bool> has_unjoined_threads{false};
+
     // pretext to avoid code below to be optimized out
     static int global_cs;
 
@@ -236,12 +242,19 @@ struct OnDiskInvertedLists::OngoingPrefetch {
                     list_ids.push_back(list_no);
                 }
             }
+            nt = std::min(nt, static_cast<int>(list_ids.size()));
+        }
+
+        if (nt > 0) {
+            has_unjoined_threads.store(true, std::memory_order_release);
             // prepare threads
             threads.resize(nt);
             for (Thread& th : threads) {
                 th.pf = this;
                 pthread_create(&th.pth, nullptr, prefetch_list, &th);
             }
+        } else {
+            has_unjoined_threads.store(false, std::memory_order_release);
         }
         pthread_mutex_unlock(&mutex);
     }
@@ -251,6 +264,7 @@ struct OnDiskInvertedLists::OngoingPrefetch {
         for (auto& th : threads) {
             pthread_join(th.pth, nullptr);
         }
+        has_unjoined_threads.store(false, std::memory_order_release);
         pthread_mutex_unlock(&mutex);
         pthread_mutex_destroy(&mutex);
         pthread_mutex_destroy(&list_ids_mutex);
@@ -260,7 +274,23 @@ struct OnDiskInvertedLists::OngoingPrefetch {
 int OnDiskInvertedLists::OngoingPrefetch::global_cs = 0;
 
 void OnDiskInvertedLists::prefetch_lists(const idx_t* list_nos, int n) const {
+    // Lock-free fast exit when background pthread prefetching is disabled
+    // (e.g. read-only mmap inverted lists in Knowhere) or when n <= 0,
+    // provided there are no previously spawned prefetch threads waiting to be
+    // drained/joined.
+    if (pf == nullptr) {
+        return;
+    }
+    if ((n <= 0 || prefetch_nthread <= 0) &&
+        !pf->has_unjoined_threads.load(std::memory_order_acquire)) {
+        return;
+    }
     pf->prefetch_lists(list_nos, n);
+}
+
+bool OnDiskInvertedLists::has_ongoing_prefetch_threads() const {
+    return pf != nullptr &&
+            pf->has_unjoined_threads.load(std::memory_order_acquire);
 }
 
 /**********************************************
@@ -753,6 +783,14 @@ void OnDiskInvertedListsIOHook::write(const ::faiss::InvertedLists* ils, IOWrite
         const {
     OnDiskInvertedLists* od = new OnDiskInvertedLists();
     od->read_only = io_flags & IO_FLAG_READ_ONLY;
+    if (od->read_only) {
+        // Disable OngoingPrefetch background pthread spawning on read-only mmap
+        // inverted lists: Knowhere already parallelizes across queries via
+        // search_pool_, and spawning/joining up to 32 raw pthreads per query
+        // under a per-index mutex causes severe lock contention and thread
+        // creation storms under high nq.
+        od->prefetch_nthread = 0;
+    }
     READ1(od->nlist);
     READ1(od->code_size);
     // this is a POD object
@@ -810,6 +848,13 @@ void OnDiskInvertedListsIOHook::write(const ::faiss::InvertedLists* ils, IOWrite
     ails->nlist = nlist;
     ails->code_size = code_size;
     ails->read_only = true;
+    // Disable OngoingPrefetch background pthread spawning for read-only
+    // IO_FLAG_MMAP inverted lists. Knowhere executes concurrent single-query
+    // search(1, ...) and iterator next_batch() tasks on search_pool_; leaving
+    // prefetch_nthread=32 serializes all workers on OngoingPrefetch::mutex and
+    // spawns/joins up to 32 OS threads per query (plus LockLevels mutex/condvar
+    // operations per probed list).
+    ails->prefetch_nthread = 0;
     ails->with_norm = io_flags & IO_FLAG_WITH_NORM;
     ails->lists.resize(nlist);
 
