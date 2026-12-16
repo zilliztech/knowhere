@@ -48,6 +48,10 @@ jobs:
         uses: ./.github/actions/cache-restore
         with:
           os: ubuntu-22.04
+          # Self-hosted runner: bucket isolates it from GitHub-hosted caches;
+          # compiler token is a stable placeholder for this machine's toolchain.
+          compiler: selfhosted
+          config: selfhosted-ut-asan
       - name: Build
         run: |
           make WITH_UT=True WITH_ASAN=True
@@ -56,6 +60,8 @@ jobs:
         uses: ./.github/actions/cache-save
         with:
           os: ubuntu-22.04
+          compiler: selfhosted
+          config: selfhosted-ut-asan
 
   ut-macos:
     name: ut on ${{ matrix.os }}
@@ -77,6 +83,8 @@ jobs:
         uses: ./.github/actions/cache-restore
         with:
           os: ${{ matrix.os }}
+          compiler: clang
+          config: clang-ut
       - name: Build
         run: |
           # CMake 4.x (Homebrew) removed compat with cmake_minimum_required < 3.5;
@@ -90,6 +98,8 @@ jobs:
         uses: ./.github/actions/cache-save
         with:
           os: ${{ matrix.os }}
+          compiler: clang
+          config: clang-ut
 
   swig-build:
     name: python3 wheel
@@ -122,6 +132,9 @@ jobs:
         uses: ./.github/actions/cache-restore
         with:
           os: ubuntu-22.04
+          # gcc-12 installed and pinned via update-alternatives + conan detect.
+          compiler: gcc12
+          config: gcc12
       - name: Build
         run: |
           make
@@ -129,6 +142,8 @@ jobs:
         uses: ./.github/actions/cache-save
         with:
           os: ubuntu-22.04
+          compiler: gcc12
+          config: gcc12
       - name: Build Portable Wheel
         run: |
           cd python && ./build_portable_wheel.sh
