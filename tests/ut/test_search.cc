@@ -22,7 +22,6 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
-#include "faiss/IndexIVFFlat.h"
 #include "faiss/IndexIVFPQFastScan.h"
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
 #include "faiss/cppcontrib/knowhere/IndexIVFPQFastScan.h"
@@ -31,10 +30,9 @@
 #include <unistd.h>
 
 #include "faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h"
-#include "faiss/invlists/OnDiskInvertedLists.h"
+#include "faiss/impl/io.h"
 #endif
 #include "faiss/cppcontrib/knowhere/utils/binary_distances.h"
-#include "faiss/index_io.h"
 #include "faiss/invlists/InvertedLists.h"
 #include "hnswlib/hnswalg.h"
 #include "knowhere/bitsetview.h"
@@ -1620,9 +1618,11 @@ TEST_CASE("Test Mmap IVF OnDiskInvertedLists Disables Background Prefetch", "[iv
             REQUIRE(ondisk != nullptr);
             REQUIRE(ondisk->read_only);
             REQUIRE(ondisk->prefetch_nthread == 0);
+            REQUIRE_FALSE(ondisk->has_ongoing_prefetch_threads());
 
             const faiss::idx_t list_no = 0;
             ondisk->prefetch_lists(&list_no, 1);
+            REQUIRE_FALSE(ondisk->has_ongoing_prefetch_threads());
         }
 
         auto mem_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(
@@ -1681,38 +1681,92 @@ TEST_CASE("Test Mmap IVF OnDiskInvertedLists Disables Background Prefetch", "[iv
         auto act_range = mmap_idx.value().RangeSearch(query_ds, range_cfg, nullptr);
         REQUIRE(exp_range.has_value());
         REQUIRE(act_range.has_value());
-        for (int64_t q = 0; q <= nq; ++q) {
-            REQUIRE(act_range.value()->GetLims()[q] == exp_range.value()->GetLims()[q]);
+        const auto* exp_lims = exp_range.value()->GetLims();
+        const auto* act_lims = act_range.value()->GetLims();
+        const auto* exp_r_ids = exp_range.value()->GetIds();
+        const auto* act_r_ids = act_range.value()->GetIds();
+        const auto* exp_r_dis = exp_range.value()->GetDistance();
+        const auto* act_r_dis = act_range.value()->GetDistance();
+        for (int64_t q = 0; q < nq; ++q) {
+            REQUIRE(act_lims[q] == exp_lims[q]);
+            REQUIRE(act_lims[q + 1] == exp_lims[q + 1]);
+            const size_t slice_len = exp_lims[q + 1] - exp_lims[q];
+            std::vector<std::pair<int64_t, float>> exp_slice(slice_len);
+            std::vector<std::pair<int64_t, float>> act_slice(slice_len);
+            for (size_t j = 0; j < slice_len; ++j) {
+                exp_slice[j] = {exp_r_ids[exp_lims[q] + j], exp_r_dis[exp_lims[q] + j]};
+                act_slice[j] = {act_r_ids[act_lims[q] + j], act_r_dis[act_lims[q] + j]};
+            }
+            std::sort(exp_slice.begin(), exp_slice.end());
+            std::sort(act_slice.begin(), act_slice.end());
+            for (size_t j = 0; j < slice_len; ++j) {
+                REQUIRE(act_slice[j].first == exp_slice[j].first);
+                REQUIRE(act_slice[j].second == Catch::Approx(exp_slice[j].second).margin(1e-5f));
+            }
         }
     }
 
-    SECTION("baseline faiss OnDiskInvertedLists sets prefetch_nthread=0 under IO_FLAG_MMAP") {
-        const int64_t nb = 320;
-        const int64_t dim = 16;
-        const int64_t nlist = 8;
-        const std::string vanilla_path = base_path + ".vanilla.idx";
-        TempFileGuard vanilla_guard{vanilla_path};
+    SECTION("cppcontrib ilod deserialization flags and prefetch thread draining") {
+        const size_t nlist = 4;
+        const size_t code_size = 16;
+        const std::string ondisk_data_path = base_path + ".ondisk";
+        TempFileGuard ondisk_guard{ondisk_data_path};
+
+        faiss::VectorIOWriter writer;
         {
-            auto train_ds = GenDataSet(nb, dim);
-            faiss::IndexFlatL2 quantizer(dim);
-            faiss::IndexIVFFlat vanilla_ivf(&quantizer, dim, nlist);
-            const auto* xb = static_cast<const float*>(train_ds->GetTensor());
-            vanilla_ivf.train(nb, xb);
-            vanilla_ivf.add(nb, xb);
-            faiss::write_index(&vanilla_ivf, vanilla_path.c_str());
+            faiss::cppcontrib::knowhere::OnDiskInvertedLists od_src(nlist, code_size, ondisk_data_path.c_str());
+            const faiss::idx_t entry_id = 42;
+            std::vector<uint8_t> code(code_size, 7);
+            od_src.add_entries(0, 1, &entry_id, code.data());
+            faiss::cppcontrib::knowhere::write_InvertedLists(&od_src, &writer);
         }
 
-        std::unique_ptr<faiss::Index> raw_idx(faiss::read_index(vanilla_path.c_str(), faiss::IO_FLAG_MMAP));
-        REQUIRE(raw_idx != nullptr);
-        auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw_idx.get());
-        REQUIRE(ivf != nullptr);
-        auto* ondisk = dynamic_cast<faiss::OnDiskInvertedLists*>(ivf->invlists);
-        REQUIRE(ondisk != nullptr);
-        REQUIRE(ondisk->read_only);
-        REQUIRE(ondisk->prefetch_nthread == 0);
+        // 1. "ilod" deserialized WITH IO_FLAG_READ_ONLY sets prefetch_nthread = 0
+        {
+            faiss::VectorIOReader reader_ro;
+            reader_ro.data = writer.data;
+            std::unique_ptr<faiss::InvertedLists> il_ro(faiss::cppcontrib::knowhere::read_InvertedLists(
+                &reader_ro, faiss::cppcontrib::knowhere::IO_FLAG_READ_ONLY));
+            auto* od_ro = dynamic_cast<faiss::cppcontrib::knowhere::OnDiskInvertedLists*>(il_ro.get());
+            REQUIRE(od_ro != nullptr);
+            REQUIRE(od_ro->read_only);
+            REQUIRE(od_ro->prefetch_nthread == 0);
+            const faiss::idx_t list_no = 0;
+            od_ro->prefetch_lists(&list_no, 1);
+            REQUIRE_FALSE(od_ro->has_ongoing_prefetch_threads());
+        }
 
-        const faiss::idx_t list_no = 0;
-        ondisk->prefetch_lists(&list_no, 1);
+        // 2. "ilod" deserialized WITHOUT IO_FLAG_READ_ONLY retains prefetch_nthread = 32
+        //    and drains spawned workers on n == 0 as well as dynamic prefetch_nthread = 0.
+        {
+            faiss::VectorIOReader reader_rw;
+            reader_rw.data = writer.data;
+            std::unique_ptr<faiss::InvertedLists> il_rw(faiss::cppcontrib::knowhere::read_InvertedLists(&reader_rw, 0));
+            auto* od_rw = dynamic_cast<faiss::cppcontrib::knowhere::OnDiskInvertedLists*>(il_rw.get());
+            REQUIRE(od_rw != nullptr);
+            REQUIRE_FALSE(od_rw->read_only);
+            REQUIRE(od_rw->prefetch_nthread == 32);
+            REQUIRE_FALSE(od_rw->has_ongoing_prefetch_threads());
+
+            const faiss::idx_t list_no = 0;
+            od_rw->prefetch_lists(&list_no, 1);
+            REQUIRE(od_rw->has_ongoing_prefetch_threads());
+
+            // Calling prefetch_lists(..., 0) must drain and join active background workers.
+            od_rw->prefetch_lists(nullptr, 0);
+            REQUIRE_FALSE(od_rw->has_ongoing_prefetch_threads());
+
+            // Dynamically setting prefetch_nthread = 0 after an active batch must also drain workers.
+            od_rw->prefetch_lists(&list_no, 1);
+            REQUIRE(od_rw->has_ongoing_prefetch_threads());
+            od_rw->prefetch_nthread = 0;
+            od_rw->prefetch_lists(&list_no, 1);
+            REQUIRE_FALSE(od_rw->has_ongoing_prefetch_threads());
+
+            // Subsequent calls take the lock-free fast exit without spawning threads.
+            od_rw->prefetch_lists(&list_no, 1);
+            REQUIRE_FALSE(od_rw->has_ongoing_prefetch_threads());
+        }
     }
 }
 #endif

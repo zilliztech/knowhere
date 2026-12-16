@@ -133,6 +133,9 @@ struct OnDiskInvertedLists : ::faiss::InvertedLists, NormInvertedLists {
 
     void prefetch_lists(const idx_t* list_nos, int nlist) const override;
 
+    /// Returns true if OngoingPrefetch currently holds unjoined worker threads.
+    bool has_ongoing_prefetch_threads() const;
+
     ~OnDiskInvertedLists() override;
 
     // private
