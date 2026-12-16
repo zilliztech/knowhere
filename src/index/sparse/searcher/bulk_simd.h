@@ -82,8 +82,9 @@ AccumulateIPBulk(Cursor& cursor, float query_weight, uint32_t window_min, uint32
     }
 }
 
+template <typename BM25Ctx>
 inline void
-ScoreBM25Bulk(const uint32_t* ids, float* values, size_t count, float query_weight, const BM25ScoringContext& scorer) {
+ScoreBM25Bulk(const uint32_t* ids, float* values, size_t count, float query_weight, const BM25Ctx& scorer) {
     size_t i = 0;
 #if (defined(__aarch64__) && defined(__ARM_NEON)) || (defined(__x86_64__) && defined(__SSE__))
     for (; i + 4 <= count; i += 4) {
@@ -110,10 +111,10 @@ ScoreBM25Bulk(const uint32_t* ids, float* values, size_t count, float query_weig
     }
 }
 
-template <PostingFilterMode FilterMode, typename Cursor>
+template <PostingFilterMode FilterMode, typename Cursor, typename BM25Ctx>
 inline void
-AccumulateBM25Bulk(Cursor& cursor, float query_weight, const BM25ScoringContext& scorer, uint32_t window_min,
-                   uint32_t window_max, float* window_scores, uint64_t* window_matches) {
+AccumulateBM25BulkImpl(Cursor& cursor, float query_weight, const BM25Ctx& scorer, uint32_t window_min,
+                       uint32_t window_max, float* window_scores, uint64_t* window_matches) {
     const auto accumulate = [&](uint32_t id, float tf) {
         const uint32_t offset = id - window_min;
         const float doc_norm = scorer.doc_norm(id);
@@ -155,6 +156,16 @@ AccumulateBM25Bulk(Cursor& cursor, float query_weight, const BM25ScoringContext&
             NextPosting<FilterMode>(cursor);
         }
     }
+}
+
+template <PostingFilterMode FilterMode, typename Cursor>
+inline void
+AccumulateBM25Bulk(Cursor& cursor, float query_weight, const BM25ScoringContext& scorer, uint32_t window_min,
+                   uint32_t window_max, float* window_scores, uint64_t* window_matches) {
+    scorer.dispatch([&](const auto& fast_scorer) {
+        AccumulateBM25BulkImpl<FilterMode>(cursor, query_weight, fast_scorer, window_min, window_max, window_scores,
+                                           window_matches);
+    });
 }
 
 // Screen a dense, 64-document score tile before candidate completion. Keep the
