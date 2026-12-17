@@ -143,6 +143,26 @@ FinalizeNullableLoad(IndexNode* node, const LoadOptions& input, const std::strin
     return node->FinalizeIdMap();
 }
 
+template <typename Load>
+Status
+LoadWithValidity(IndexNode* node, const LoadOptions& options, const std::string& metric_type, Load&& load) {
+    // ConfigureMmap is one-shot. Discard the entire map initialized by this attempt on
+    // failure, including errors from the backend or the deferred element mapping.
+    const bool initializes_map = options.validity.has_value() && !node->GetIdMap().IsEnabled();
+    auto rollback = folly::makeGuard([&] {
+        if (initializes_map) {
+            node->GetIdMap() = IdMap{};
+        }
+    });
+    if (!NeedsElementValidity(options, metric_type)) {
+        RETURN_IF_ERROR(PrepareNullableLoad(node, options));
+    }
+    RETURN_IF_ERROR(load());
+    RETURN_IF_ERROR(FinalizeNullableLoad(node, options, metric_type));
+    rollback.dismiss();
+    return Status::success;
+}
+
 Status
 PrepareBuildMapping(IndexNode* node, const DataSetPtr& dataset, const BuildOptions& options) {
     if (dataset != nullptr && dataset->HasIdMapData()) {
@@ -795,17 +815,12 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        if (!NeedsElementValidity(options, metric_type)) {
-            RETURN_IF_ERROR(PrepareNullableLoad(node, options));
-        }
-
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index", 2);
 #endif
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), op_context);
-        if (res == Status::success) {
-            res = FinalizeNullableLoad(node, options, metric_type);
-        }
+        res = LoadWithValidity(node, options, metric_type, [&] {
+            return this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), op_context);
+        });
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         auto time = rc.ElapseFromBegin("done");
         time *= 0.001;  // convert to ms
@@ -837,17 +852,12 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
         }
 
         const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
-        if (!NeedsElementValidity(options, metric_type)) {
-            RETURN_IF_ERROR(PrepareNullableLoad(node, options));
-        }
-
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index from file", 2);
 #endif
-        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg), op_context);
-        if (res == Status::success) {
-            res = FinalizeNullableLoad(node, options, metric_type);
-        }
+        res = LoadWithValidity(node, options, metric_type, [&] {
+            return this->node->DeserializeFromFileIfNeed(filename, std::move(cfg), op_context);
+        });
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         auto time = rc.ElapseFromBegin("done");
         time *= 0.001;  // convert to ms

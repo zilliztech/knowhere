@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -402,6 +403,7 @@ TEST_CASE("Nullable Index load preserves backend errors and finalization order",
     SECTION("backend allocation exceptions retain the status mapping") {
         fake_node->throw_on_load = true;
         REQUIRE(index.Deserialize(BinarySet{}, {}, input) == Status::malloc_error);
+        REQUIRE_FALSE(fake_node->GetIdMap().IsEnabled());
         REQUIRE(fake_node->loads == 1);
         REQUIRE(fake_node->finalizes == 0);
     }
@@ -423,6 +425,39 @@ TEST_CASE("Nullable Index load preserves backend errors and finalization order",
         REQUIRE(fake_node->loads == 0);
         REQUIRE(fake_node->finalizes == 0);
     }
+}
+
+TEST_CASE("Failed nullable loads release mmap configuration for retry", "[nullable][api][mmap][load_context]") {
+    const bool from_file = GENERATE(false, true);
+    auto index = CreateNullableTestIndex();
+    auto* backend = static_cast<NullableFakeIndexNode*>(index.Node());
+    backend->payload_count = 2;
+    const uint8_t bits = 5;
+    LoadOptions input{
+        .validity = ValidityView{&bits, 1, 3},
+        .mmap = {
+            .search_ids = true, .retrieval_ids = true, .directory = std::filesystem::temp_directory_path().string()}};
+    const auto load = [&] {
+        return from_file ? index.DeserializeFromFile("unused", config, input)
+                         : index.Deserialize(BinarySet{}, config, input);
+    };
+
+    SECTION("backend cancelled") {
+        backend->load_status = Status::cancelled;
+        REQUIRE(load() == Status::cancelled);
+        backend->load_status = Status::success;
+    }
+    SECTION("finalization failed") {
+        input.embedding_list = GENERATE(false, true);
+        backend->finalize_status = Status::invalid_args;
+        REQUIRE(load() == Status::invalid_args);
+        backend->finalize_status = Status::success;
+    }
+    REQUIRE_FALSE(backend->GetIdMap().IsEnabled());
+    REQUIRE(load() == Status::success);
+    REQUIRE(index.LogicalCount().value() == (input.embedding_list ? 2 : 3));
+    REQUIRE(index.ValidCount().value() == 2);
+    REQUIRE(backend->MapOutToIn(input.embedding_list ? 1 : 2) == 1);
 }
 
 TEST_CASE("Nullable Index loads element validity from list metadata", "[nullable][api][emblist][element]") {
