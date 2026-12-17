@@ -179,6 +179,9 @@ public:
     
     bool _reorder_data_exists = false;
     
+    // Size accounting must not take a reader slot from a concurrent search.
+    uint64_t _aisaq_slot_count = 0;
+    uint64_t _aisaq_reader_context_size = 0;
     ConcurrentQueue<AisaqThreadData <T>> aisaq_thread_data;
     std::string index_prefix;
 };

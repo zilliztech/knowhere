@@ -20,6 +20,8 @@
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
 #include "diskann/diskann_gpu.h"
+#include "diskann/linux_aligned_file_reader.h"
+#include "diskann/pq_flash_index.h"
 #include "diskann/utils.h"
 #include "filemanager/FileManager.h"
 #include "filemanager/impl/LocalFileManager.h"
@@ -82,6 +84,53 @@ constexpr float kL2RangeAp = 0.9;
 constexpr float kIpRangeAp = 0.9;
 constexpr float kCosineRangeAp = 0.9;
 }  // namespace
+TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {
+    constexpr auto sector = diskann::defaults::SECTOR_LEN;
+    char* buffer = nullptr;
+    {
+        diskann::ScratchGuard<float> first(128, sector);
+        auto& scratch = first.scratch;
+        buffer = scratch.sector_scratch;
+        scratch.sector_idx = 1;
+        scratch.visited.insert(42);
+        // A following 121-dimensional query will not write the last seven lanes.
+        scratch.aligned_query_T[127] = 1;
+        scratch.aligned_query_float[127] = 2;
+        scratch.coord_scratch[127] = 3;
+        {
+            diskann::ScratchGuard<float> nested(256, 2 * sector);
+            REQUIRE(nested.scratch.sector_scratch != buffer);
+        }
+        bool isolated = false;
+        std::thread other([&] {
+            diskann::ScratchGuard<float> guard(128, sector);
+            isolated = guard.scratch.sector_scratch != buffer && guard.scratch.visited.empty();
+        });
+        other.join();
+        REQUIRE(isolated);
+        REQUIRE(scratch.visited.count(42) == 1);
+        REQUIRE(scratch.aligned_query_T[127] == 1);
+    }
+    {
+        diskann::ScratchGuard<float> next(128, sector);
+        REQUIRE(next.scratch.sector_scratch == buffer);
+        REQUIRE(next.scratch.sector_idx == 0);
+        REQUIRE(next.scratch.visited.empty());
+        REQUIRE(next.scratch.aligned_query_T[127] == 0);
+        REQUIRE(next.scratch.aligned_query_float[127] == 0);
+        REQUIRE(next.scratch.coord_scratch[127] == 0);
+    }
+    {
+        diskann::ScratchGuard<float> larger(256, 2 * sector);
+        REQUIRE(larger.scratch.aligned_query_T[255] == 0);
+        REQUIRE(reinterpret_cast<uintptr_t>(larger.scratch.sector_scratch) % sector == 0);
+        buffer = larger.scratch.sector_scratch;
+        buffer[2 * sector * diskann::defaults::MAX_N_SECTOR_READS - 1] = 1;
+    }
+    diskann::ScratchGuard<float> smaller(64, sector);
+    REQUIRE(smaller.scratch.sector_scratch == buffer);
+}
+
 TEST_CASE("Valid diskann build params test", "[diskann]") {
     int rows_num = 1000000;
     auto version = GenTestVersionList();
@@ -458,6 +507,29 @@ TEST_CASE("Test DiskANN CalcDistByIDs with all vectors cached", "[diskann]") {
     auto result = loaded_diskann.Node()->CalcDistByIDs(query_ds, knowhere::BitsetView(), &cached_id, 1, true);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDistance()[0] == Catch::Approx(1.0f).margin(0.001f));
+
+    // The same on-disk index must have the same footprint for different worker counts.
+    {
+        using Index = diskann::PQFlashIndex<knowhere::fp16>;
+        Index one(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::COSINE);
+        Index many(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::COSINE);
+        REQUIRE(one.load(1, kCOSINEIndexPrefix.c_str()) == 0);
+        REQUIRE(many.load(8, kCOSINEIndexPrefix.c_str()) == 0);
+        REQUIRE(one.cal_size() == many.cal_size());
+
+        // Early return on a fully filtered search must leave the worker reusable.
+        auto mask = GenerateBitsetWithFirstTbitsSet(kNumRows, kNumRows);
+        int64_t id = 0;
+        float distance = 0;
+        one.cached_beam_search(base_ptr, 1, 32, &id, &distance, 4, false, nullptr, nullptr,
+                               knowhere::BitsetView(mask.data(), kNumRows));
+        REQUIRE(id == -1);
+        one.cached_beam_search(base_ptr, 1, 32, &id, &distance, 4);
+        REQUIRE(id >= 0);
+        const auto expected = id;
+        many.cached_beam_search(base_ptr, 1, 32, &id, &distance, 4);
+        REQUIRE(id == expected);
+    }
 
     fs::remove_all(kDir);
 }
