@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "diskann/pq_navigation.h"
+#include <cstdlib>
 #include "diskann/aux_utils.h"
 #include "diskann/defaults.h"
 #include "diskann/exceptions.h"
@@ -188,26 +189,29 @@ namespace diskann {
         *this, aligned_dimension, batch_capacity);
   }
 
-  PQNavigationDistanceComputer::PQNavigationDistanceComputer(
-      const PQNavigationStore& model, uint64_t aligned_dimension,
-      uint64_t batch_capacity)
-      : model_(model) {
-    alloc_aligned(
-        reinterpret_cast<void**>(&gathered_codes_),
-        ROUND_UP(batch_capacity * aligned_dimension * sizeof(uint8_t), 256),
-        256);
-    try {
-      alloc_aligned(reinterpret_cast<void**>(&lookup_table_),
-                    256 * aligned_dimension * sizeof(float), 256);
-    } catch (...) {
-      aligned_free(gathered_codes_);
-      throw;
-    }
+  std::unique_ptr<NavigationDistanceComputer>
+  PQNavigationStore::CreateSearchDistanceComputer(
+      uint64_t aligned_dimension, NavigationScratch& scratch) const {
+    return std::make_unique<PQNavigationDistanceComputer>(
+        *this, aligned_dimension, defaults::MAX_GRAPH_DEGREE, &scratch);
   }
 
-  PQNavigationDistanceComputer::~PQNavigationDistanceComputer() {
-    aligned_free(gathered_codes_);
-    aligned_free(lookup_table_);
+  PQNavigationDistanceComputer::PQNavigationDistanceComputer(
+      const PQNavigationStore& model, uint64_t aligned_dimension,
+      uint64_t batch_capacity, NavigationScratch* scratch)
+      : model_(model) {
+    auto& storage = scratch ? *scratch : owned_scratch_;
+    const size_t codes_bytes = ROUND_UP(batch_capacity * aligned_dimension, 256);
+    const size_t bytes = codes_bytes + 256 * aligned_dimension * sizeof(float);
+    if (storage.capacity < bytes) {
+      auto* next = std::aligned_alloc(256, bytes);
+      if (!next)
+        throw std::bad_alloc();
+      storage.buffer.reset(next);
+      storage.capacity = bytes;
+    }
+    gathered_codes_ = static_cast<uint8_t*>(storage.buffer.get());
+    lookup_table_ = reinterpret_cast<float*>(gathered_codes_ + codes_bytes);
   }
 
   void PQNavigationDistanceComputer::set_query(const float* query) {

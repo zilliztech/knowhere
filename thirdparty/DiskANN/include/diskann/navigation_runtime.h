@@ -71,6 +71,13 @@ namespace diskann {
     size_t       training_count;
   };
 
+  // Only untyped storage can outlive an index. Each search binds its own
+  // distance computer to the current store for the duration of the borrow.
+  struct NavigationScratch {
+    std::unique_ptr<void, decltype(&aligned_free)> buffer{nullptr, aligned_free};
+    size_t capacity = 0;
+  };
+
   class NavigationStore {
    public:
     virtual ~NavigationStore() = default;
@@ -93,10 +100,15 @@ namespace diskann {
     virtual uint64_t Dimension() const = 0;
     virtual size_t   MemorySize() const = 0;
     virtual size_t   QueryMemorySize(uint64_t aligned_dimension) const = 0;
-    // The existing thread slot owns this computer and borrows it per batch.
+    // Standalone computers own their buffers, including during index builds.
     virtual std::unique_ptr<NavigationDistanceComputer> CreateDistanceComputer(
         uint64_t aligned_dimension,
         uint64_t batch_capacity = defaults::MAX_GRAPH_DEGREE) const = 0;
+    virtual std::unique_ptr<NavigationDistanceComputer>
+    CreateSearchDistanceComputer(uint64_t aligned_dimension,
+                                 NavigationScratch&) const {
+      return CreateDistanceComputer(aligned_dimension);
+    }
   };
   // Select a navigation implementation; unsupported codec names are rejected.
   std::unique_ptr<NavigationStore> CreateNavigationStore(

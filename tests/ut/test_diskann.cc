@@ -27,6 +27,7 @@
 #include "diskann/linux_aligned_file_reader.h"
 #include "diskann/partition_and_pq.h"
 #include "diskann/pq_navigation.h"
+#include "diskann/rabitq_navigation.h"
 #include "diskann/ssd_graph_index.h"
 #include "diskann/utils.h"
 #include "filemanager/FileManager.h"
@@ -169,6 +170,55 @@ TEST_CASE("DiskANN native graph degree respects the backend limit", "[diskann][n
     // The shared SSD configuration retains its own limits for other backends.
     knowhere::DiskANNSSDConfig shared;
     REQUIRE(knowhere::Config::Load(shared, request, knowhere::PARAM_TYPE::TRAIN) == knowhere::Status::success);
+}
+
+TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {
+    constexpr auto sector = diskann::defaults::SECTOR_LEN;
+    char* buffer = nullptr;
+    {
+        diskann::ScratchGuard<float> first(128, sector);
+        auto& scratch = first.scratch;
+        buffer = scratch.sector_scratch;
+        scratch.sector_idx = 1;
+        scratch.visited.insert(42);
+        // A following 121-dimensional query will not write the last seven lanes.
+        scratch.aligned_query_T[127] = 1;
+        scratch.aligned_query_float[127] = 2;
+        scratch.coord_scratch[127] = 3;
+        {
+            diskann::ScratchGuard<float> nested(256, 2 * sector);
+            REQUIRE(nested.scratch.sector_scratch != buffer);
+        }
+        bool isolated = false;
+        std::thread other([&] {
+            diskann::ScratchGuard<float> guard(128, sector);
+            isolated = guard.scratch.sector_scratch != buffer && guard.scratch.visited.empty();
+        });
+        other.join();
+        REQUIRE(isolated);
+        REQUIRE(scratch.visited.count(42) == 1);
+        REQUIRE(scratch.aligned_query_T[127] == 1);
+    }
+    {
+        diskann::ScratchGuard<float> next(128, sector);
+        REQUIRE(next.scratch.sector_scratch == buffer);
+        REQUIRE(next.scratch.sector_idx == 0);
+        REQUIRE(next.scratch.visited.empty());
+        REQUIRE(next.scratch.aligned_query_T[127] == 0);
+        REQUIRE(next.scratch.aligned_query_float[127] == 0);
+        REQUIRE(next.scratch.coord_scratch[127] == 0);
+        next.scratch.visited.reserve(100000);
+    }
+    {
+        diskann::ScratchGuard<float> larger(256, 2 * sector);
+        REQUIRE(larger.scratch.visited.bucket_count() < 100000);
+        REQUIRE(larger.scratch.aligned_query_T[255] == 0);
+        REQUIRE(reinterpret_cast<uintptr_t>(larger.scratch.sector_scratch) % sector == 0);
+        buffer = larger.scratch.sector_scratch;
+        buffer[2 * sector * diskann::defaults::MAX_N_SECTOR_READS - 1] = 1;
+    }
+    diskann::ScratchGuard<float> smaller(64, sector);
+    REQUIRE(smaller.scratch.sector_scratch == buffer);
 }
 
 TEST_CASE("Valid diskann build params test", "[diskann]") {
@@ -508,9 +558,7 @@ base_search() {
                 }
             }
 
-            // A fully filtered search returns before doing any I/O. Verify that
-            // the early return still restores the scratch slot to thread_data;
-            // cal_size() includes the number of currently available slots.
+            // A fully filtered search returns before doing any I/O and leaves the index size unchanged.
             auto fully_filtered_query = knowhere::ConvertToDataTypeIfNeeded<DataType>(GenDataSet(1, kDim, 43));
             auto fully_filtered_data = GenerateBitsetWithFirstTbitsSet(kNumRows, kNumRows);
             knowhere::BitsetView fully_filtered_bitset(fully_filtered_data.data(), kNumRows);
@@ -2460,6 +2508,101 @@ TEST_CASE("DiskANN navigation codec selection", "[diskann][navigation]") {
         REQUIRE(manager->loaded.empty());
     }
 }
+TEST_CASE("DiskANN shares scratch across indexes and binds the current navigation model", "[diskann][scratch]") {
+    NativePQFixture fixture("worker_scratch");
+    const auto prefix = (fixture.path / "index").string();
+    using Index = diskann::SSDGraphIndex<float>;
+    auto load = [&](const std::string& codec, uint32_t workers) {
+        auto model = diskann::CreateNavigationStore(codec);
+        REQUIRE(model->Load(prefix) == 0);
+        auto index = std::make_unique<Index>(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2);
+        REQUIRE(index->load(workers, prefix.c_str(), std::move(model)) == 0);
+        return index;
+    };
+    auto pq = load("PQ", 1);
+    auto many = load("PQ", 8);
+    REQUIRE(pq->cal_size() == many->cal_size());
+
+    size_t nq, dim;
+    std::unique_ptr<float[]> queries;
+    diskann::load_bin<float>((fixture.path / "queries.bin").string(), queries, nq, dim);
+    auto writer = diskann::CreateNavigationStore("RABITQ");
+    REQUIRE(writer->Build({prefix, (fixture.path / "base.bin").string(), knowhere::DataFormatEnum::fp32,
+                           diskann::Metric::L2, pq->get_num_points(), dim, nullptr, 0}) == 0);
+    auto rabitq = load("RABITQ", 1);
+
+    // Run synchronously on the same worker, including after unloading the previous model.
+    auto search = [&](Index& index) {
+        std::vector<int64_t> ids(8, -1);
+        std::vector<float> scores(8);
+        auto setup = [&](diskann::NavigationDistanceComputer& computer) {
+            if (&index == rabitq.get()) {
+                diskann::RaBitQNavigationStore::ConfigureQuery(computer, 4);
+            } else {
+                REQUIRE(dynamic_cast<diskann::PQNavigationDistanceComputer*>(&computer) != nullptr);
+            }
+        };
+        index.cached_beam_search(queries.get(), 8, 64, ids.data(), scores.data(), 4, false, nullptr, nullptr, nullptr,
+                                 -1, setup);
+        REQUIRE(ids.front() >= 0);
+        return std::make_pair(ids, scores);
+    };
+    const auto expected = search(*pq);
+    auto pq_buffer = [&] {
+        diskann::ScratchGuard<float> guard(ROUND_UP(dim, 8), diskann::defaults::SECTOR_LEN);
+        return guard.scratch.navigation.buffer.get();
+    };
+    auto* buffer = pq_buffer();
+    REQUIRE(buffer != nullptr);
+    pq.reset();
+    search(*rabitq);
+    rabitq.reset();
+    REQUIRE(search(*many) == expected);
+    REQUIRE(pq_buffer() == buffer);
+}
+
+TEST_CASE("DiskANN rejects short reads before reusing query scratch", "[diskann][scratch]") {
+    struct CountingReader : LinuxAlignedFileReader {
+        io_context_t
+        get_ctx() override {
+            ++borrowed;
+            return LinuxAlignedFileReader::get_ctx();
+        }
+        void
+        put_ctx(io_context_t ctx) override {
+            --borrowed;
+            LinuxAlignedFileReader::put_ctx(ctx);
+        }
+        int borrowed = 0;
+    };
+    NativePQFixture fixture("scratch_short_read");
+    const auto prefix = (fixture.path / "index").string();
+    auto reader = std::make_shared<CountingReader>();
+    diskann::SSDGraphIndex<float> index(reader);
+    auto pq = diskann::CreateNavigationStore("PQ");
+    REQUIRE(pq->Load(prefix) == 0);
+    REQUIRE(index.load(1, prefix.c_str(), std::move(pq)) == 0);
+    const auto rows = index.get_num_points();
+    std::vector<uint8_t> mask((rows + 7) / 8, 0xff);
+    knowhere::BitsetView all(mask.data(), rows, rows);
+    std::vector<float> query(index.get_data_dim(), 1.0f);
+    int64_t id = 0;
+    float score;
+    index.cached_beam_search(query.data(), 1, 64, &id, &score, 4, false, nullptr, nullptr, all);
+    REQUIRE(id == -1);
+    REQUIRE(reader->borrowed == 0);
+    index.cached_beam_search(query.data(), 1, 64, &id, &score, 4);
+    REQUIRE(id >= 0);
+
+    // Leave the header intact but remove the sectors from the previous search.
+    fs::resize_file(diskann::get_disk_index_filename(prefix), diskann::defaults::SECTOR_LEN);
+    REQUIRE_THROWS_AS(index.cached_beam_search(query.data(), 1, 64, &id, &score, 4), diskann::ANNException);
+    REQUIRE(reader->borrowed == 0);
+    id = 0;
+    REQUIRE_THROWS_AS(index.get_vector_by_ids(&id, 1, query.data()), diskann::ANNException);
+    REQUIRE(reader->borrowed == 0);
+}
+
 TEST_CASE("PQ navigation matches the original lookup", "[diskann][navigation]") {
     NativePQFixture fixture("pq_lookup_source");
     const auto prefix = (fixture.path / "index").string();
