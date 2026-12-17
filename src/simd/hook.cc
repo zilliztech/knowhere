@@ -35,6 +35,10 @@
 #include "distances_sve.h"
 #endif
 
+#if defined(__aarch64__) && defined(KNOWHERE_USE_SVE2)
+#include "distances_sve2.h"
+#endif
+
 #if defined(__powerpc64__)
 #include "distances_powerpc.h"
 #endif
@@ -170,6 +174,18 @@ supports_sve() {
     return (hwcap & HWCAP_SVE) != 0;
 }
 #endif
+
+[[maybe_unused]] static bool
+supports_sve2() {
+#if defined(__APPLE__)
+    return false;
+#elif defined(HWCAP2_SVE2)
+    unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    return (hwcap2 & HWCAP2_SVE2) != 0;
+#else
+    return false;
+#endif
+}
 #endif
 
 #if defined(__loongarch__)
@@ -451,6 +467,17 @@ fvec_hook(std::string& simd_type) {
 
         simd_type = "SVE";
         support_pq_fast_scan = true;
+
+#if defined(KNOWHERE_USE_SVE2)
+        // SVE2: fp16 L2 kernels use FCVTLT; everything else stays on SVE.
+        if (supports_sve2()) {
+            fp16_vec_L2sqr = fp16_vec_L2sqr_sve2;
+            fp16_vec_norm_L2sqr = fp16_vec_norm_L2sqr_sve2;
+            fp16_vec_L2sqr_batch_4 = fp16_vec_L2sqr_batch_4_sve2;
+
+            simd_type = "SVE2";
+        }
+#endif
     } else {
 #endif
 #if defined(__ARM_NEON)
