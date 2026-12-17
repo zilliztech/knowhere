@@ -25,6 +25,7 @@
 #include "diskann/timer.h"
 #include "diskann/utils.h"
 #include "knowhere/comp/task.h"
+#include "knowhere/context.h"
 #include "knowhere/log.h"
 
 #if defined(RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && \
@@ -1408,6 +1409,7 @@ namespace diskann {
 
     diskann::Timer link_timer;
     for (uint32_t rnd_no = 0; rnd_no < NUM_RNDS; rnd_no++) {
+      knowhere::checkCancellation(_op_context);
       L = Lvec[rnd_no];
 
       if (rnd_no == NUM_RNDS - 1) {
@@ -1443,6 +1445,7 @@ namespace diskann {
         std::shuffle(shuffle_batch_ids.begin(), shuffle_batch_ids.end(), urng);
       }
       for (uint32_t sync_num = 0; sync_num < round_num_syncs; sync_num++) {
+        knowhere::checkCancellation(_op_context);
         size_t start_id = (shuffle_build ? shuffle_batch_ids[sync_num] : sync_num) * round_size;
         size_t end_id =
             (std::min)(_nd + _num_frozen_pts, ((shuffle_build ? shuffle_batch_ids[sync_num] : sync_num) + 1) * round_size);
@@ -1453,6 +1456,7 @@ namespace diskann {
         for (_s64 node_ctr = (_s64) start_id; node_ctr < (_s64) end_id;
              ++node_ctr) {
           futures.emplace_back(_build_thread_pool->push([&, node_id = node_ctr]() {
+            knowhere::checkCancellation(_op_context);
             auto                     node = visit_order[node_id];
             size_t                   node_offset = node_id - start_id;
             tsl::robin_set<unsigned> visited;
@@ -1495,6 +1499,7 @@ namespace diskann {
           futures.emplace_back(_build_thread_pool->push(
               [&, batch_begin_id = node_ctr,
                batch_end_id = std::min(end_id, node_ctr + batch_size)]() {
+                knowhere::checkCancellation(_op_context);
                 for (auto id = batch_begin_id; id < (_s64) batch_end_id; id++) {
                   _u64                   node = visit_order[id];
                   size_t                 node_offset = id - start_id;
@@ -1515,7 +1520,11 @@ namespace diskann {
           futures.emplace_back(_build_thread_pool->push(
               [&, batch_begin_id = node_ctr,
                batch_end_id = std::min(end_id, node_ctr + batch_size)]() {
+                knowhere::checkCancellation(_op_context);
                 for (auto id = batch_begin_id; id < (_s64) batch_end_id; id++) {
+                  if (((id - batch_begin_id) & 63) == 0) {
+                    knowhere::checkCancellation(_op_context);
+                  }
                   auto                   node = visit_order[id];
                   _u64                   node_offset = id - start_id;
                   std::vector<unsigned> &pruned_list =
@@ -1535,6 +1544,7 @@ namespace diskann {
           auto cur_node = visit_order[node_ctr];
           if (need_to_sync[cur_node] != 0) {
             futures.emplace_back(_build_thread_pool->push([&, node_id = cur_node]() {
+              knowhere::checkCancellation(_op_context);
               need_to_sync[node_id] = 0;
               tsl::robin_set<unsigned> dummy_visited(0);
               std::vector<Neighbor>    dummy_pool(0);
@@ -1602,12 +1612,14 @@ namespace diskann {
     if (_nd > 0) {
       LOG_KNOWHERE_DEBUG_ << "Starting final cleanup..";
     }
+    knowhere::checkCancellation(_op_context);
     futures.clear();
     for (_s64 node_ctr = 0; node_ctr < (_s64) (visit_order.size());
          node_ctr++) {
       auto cur_node = visit_order[node_ctr];
       if (_final_graph[cur_node].size() > _indexingRange) {
         futures.emplace_back(_build_thread_pool->push([&, node_id = cur_node]() {
+          knowhere::checkCancellation(_op_context);
           tsl::robin_set<unsigned> dummy_visited(0);
           std::vector<Neighbor>    dummy_pool(0);
           std::vector<unsigned>    new_out_neighbors;
@@ -1767,6 +1779,7 @@ namespace diskann {
       }
     }
 
+    knowhere::checkCancellation(_op_context);
     generate_frozen_point();
     link(parameters);  // Primary func for creating nsg graph
 
@@ -1878,6 +1891,7 @@ namespace diskann {
       }
     }
 
+    knowhere::checkCancellation(_op_context);
     generate_frozen_point();
     link(parameters);  // Primary func for creating nsg graph
 

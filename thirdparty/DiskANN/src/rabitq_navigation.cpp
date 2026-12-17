@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "diskann/utils.h"
+#include "knowhere/context.h"
 
 namespace diskann {
   namespace {
@@ -177,9 +178,11 @@ namespace diskann {
         static_cast<int>(dim), static_cast<int>(dim));
     rotation->init(12345);
 
+    knowhere::checkCancellation(context.op_context);
     std::vector<double> sums(dim, 0.0);
     ForEachFloatBinBlock(data_path, rows, dim,
                          [&](const float* block, size_t block_rows) {
+                           knowhere::checkCancellation(context.op_context);
                            for (size_t i = 0; i < block_rows; ++i) {
                              const float* row = block + i * dim;
                              for (size_t j = 0; j < dim; ++j) {
@@ -209,8 +212,10 @@ namespace diskann {
 
     ForEachFloatBinBlock(
         data_path, rows, dim, [&](const float* block, size_t block_rows) {
+          knowhere::checkCancellation(context.op_context);
           pretransform->add(static_cast<faiss::idx_t>(block_rows), block);
         });
+    knowhere::checkCancellation(context.op_context);
     if (pretransform->ntotal != static_cast<faiss::idx_t>(rows)) {
       throw std::runtime_error(
           "RaBitQ sidecar point count mismatch after encoding");

@@ -8,6 +8,7 @@
 #include "diskann/logger.h"
 #include "diskann/partition_and_pq.h"
 #include "diskann/utils.h"
+#include "knowhere/context.h"
 
 namespace diskann {
   static int aisaq_read_pq_header(const char* prefix, size_t& npts_u64,
@@ -78,23 +79,26 @@ namespace diskann {
                        << "-dimensional data into " << chunks
                        << " bytes per vector.";
     const auto start = std::chrono::high_resolution_clock::now();
+    knowhere::checkCancellation(context.op_context);
     LOG_KNOWHERE_INFO_ << "Generating PQ pivots";
     generate_pq_pivots(context.training_data, context.training_count,
                        uint32_t(context.dimension), 256, uint32_t(chunks),
-                       NUM_KMEANS_REPS, pivots, context.metric == Metric::L2);
+                       NUM_KMEANS_REPS, pivots, context.metric == Metric::L2,
+                       context.op_context);
+    knowhere::checkCancellation(context.op_context);
     LOG_KNOWHERE_INFO_ << "Encoding PQ data";
     switch (context.data_type) {
       case knowhere::DataFormatEnum::fp32:
         generate_pq_data_from_pivots<float>(context.data_path, 256, chunks,
-                                            pivots, codes);
+                                            pivots, codes, context.op_context);
         break;
       case knowhere::DataFormatEnum::fp16:
-        generate_pq_data_from_pivots<knowhere::fp16>(context.data_path, 256,
-                                                     chunks, pivots, codes);
+        generate_pq_data_from_pivots<knowhere::fp16>(
+            context.data_path, 256, chunks, pivots, codes, context.op_context);
         break;
       case knowhere::DataFormatEnum::bf16:
-        generate_pq_data_from_pivots<knowhere::bf16>(context.data_path, 256,
-                                                     chunks, pivots, codes);
+        generate_pq_data_from_pivots<knowhere::bf16>(
+            context.data_path, 256, chunks, pivots, codes, context.op_context);
         break;
       default:
         throw ANNException("Unsupported PQ navigation input type", -1);

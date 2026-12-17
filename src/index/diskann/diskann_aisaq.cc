@@ -1,6 +1,8 @@
 // Copyright (c) KIOXIA Corporation. All rights reserved.
 // Licensed under the MIT license.
 
+#include <folly/ScopeGuard.h>
+
 #include <cstdint>
 #include <memory>
 
@@ -268,17 +270,12 @@ GetOptionalFilenames(const std::string& prefix) {
 
 inline bool
 AnyIndexFileExist(const std::string& index_prefix, const diskann::NavigationStore& navigation) {
-    auto file_exist = [](std::vector<std::string> filenames) -> bool {
-        for (auto& filename : filenames) {
-            if (file_exists(filename)) {
-                return true;
-            }
+    for (const auto& filename : diskann::CollectAllBuildArtifacts(index_prefix, navigation)) {
+        if (file_exists(filename)) {
+            return true;
         }
-        return false;
-    };
-    return file_exist(
-               GetNecessaryFilenames(index_prefix, diskann::INNER_PRODUCT, true, true, false, false, navigation)) ||
-           file_exist(GetOptionalFilenames(index_prefix));
+    }
+    return false;
 }
 
 inline bool
@@ -349,17 +346,25 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
         return Status::invalid_param_in_json;
     }
     auto navigation = build_conf.navigation->CreateForBuild();
+    if (isCancelled(op_context)) {
+        return Status::cancelled;
+    }
     if (AnyIndexFileExist(build_conf.index_prefix.value(), *navigation)) {
         LOG_KNOWHERE_ERROR_ << "This index prefix already has index files.";
         return Status::disk_file_error;
     }
+    const auto index_prefix = build_conf.index_prefix.value();
+    auto cleanup_on_failure = folly::makeGuard([&]() { diskann::CleanupBuildArtifacts(index_prefix, *navigation); });
     if (!LoadFile(build_conf.data_path.value())) {
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building.";
         return Status::disk_file_error;
     }
+    if (isCancelled(op_context)) {
+        return Status::cancelled;
+    }
     auto data_path = build_conf.data_path.value();
 
-    index_prefix_ = build_conf.index_prefix.value();
+    index_prefix_ = index_prefix;
     size_t count;
     size_t dim;
     diskann::get_bin_metadata(build_conf.data_path.value(), count, dim);
@@ -417,7 +422,8 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
                                                      true,
                                                      static_cast<uint32_t>(build_conf.inline_pq.value()),
                                                      rearrange,
-                                                     build_conf.num_entry_points.value()};
+                                                     build_conf.num_entry_points.value(),
+                                                     op_context};
     RETURN_IF_ERROR(TryDiskANNCall([&]() {
         int res = diskann::build_disk_index<DataType>(aisaq_internal_build_config, *navigation);
         if (res != 0)
@@ -425,8 +431,10 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
     }));
 
     navigation = std::make_unique<diskann::PQNavigationStore>(false, aisaq_internal_build_config.rearrange);
-    RETURN_IF_ERROR(
-        TryDiskANNCall([&]() { diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName()); }));
+    RETURN_IF_ERROR(TryDiskANNCall([&]() {
+        knowhere::checkCancellation(op_context);
+        diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName());
+    }));
     // Register navigation, graph and SSD files through one collected list.
     for (auto& filename :
          GetNecessaryFilenames(index_prefix_, need_norm, true, true, aisaq_internal_build_config.rearrange,
@@ -442,6 +450,7 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
             return Status::disk_file_error;
         }
     }
+    cleanup_on_failure.dismiss();
     is_prepared_.store(false);
     return Status::success;
 }
