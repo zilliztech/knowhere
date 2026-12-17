@@ -42,6 +42,10 @@ namespace diskann {
   class NavigationDistanceComputer {
    public:
     virtual ~NavigationDistanceComputer() = default;
+    // Only computers that release all store references may be kept by a worker.
+    virtual bool UnbindForReuse() noexcept {
+      return false;
+    }
     // Reset codec-owned request parameters when reusing a thread slot.
     virtual void ResetQueryParameters() {
     }
@@ -71,9 +75,14 @@ namespace diskann {
     size_t       training_count;
   };
 
-  // Only untyped storage can outlive an index. Each search binds its own
-  // distance computer to the current store for the duration of the borrow.
+  // A search borrows the computer from this thread's scratch. Release the
+  // model binding before the scratch becomes available to another index.
   struct NavigationScratch {
+    std::unique_ptr<NavigationDistanceComputer> computer;
+    void Release() noexcept {
+      if (computer && !computer->UnbindForReuse())
+        computer.reset();
+    }
     std::unique_ptr<void, decltype(&aligned_free)> buffer{nullptr, aligned_free};
     size_t capacity = 0;
   };
@@ -104,10 +113,10 @@ namespace diskann {
     virtual std::unique_ptr<NavigationDistanceComputer> CreateDistanceComputer(
         uint64_t aligned_dimension,
         uint64_t batch_capacity = defaults::MAX_GRAPH_DEGREE) const = 0;
-    virtual std::unique_ptr<NavigationDistanceComputer>
-    CreateSearchDistanceComputer(uint64_t aligned_dimension,
-                                 NavigationScratch&) const {
-      return CreateDistanceComputer(aligned_dimension);
+    virtual NavigationDistanceComputer* GetSearchDistanceComputer(
+        uint64_t aligned_dimension, NavigationScratch& scratch) const {
+      scratch.computer = CreateDistanceComputer(aligned_dimension);
+      return scratch.computer.get();
     }
   };
   // Select a navigation implementation; unsupported codec names are rejected.

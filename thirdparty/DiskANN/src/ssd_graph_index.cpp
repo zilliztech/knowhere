@@ -1059,7 +1059,7 @@ namespace diskann {
       return;
     }
     float query_norm = query_norm_opt.value();
-    auto navigation = navigation_->CreateSearchDistanceComputer(
+    auto navigation = navigation_->GetSearchDistanceComputer(
         aligned_dim, data.scratch.navigation);
     navigation->ResetQueryParameters();
     if (navigation_setup)
@@ -1627,6 +1627,8 @@ namespace diskann {
   template<typename T>
   void SSDGraphIndex<T>::get_vector_by_ids(const int64_t *ids, const int64_t n,
                                           T *output_data) {
+    if (use_disk_index_pq)
+      throw ANNException("Cannot retrieve raw vectors from disk PQ codes", -1);
     auto sectors_to_visit =
         get_sectors_layout_and_write_data_from_cache(ids, n, output_data);
     if (0 == sectors_to_visit.size()) {
@@ -1639,8 +1641,9 @@ namespace diskann {
     // Vector retrieval can run on an external thread. Allocate only its two
     // overlapping I/O batches and release them when this call returns.
     const size_t half_buf_idx = batch_size * read_len_for_node;
+    const size_t buffers = sectors_to_visit.size() > batch_size ? 2 : 1;
     std::unique_ptr<void, decltype(&aligned_free)> sectors(
-        std::aligned_alloc(defaults::SECTOR_LEN, 2 * half_buf_idx), aligned_free);
+        std::aligned_alloc(defaults::SECTOR_LEN, buffers * half_buf_idx), aligned_free);
     if (!sectors)
       throw std::bad_alloc();
     auto *sector_scratch = static_cast<char *>(sectors.get());
@@ -1742,12 +1745,17 @@ namespace diskann {
     }
 
     ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
-    auto navigation = navigation_->CreateSearchDistanceComputer(
-        aligned_dim, data.scratch.navigation);
-    navigation->ResetQueryParameters();
-    if (workspace->navigation_setup)
-      workspace->navigation_setup(*navigation);
-    navigation->set_query(workspace->aligned_query_float);
+    NavigationDistanceComputer *navigation = nullptr;
+    // Only the first brute-force batch ranks the candidates. Later batches
+    // just refine the saved candidates from disk.
+    if (!workspace->bf_mode || !workspace->initialized) {
+      navigation = navigation_->GetSearchDistanceComputer(
+          aligned_dim, data.scratch.navigation);
+      navigation->ResetQueryParameters();
+      if (workspace->navigation_setup)
+        workspace->navigation_setup(*navigation);
+      navigation->set_query(workspace->aligned_query_float);
+    }
     auto ctx = this->reader->get_ctx();
     auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
@@ -1759,7 +1767,7 @@ namespace diskann {
                            workspace->bitset.size() * filter_threshold;
     }
     if (workspace->bf_mode) {
-      iterator_brute_force_next_batch(workspace, data, ctx, *navigation);
+      iterator_brute_force_next_batch(workspace, data, ctx, navigation);
       return;
     }
 
@@ -1950,7 +1958,7 @@ namespace diskann {
   template<typename T>
   void SSDGraphIndex<T>::iterator_brute_force_next_batch(
       IteratorWorkspace<T> *workspace, ScratchGuard<T> &data, IOContext &ctx,
-      NavigationDistanceComputer &navigation) {
+      NavigationDistanceComputer *navigation) {
     auto &candidates = workspace->bf_candidates;
     auto  candidate_cmp = std::greater<std::pair<float, unsigned>>();
 
@@ -1972,7 +1980,7 @@ namespace diskann {
         if (pq_batch_ids.size() == pq_batch_size ||
             (id == num_points - 1 && !pq_batch_ids.empty())) {
           const size_t sz = pq_batch_ids.size();
-          navigation.compute_distances(pq_batch_ids.data(), sz, dist_scratch);
+          navigation->compute_distances(pq_batch_ids.data(), sz, dist_scratch);
           for (size_t i = 0; i < sz; ++i) {
             candidates.emplace_back(dist_scratch[i], pq_batch_ids[i]);
           }

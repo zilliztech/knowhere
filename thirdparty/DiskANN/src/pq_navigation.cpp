@@ -189,11 +189,11 @@ namespace diskann {
         *this, aligned_dimension, batch_capacity);
   }
 
-  std::unique_ptr<NavigationDistanceComputer>
-  PQNavigationStore::CreateSearchDistanceComputer(
+  NavigationDistanceComputer* PQNavigationStore::GetSearchDistanceComputer(
       uint64_t aligned_dimension, NavigationScratch& scratch) const {
-    return std::make_unique<PQNavigationDistanceComputer>(
+    scratch.computer = std::make_unique<PQNavigationDistanceComputer>(
         *this, aligned_dimension, defaults::MAX_GRAPH_DEGREE, &scratch);
+    return scratch.computer.get();
   }
 
   PQNavigationDistanceComputer::PQNavigationDistanceComputer(

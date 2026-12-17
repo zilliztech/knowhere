@@ -30,7 +30,7 @@ namespace {
       const int ret = io_getevents(ctx, left, left, events + done, nullptr);
       if (ret == -EINTR)
         continue;
-      if (ret < 0) {
+      if (ret <= 0) {
         AioContextPool::GetGlobalAioPool()->discard(ctx);
         throw diskann::ANNException(
             std::string("io_getevents failed: ") + strerror(-ret), -ret);
