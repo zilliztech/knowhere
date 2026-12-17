@@ -50,6 +50,7 @@ metric, index version, and build options.
 | IVF_SQ | Scalar | Dense float/int8 | Balanced memory/recall |
 | IVF_PQ | Product | Dense float/int8 | Lower memory, training required |
 | IVF_RABITQ | RaBitQ | Dense float | Ultra compression (~32x) |
+| IVF_TIEREDQ | TieredQ (`tq_bits` per dimension, fractional; `tq_manifolds`: 0 automatic, 1 global PCA, 2-16 local PCAs) | Dense float | Low memory without a refine stage; no iterator or mmap yet |
 | BIN_IVF_FLAT | None | Binary | Binary vector search |
 
 ### SCANN
@@ -126,6 +127,7 @@ metric, index version, and build options.
 | IVF_SQ | ✓ | ✓ | ✓ | ✓ | - | - |
 | IVF_PQ | ✓ | ✓ | ✓ | ✓ | - | - |
 | IVF_RABITQ | ✓ | ✓ | ✓ | - | - | - |
+| IVF_TIEREDQ | ✓ | ✓ | ✓ | - | - | - |
 | BIN_IVF_FLAT | - | - | - | - | ✓ | - |
 | **Others** |
 | SCANN | ✓ | ✓ | ✓ | ✓ | - | - |

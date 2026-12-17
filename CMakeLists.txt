@@ -212,6 +212,8 @@ endif()
 set(KNOWHERE_PRIVATE_LIBS "")
 set(CARDINAL_LIBS "")
 
+include(cmake/libs/libtieredq.cmake)
+
 if(WITH_DISKANN)
   add_definitions(-DKNOWHERE_WITH_DISKANN)
   include(cmake/libs/libdiskann.cmake)

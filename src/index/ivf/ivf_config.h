@@ -518,6 +518,28 @@ class IvfRaBitQFastScanConfig : public IvfConfig {
     }
 };
 
+// Config for IVF_TIEREDQ: an IVF index whose lists hold TieredQ codes (thirdparty/tieredq).
+// The codec's budget is tq_bits per dimension (fractional budgets allowed); it scans without a refine stage.
+class IvfTieredQConfig : public IvfConfig {
+ public:
+    CFG_FLOAT tq_bits;
+    CFG_INT tq_manifolds;
+    KNOWHERE_DECLARE_CONFIG(IvfTieredQConfig) {
+        KNOWHERE_CONFIG_DECLARE_FIELD(tq_bits)
+            .description("TieredQ code bits per dimension")
+            .set_default(1.0f)
+            .set_range(0.0f, 8.0f, false, true)
+            .for_train()
+            .for_static();
+        KNOWHERE_CONFIG_DECLARE_FIELD(tq_manifolds)
+            .description("TieredQ local PCA manifolds: 0 automatic, 1 one global PCA, 2-16 fixed")
+            .set_default(0)
+            .set_range(0, 16)
+            .for_train()
+            .for_static();
+    }
+};
+
 }  // namespace knowhere
 
 #endif /* IVF_CONFIG_H */

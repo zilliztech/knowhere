@@ -63,6 +63,8 @@ target_link_libraries(knowhere_tests PRIVATE
         knowhere
         knowhere_utils
         milvus-common)
+# test_ivf_tieredq.cc reaches IndexIVFTieredQ directly; libknowhere provides the TieredQ symbols.
+target_include_directories(knowhere_tests PRIVATE ${TIEREDQ_DIR}/include)
 if(WITH_CUVS)
   target_link_libraries(knowhere_tests PRIVATE raft::raft cuvs::cuvs)
 endif()
