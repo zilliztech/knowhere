@@ -14,7 +14,7 @@
 #if defined(__ARM_FEATURE_SVE2)
 #include <arm_sve.h>
 
-// fp16 L2 kernels using SVE2 FCVTLT.
+// fp16 L2 kernels using SVE2 FCVTLT (L2, L2 batch_4) and FMLALB/FMLALT (norm).
 //
 // The SVE kernels widen a vector of fp16 to fp32 as
 //     lo = FCVT(TRN1(v, v)), hi = FCVT(TRN2(v, v))
@@ -72,6 +72,11 @@ fp16_vec_L2sqr_sve2(const ::knowhere::fp16* x, const ::knowhere::fp16* y, size_t
     return svaddv_f32(pg_32, total_sum);
 }
 
+// Norm: SVE2 FMLALB/FMLALT multiply fp16 lanes and accumulate straight into fp32
+// (bottom = even lanes, top = odd lanes), with no conversion at all. The square of
+// an fp16 value is exact in fp32 (11-bit significand -> at most 22 bits), so the
+// fused multiply-add rounds exactly like the SVE kernel's separate multiply and add,
+// and sum1/sum2 see the same lanes in the same order: results are bitwise identical.
 float
 fp16_vec_norm_L2sqr_sve2(const ::knowhere::fp16* x, size_t d) {
     svfloat32_t sum1 = svdup_f32(0.0f);
@@ -79,22 +84,17 @@ fp16_vec_norm_L2sqr_sve2(const ::knowhere::fp16* x, size_t d) {
     size_t i = 0;
 
     svbool_t pg_16 = svptrue_b16();
-    svbool_t pg_32 = svptrue_b32();
+    const svbool_t pg_32 = svptrue_b32();
 
     while (i < d) {
         if (d - i < svcnth())
             pg_16 = svwhilelt_b16(i, d);
 
+        // Lanes the load left inactive are +0.0 and add 0.
         svfloat16_t a_fp16 = svld1_f16(pg_16, as_fp16(x + i));
 
-        svfloat32_t a_fp32_low = svcvt_f32_f16_x(pg_32, a_fp16);
-        svfloat32_t a_fp32_high = svcvtlt_f32_f16_x(pg_32, a_fp16);
-
-        svfloat32_t square_fp32_low = svmul_f32_m(pg_32, a_fp32_low, a_fp32_low);
-        svfloat32_t square_fp32_high = svmul_f32_m(pg_32, a_fp32_high, a_fp32_high);
-
-        sum1 = svadd_f32_m(pg_32, sum1, square_fp32_low);
-        sum2 = svadd_f32_m(pg_32, sum2, square_fp32_high);
+        sum1 = svmlalb_f32(sum1, a_fp16, a_fp16);  // FMLALB: even lanes
+        sum2 = svmlalt_f32(sum2, a_fp16, a_fp16);  // FMLALT: odd lanes
 
         i += svcnth();
     }
