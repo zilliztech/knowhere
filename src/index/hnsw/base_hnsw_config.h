@@ -58,6 +58,14 @@ class BaseHnswConfig : public BaseConfig {
             .for_search();
     }
 
+    void
+    ApplySearchWidthMultiplier() override {
+        if (search_width_multiplier.has_value() && k.has_value()) {
+            const auto base = ef.value_or(std::max(k.value(), kEfMinValue));
+            ef = ScaleSearchWidth(base, k.value(), search_width_multiplier.value());
+        }
+    }
+
     Status
     CheckAndAdjust(PARAM_TYPE param_type, std::string* err_msg) override {
         switch (param_type) {

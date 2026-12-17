@@ -14,6 +14,9 @@
 
 #include <omp.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <list>
@@ -545,7 +548,13 @@ class Config {
         std::string local_error;
         auto* error = err_msg ? err_msg : &local_error;
         const auto status = cfg.LoadSubConfig(json, type, error);
-        return status == Status::success ? cfg.CheckAndAdjust(type, error) : status;
+        if (status != Status::success) {
+            return status;
+        }
+        if (type == PARAM_TYPE::SEARCH) {
+            cfg.ApplySearchWidthMultiplier();
+        }
+        return cfg.CheckAndAdjust(type, error);
     }
 
     virtual ~Config() {
@@ -559,6 +568,22 @@ class Config {
     virtual Status
     LoadSubConfig(const Json&, PARAM_TYPE, std::string*) {
         return Status::success;
+    }
+    virtual void
+    ApplySearchWidthMultiplier() {
+    }
+    static CFG_INT::value_type
+    ScaleSearchWidth(CFG_INT::value_type base, CFG_INT::value_type k, CFG_FLOAT::value_type multiplier) {
+        constexpr int64_t kMaxSearchWidth = 65536;
+        const int64_t effective_base = std::max<int64_t>(base, k);
+        if (!std::isfinite(multiplier) || multiplier <= 1.0f) {
+            return static_cast<CFG_INT::value_type>(effective_base);
+        }
+        const double scaled = std::ceil(static_cast<double>(effective_base) * static_cast<double>(multiplier));
+        if (!std::isfinite(scaled) || scaled >= static_cast<double>(kMaxSearchWidth)) {
+            return static_cast<CFG_INT::value_type>(std::max<int64_t>(effective_base, kMaxSearchWidth));
+        }
+        return static_cast<CFG_INT::value_type>(std::max<int64_t>(effective_base, static_cast<int64_t>(scaled)));
     }
     inline virtual Status
     CheckAndAdjust(PARAM_TYPE param_type, std::string* const err_msg) {
@@ -661,6 +686,7 @@ class BaseConfig : public Config {
     CFG_INT lemur_seed;             // random seed for LEMUR
     CFG_INT lemur_num_layers;       // number of layers in feature_extractor
     CFG_BOOL emb_list_rerank;       // whether to perform MaxSim reranking after ANN search
+    CFG_FLOAT search_width_multiplier;
 
     /// Optional hook: runs after FormatAndCheck and before Config::Load consumes typed
     /// fields. Used by FaissConfig to capture the raw JSON verbatim for pass-through to
@@ -915,6 +941,11 @@ class BaseConfig : public Config {
         KNOWHERE_CONFIG_DECLARE_FIELD(emb_list_rerank)
             .description("Whether to perform MaxSim reranking after ANN search")
             .set_default(true)
+            .for_search();
+        KNOWHERE_CONFIG_DECLARE_FIELD(search_width_multiplier)
+            .description("Multiplier applied to index search candidate beam width")
+            .allow_empty_without_default()
+            .set_range(1.0f, 65536.0f)
             .for_search();
     }
 };

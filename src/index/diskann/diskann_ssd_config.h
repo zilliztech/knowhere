@@ -148,6 +148,14 @@ class DiskANNSSDConfig : public BaseConfig {
             .for_iterator();
     }
 
+    void
+    ApplySearchWidthMultiplier() override {
+        if (search_width_multiplier.has_value() && k.has_value()) {
+            const auto base = search_list_size.value_or(std::max(k.value(), kSearchListSizeMinValue));
+            search_list_size = ScaleSearchWidth(base, k.value(), search_width_multiplier.value());
+        }
+    }
+
     Status
     CheckAndAdjust(PARAM_TYPE param_type, std::string* err_msg) override {
         switch (param_type) {

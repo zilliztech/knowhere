@@ -205,6 +205,7 @@ constexpr const char* PARTITION_KEY_ISOLATION_MIN_ROWS = "partition_key_isolatio
 constexpr const char* HNSW_M = "M";
 constexpr const char* EF = "ef";
 constexpr const char* OVERVIEW_LEVELS = "overview_levels";
+constexpr const char* SEARCH_WIDTH_MULTIPLIER = "search_width_multiplier";
 
 // DISKANN Params
 constexpr const char* MAX_DEGREE = "max_degree";

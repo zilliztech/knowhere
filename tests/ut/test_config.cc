@@ -1343,4 +1343,71 @@ TEST_CASE("Test config", "[FormatAndCheck]") {
         s = knowhere::Config::FormatAndCheck(test_cfg, json, &err_msg);
         CHECK(s == knowhere::Status::invalid_value_in_json);
     }
+
+    SECTION("check search_width_multiplier scaling on HNSW and DiskANN configs") {
+        // 1. Explicit ef scaled by multiplier
+        {
+            knowhere::HnswConfig hnsw_cfg;
+            auto json = knowhere::Json::parse(R"({"k": 10, "ef": 64, "search_width_multiplier": 2.5})");
+            REQUIRE(knowhere::Config::FormatAndCheck(hnsw_cfg, json, &err_msg) == knowhere::Status::success);
+            REQUIRE(knowhere::Config::Load(hnsw_cfg, json, knowhere::SEARCH, &err_msg) == knowhere::Status::success);
+            CHECK(hnsw_cfg.ef.value() == 160);
+        }
+        // 2. Omitted ef uses default max(k, 16) before scaling
+        {
+            knowhere::HnswConfig hnsw_cfg;
+            auto json = knowhere::Json::parse(R"({"k": 10, "search_width_multiplier": 2.0})");
+            REQUIRE(knowhere::Config::FormatAndCheck(hnsw_cfg, json, &err_msg) == knowhere::Status::success);
+            REQUIRE(knowhere::Config::Load(hnsw_cfg, json, knowhere::SEARCH, &err_msg) == knowhere::Status::success);
+            CHECK(hnsw_cfg.ef.value() == 32);
+        }
+        // 3. When k > explicit ef (e.g. GlobalRefine raised k=20 while ef=15), multiplier aligns base to k first
+        {
+            knowhere::HnswConfig hnsw_cfg;
+            auto json = knowhere::Json::parse(R"({"k": 20, "ef": 15, "search_width_multiplier": 2.0})");
+            REQUIRE(knowhere::Config::FormatAndCheck(hnsw_cfg, json, &err_msg) == knowhere::Status::success);
+            REQUIRE(knowhere::Config::Load(hnsw_cfg, json, knowhere::SEARCH, &err_msg) == knowhere::Status::success);
+            CHECK(hnsw_cfg.ef.value() == 40);
+        }
+        // 4. Without search_width_multiplier, k > ef still fails CheckAndAdjust
+        {
+            knowhere::HnswConfig hnsw_cfg;
+            auto json = knowhere::Json::parse(R"({"k": 20, "ef": 15})");
+            REQUIRE(knowhere::Config::FormatAndCheck(hnsw_cfg, json, &err_msg) == knowhere::Status::success);
+            CHECK(knowhere::Config::Load(hnsw_cfg, json, knowhere::SEARCH, &err_msg) ==
+                  knowhere::Status::out_of_range_in_json);
+        }
+        // 5. Ceiling clamp (65536) and out-of-range multiplier (< 1.0) validation
+        {
+            knowhere::HnswConfig hnsw_cfg;
+            auto json = knowhere::Json::parse(R"({"k": 100, "ef": 20000, "search_width_multiplier": 4.0})");
+            REQUIRE(knowhere::Config::FormatAndCheck(hnsw_cfg, json, &err_msg) == knowhere::Status::success);
+            REQUIRE(knowhere::Config::Load(hnsw_cfg, json, knowhere::SEARCH, &err_msg) == knowhere::Status::success);
+            CHECK(hnsw_cfg.ef.value() == 65536);
+
+            knowhere::HnswConfig bad_cfg;
+            auto bad_json = knowhere::Json::parse(R"({"k": 10, "ef": 32, "search_width_multiplier": 0.5})");
+            REQUIRE(knowhere::Config::FormatAndCheck(bad_cfg, bad_json, &err_msg) == knowhere::Status::success);
+            CHECK(knowhere::Config::Load(bad_cfg, bad_json, knowhere::SEARCH, &err_msg) ==
+                  knowhere::Status::out_of_range_in_json);
+        }
+#ifdef KNOWHERE_WITH_DISKANN
+        // 6. DiskANN explicit and omitted search_list_size scaling
+        {
+            knowhere::DiskANNConfig disk_cfg;
+            auto json = knowhere::Json::parse(R"({"k": 10, "search_list_size": 50, "search_width_multiplier": 3.0})");
+            REQUIRE(knowhere::Config::FormatAndCheck(disk_cfg, json, &err_msg) == knowhere::Status::success);
+            REQUIRE(knowhere::Config::Load(disk_cfg, json, knowhere::SEARCH, &err_msg) == knowhere::Status::success);
+            CHECK(disk_cfg.search_list_size.value() == 150);
+
+            knowhere::DiskANNConfig disk_default_cfg;
+            auto def_json = knowhere::Json::parse(R"({"k": 24, "search_width_multiplier": 2.0})");
+            REQUIRE(knowhere::Config::FormatAndCheck(disk_default_cfg, def_json, &err_msg) ==
+                    knowhere::Status::success);
+            REQUIRE(knowhere::Config::Load(disk_default_cfg, def_json, knowhere::SEARCH, &err_msg) ==
+                    knowhere::Status::success);
+            CHECK(disk_default_cfg.search_list_size.value() == 48);
+        }
+#endif
+    }
 }
