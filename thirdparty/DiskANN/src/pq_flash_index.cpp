@@ -8,13 +8,16 @@
 #include "diskann/percentile_stats.h"
 
 #include <algorithm>
+#include <folly/ScopeGuard.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <random>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include "diskann/distance.h"
 #include "diskann/exceptions.h"
@@ -227,89 +230,86 @@ namespace diskann {
 
     if (load_flag) {
       reader->close();
-      this->destroy_thread_data();
     }
   }
 
   template<typename T>
-  void PQFlashIndex<T>::setup_thread_data(_u64 nthreads) {
-    LOG(INFO) << "Setting up thread-specific contexts for nthreads: "
-              << nthreads;
-    for (_s64 thread = 0; thread < (_s64) nthreads; thread++) {
-      QueryScratch<T> scratch;
-      _u64 coord_alloc_size = ROUND_UP(sizeof(T) * this->aligned_dim, 256);
-      diskann::alloc_aligned((void **) &scratch.coord_scratch, coord_alloc_size,
-                             256);
-      diskann::alloc_aligned((void **) &scratch.sector_scratch,
-                             (_u64) diskann::defaults::MAX_N_SECTOR_READS * read_len_for_node,
-                             diskann::defaults::SECTOR_LEN);
-      diskann::alloc_aligned(
-          (void **) &scratch.aligned_pq_coord_scratch,
-          (_u64) diskann::defaults::MAX_GRAPH_DEGREE * (_u64) this->aligned_dim * sizeof(_u8),
-          256);
-      diskann::alloc_aligned((void **) &scratch.aligned_pqtable_dist_scratch,
-                             256 * (_u64) this->aligned_dim * sizeof(float),
-                             256);
-      diskann::alloc_aligned((void **) &scratch.aligned_dist_scratch,
-                             (_u64) diskann::defaults::MAX_GRAPH_DEGREE * sizeof(float), 256);
-      diskann::alloc_aligned((void **) &scratch.aligned_query_T,
-                             this->aligned_dim * sizeof(T), 8 * sizeof(T));
-      diskann::alloc_aligned((void **) &scratch.aligned_query_float,
-                             this->aligned_dim * sizeof(float),
-                             8 * sizeof(float));
-      scratch.visited = new tsl::robin_set<_u64>(4096);
-
-      memset((void *) scratch.coord_scratch, 0, sizeof(T) * this->aligned_dim);
-      memset((void *) scratch.aligned_query_T, 0,
-             this->aligned_dim * sizeof(T));
-      memset(scratch.aligned_query_float, 0, this->aligned_dim * sizeof(float));
-
-      ThreadData<T> data;
-      data.scratch = scratch;
-      this->thread_data.push(data);
-    }
-    load_flag = true;
+  QueryScratch<T>::~QueryScratch() {
+    aligned_free(coord_scratch);
+    aligned_free(sector_scratch);
+    aligned_free(aligned_pq_coord_scratch);
+    aligned_free(aligned_pqtable_dist_scratch);
+    aligned_free(aligned_dist_scratch);
+    aligned_free(aligned_query_float);
+    aligned_free(aligned_query_T);
   }
 
   template<typename T>
-  _u64 PQFlashIndex<T>::get_thread_data_size() {
-    _u64 thread_data_size = 0;
-    thread_data_size += ROUND_UP(sizeof(T) * this->aligned_dim, 256);
-    thread_data_size +=
-        ROUND_UP((_u64) diskann::defaults::MAX_N_SECTOR_READS * read_len_for_node, diskann::defaults::SECTOR_LEN);
-    thread_data_size += ROUND_UP(
-        (_u64) diskann::defaults::MAX_GRAPH_DEGREE * (_u64) this->aligned_dim * sizeof(_u8), 256);
-    thread_data_size +=
-        ROUND_UP(256 * (_u64) this->aligned_dim * sizeof(float), 256);
-    thread_data_size += ROUND_UP((_u64) diskann::defaults::MAX_GRAPH_DEGREE * sizeof(float), 256);
-    thread_data_size += ROUND_UP(this->aligned_dim * sizeof(T), 8 * sizeof(T));
-    thread_data_size +=
-        ROUND_UP(this->aligned_dim * sizeof(float), 8 * sizeof(float));
-    return thread_data_size;
+  void QueryScratch<T>::prepare(_u64 aligned_dim, _u64 read_len_for_node) {
+    // Only grow idle buffers. Keep the old allocation on failure so that a
+    // subsequent query can safely retry, even if some other buffers grew.
+    auto grow = [](auto *&buffer, size_t bytes, size_t alignment) {
+      using Pointer = std::remove_reference_t<decltype(buffer)>;
+      auto next = static_cast<Pointer>(std::aligned_alloc(alignment, bytes));
+      if (next == nullptr)
+        throw std::bad_alloc();
+      aligned_free(buffer);
+      buffer = next;
+    };
+    if (aligned_dim > dim_capacity) {
+      grow(coord_scratch, ROUND_UP(sizeof(T) * aligned_dim, 256), 256);
+      grow(aligned_pq_coord_scratch, defaults::MAX_GRAPH_DEGREE * aligned_dim,
+           256);
+      grow(aligned_pqtable_dist_scratch, 256 * aligned_dim * sizeof(float), 256);
+      grow(aligned_query_T, aligned_dim * sizeof(T), 8 * sizeof(T));
+      grow(aligned_query_float, aligned_dim * sizeof(float), 8 * sizeof(float));
+      if (aligned_dist_scratch == nullptr)
+        grow(aligned_dist_scratch, defaults::MAX_GRAPH_DEGREE * sizeof(float),
+             256);
+      dim_capacity = aligned_dim;
+    }
+    if (read_len_for_node > read_capacity) {
+      grow(sector_scratch, defaults::MAX_N_SECTOR_READS * read_len_for_node,
+           defaults::SECTOR_LEN);
+      read_capacity = read_len_for_node;
+    }
+
+    // Distance kernels read aligned_dim, but a different index may overwrite
+    // only data_dim coordinates, even when its aligned_dim is unchanged.
+    std::fill_n(coord_scratch, aligned_dim, T{});
+    std::fill_n(aligned_query_T, aligned_dim, T{});
+    std::fill_n(aligned_query_float, aligned_dim, 0.0f);
+    sector_idx = 0;
+    // Keep an unusually large traversal from making every later clear on
+    // this worker scan its entire hash table.
+    constexpr size_t max_retained_buckets = 65536;
+    if (visited.bucket_count() > max_retained_buckets)
+      visited = tsl::robin_set<_u64>(4096);
+    else if (!visited.empty())
+      visited.clear();
   }
+
+  namespace {
+    template<typename T>
+    QueryScratch<T> &borrow_scratch(std::unique_ptr<QueryScratch<T>> &fallback) {
+      static thread_local QueryScratch<T> local;
+      if (!local.in_use)
+        return local;
+      fallback = std::make_unique<QueryScratch<T>>();
+      return *fallback;
+    }
+  }  // namespace
 
   template<typename T>
-  void PQFlashIndex<T>::destroy_thread_data() {
-    LOG_KNOWHERE_DEBUG_ << "Clearing scratch";
-    assert(this->thread_data.size() == this->max_nthreads);
-    while (this->thread_data.size() > 0) {
-      ThreadData<T> data = this->thread_data.pop();
-      while (data.scratch.sector_scratch == nullptr) {
-        this->thread_data.wait_for_push_notify();
-        data = this->thread_data.pop();
-      }
-      auto &scratch = data.scratch;
-      diskann::aligned_free((void *) scratch.coord_scratch);
-      diskann::aligned_free((void *) scratch.sector_scratch);
-      diskann::aligned_free((void *) scratch.aligned_pq_coord_scratch);
-      diskann::aligned_free((void *) scratch.aligned_pqtable_dist_scratch);
-      diskann::aligned_free((void *) scratch.aligned_dist_scratch);
-      diskann::aligned_free((void *) scratch.aligned_query_float);
-      diskann::aligned_free((void *) scratch.aligned_query_T);
-
-      delete scratch.visited;
-    }
+  ScratchGuard<T>::ScratchGuard(_u64 aligned_dim, _u64 read_len_for_node)
+      : scratch(borrow_scratch(fallback)) {
+    scratch.prepare(aligned_dim, read_len_for_node);
+    scratch.in_use = true;
   }
+
+  template class ScratchGuard<float>;
+  template class ScratchGuard<knowhere::fp16>;
+  template class ScratchGuard<knowhere::bf16>;
 
   template<typename T>
   void PQFlashIndex<T>::load_cache_list(std::vector<uint32_t> &node_list) {
@@ -318,6 +318,7 @@ namespace diskann {
                         << " points) into memory...";
 
     auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     if (nhood_cache_buf == nullptr) {
       nhood_cache_buf =
@@ -341,6 +342,10 @@ namespace diskann {
       _u64 end_idx = (std::min)(num_cached_nodes, (block + 1) * BLOCK_SIZE);
       std::vector<AlignedRead>             read_reqs;
       std::vector<std::pair<_u32, char *>> nhoods;
+      auto release_buffers = folly::makeGuard([&] {
+        for (const auto &nhood : nhoods)
+          aligned_free(nhood.second);
+      });
       for (_u64 node_idx = start_idx; node_idx < end_idx; node_idx++) {
         AlignedRead read;
         char       *buf = nullptr;
@@ -376,11 +381,9 @@ namespace diskann {
           coord_cache.insert(std::make_pair(nhood.first, cached_coords));
           nhood_cache.insert(std::make_pair(nhood.first, cnhood));
         }
-        aligned_free(nhood.second);
         node_idx++;
       }
     }
-    this->reader->put_ctx(ctx);
     LOG_KNOWHERE_DEBUG_ << "done.";
   }
 
@@ -525,14 +528,8 @@ namespace diskann {
 
     node_list.clear();
 
-    // borrow thread data
-    ThreadData<T> this_thread_data = this->thread_data.pop();
-    while (this_thread_data.scratch.sector_scratch == nullptr) {
-      this->thread_data.wait_for_push_notify();
-      this_thread_data = this->thread_data.pop();
-    }
-
     auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     std::unique_ptr<tsl::robin_set<unsigned>> cur_level, prev_level;
     cur_level = std::make_unique<tsl::robin_set<unsigned>>();
@@ -575,6 +572,10 @@ namespace diskann {
             (std::min)((block + 1) * BLOCK_SIZE, nodes_to_expand.size());
         std::vector<AlignedRead>             read_reqs;
         std::vector<std::pair<_u32, char *>> nhoods;
+        auto release_buffers = folly::makeGuard([&] {
+          for (const auto &nhood : nhoods)
+            aligned_free(nhood.second);
+        });
         for (size_t cur_pt = start; cur_pt < end; cur_pt++) {
           char *buf = nullptr;
           alloc_aligned((void **) &buf, read_len_for_node, diskann::defaults::SECTOR_LEN);
@@ -608,7 +609,6 @@ namespace diskann {
               finish_flag = true;
             }
           }
-          aligned_free(nhood.second);
         }
       }
 
@@ -634,10 +634,6 @@ namespace diskann {
                         << node_list.size() - prev_node_list_size
                         << ", #nodes thus far: " << node_list.size();
 
-    // return thread data
-    this->thread_data.push(this_thread_data);
-    this->thread_data.push_notify_all();
-    this->reader->put_ctx(ctx);
 
     LOG(INFO) << "done";
   }
@@ -650,17 +646,17 @@ namespace diskann {
                   num_medoids * aligned_dim * sizeof(float), 32);
     std::memset(centroid_data, 0, num_medoids * aligned_dim * sizeof(float));
 
-    ThreadData<T> data = this->thread_data.pop();
-    while (data.scratch.sector_scratch == nullptr) {
-      this->thread_data.wait_for_push_notify();
-      data = this->thread_data.pop();
-    }
+    // Loading reads one node at a time. Avoid retaining a full query scratch
+    // on the loader thread just to read the medoid.
+    std::unique_ptr<void, decltype(&aligned_free)> sector(
+        std::aligned_alloc(defaults::SECTOR_LEN, read_len_for_node), aligned_free);
+    if (!sector)
+      throw std::bad_alloc();
+    auto *sector_scratch = static_cast<char *>(sector.get());
+    std::vector<T> coords(aligned_dim);
+    T *medoid_coords = coords.data();
     auto ctx = this->reader->get_ctx();
-    // borrow buf
-    auto scratch = &(data.scratch);
-    scratch->reset();
-    char *sector_scratch = scratch->sector_scratch;
-    T    *medoid_coords = scratch->coord_scratch;
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     LOG(INFO) << "Loading centroid data from medoids vector data of "
               << num_medoids << " medoid(s)";
@@ -690,14 +686,10 @@ namespace diskann {
       }
     }
 
-    // return ctx
-    this->thread_data.push(data);
-    this->thread_data.push_notify_all();
-    this->reader->put_ctx(ctx);
   }
 
   template<typename T>
-  int PQFlashIndex<T>::load(uint32_t num_threads, const char *index_prefix) {
+  int PQFlashIndex<T>::load(uint32_t /*num_threads*/, const char *index_prefix) {
     std::string pq_table_bin =
         get_pq_pivots_filename(std::string(index_prefix));
     std::string pq_compressed_vectors =
@@ -831,8 +823,7 @@ namespace diskann {
     // open AlignedFileReader handle to index_file
     std::string index_fname(disk_index_file);
     reader->open(index_fname);
-    this->setup_thread_data(num_threads);
-    this->max_nthreads = num_threads;
+    load_flag = true;
 
     if (file_exists(medoids_file)) {
       size_t tmp_dim;
@@ -896,7 +887,7 @@ namespace diskann {
   }
 
   template<typename T>
-  std::optional<float> PQFlashIndex<T>::init_thread_data(ThreadData<T> &data,
+  std::optional<float> PQFlashIndex<T>::init_thread_data(ScratchGuard<T> &data,
                                                          const T *query1) {
     // copy query to thread specific aligned and allocated memory (for distance
     // calculations we need aligned data)
@@ -931,13 +922,12 @@ namespace diskann {
       }
     }
 
-    data.scratch.reset();
     return query_norm;
   }
 
   template<typename T>
   void PQFlashIndex<T>::brute_force_beam_search(
-      ThreadData<T> &data, const float query_norm, const _u64 k_search,
+      ScratchGuard<T> &data, const float query_norm, const _u64 k_search,
       _s64 *indices, float *distances, const _u64 beam_width_param,
       IOContext &ctx, QueryStats *stats,
       const knowhere::feder::diskann::FederResultUniq &feder,
@@ -1093,20 +1083,15 @@ namespace diskann {
       throw ANNException("Beamwidth can not be higher than MAX_N_SECTOR_READS",
                          -1, __FUNCSIG__, __FILE__, __LINE__);
 
-    ThreadData<T> data = this->thread_data.pop();
-    while (data.scratch.sector_scratch == nullptr) {
-      this->thread_data.wait_for_push_notify();
-      data = this->thread_data.pop();
-    }
+    ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
     auto query_norm_opt = init_thread_data(data, query1);
     if (!query_norm_opt.has_value()) {
       // return an empty answer when calcu a zero point
-      this->thread_data.push(data);
-      this->thread_data.push_notify_all();
       return;
     }
     float query_norm = query_norm_opt.value();
-    auto  ctx = this->reader->get_ctx();
+    auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     size_t bv_cnt = 0;
 
@@ -1131,9 +1116,6 @@ namespace diskann {
       if (bv_cnt >= bitset_view.size() * filter_threshold) {
         brute_force_beam_search(data, query_norm, k_search, indices, distances,
                                 beam_width, ctx, stats, feder, bitset_view, this);
-        this->thread_data.push(data);
-        this->thread_data.push_notify_all();
-        this->reader->put_ctx(ctx);
         return;
       }
     }
@@ -1142,9 +1124,6 @@ namespace diskann {
     if (k_search > 0.5 * (num_points - bv_cnt)) {
       brute_force_beam_search(data, query_norm, k_search, indices, distances,
                               beam_width, ctx, stats, feder, bitset_view, this);
-      this->thread_data.push(data);
-      this->thread_data.push_notify_all();
-      this->reader->put_ctx(ctx);
       return;
     }
 
@@ -1190,7 +1169,7 @@ namespace diskann {
     };
     Timer                 cpu_timer;
     std::vector<Neighbor> retset(l_search + 1);
-    tsl::robin_set<_u64> &visited = *(query_scratch->visited);
+    tsl::robin_set<_u64> &visited = query_scratch->visited;
 
     std::vector<Neighbor> full_retset;
     full_retset.reserve(4096);
@@ -1506,9 +1485,6 @@ namespace diskann {
       }
     }
 
-    this->thread_data.push(data);
-    this->thread_data.push_notify_all();
-    this->reader->put_ctx(ctx);
 
     if (stats != nullptr) {
       stats->total_us = (double) query_timer.elapsed();
@@ -1522,20 +1498,15 @@ namespace diskann {
   void PQFlashIndex<T>::calc_dist_by_ids(const T *query_, const int64_t *ids,
                                          const int64_t n,
                                          float *const  output_dists) {
-    ThreadData<T> data = this->thread_data.pop();
-    while (data.scratch.sector_scratch == nullptr) {
-      this->thread_data.wait_for_push_notify();
-      data = this->thread_data.pop();
-    }
+    ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
     auto query_norm_opt = init_thread_data(data, query_);
     if (!query_norm_opt.has_value()) {
-      this->thread_data.push(data);
-      this->thread_data.push_notify_all();
       return;
     }
     float query_norm = query_norm_opt.value();
 
-    auto     ctx = this->reader->get_ctx();
+    auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
     auto     query_scratch = &(data.scratch);
     const T *query = data.scratch.aligned_query_T;
 
@@ -1556,9 +1527,6 @@ namespace diskann {
         }
       }
 
-      this->reader->put_ctx(ctx);
-      this->thread_data.push(data);
-      this->thread_data.push_notify_all();
     };
 
     // First, check cache for vectors and calculate distances
@@ -1607,9 +1575,6 @@ namespace diskann {
         {AioContextPool::GetGlobalAioPool()->max_events_per_ctx(),
         defaults::MAX_N_SECTOR_READS, sectors_to_visit.size()});
     if (batch_size == 0) {
-      this->reader->put_ctx(ctx);
-      this->thread_data.push(data);
-      this->thread_data.push_notify_all();
       return;
     }
     std::vector<AlignedRead> frontier_read_reqs;
@@ -1693,24 +1658,27 @@ namespace diskann {
 
   template<typename T>
   void PQFlashIndex<T>::get_vector_by_ids(const int64_t *ids, const int64_t n,
-                                          T *output_data) {
+                                           T *output_data) {
+    if (use_disk_index_pq)
+      throw ANNException("Cannot retrieve raw vectors from disk PQ codes", -1);
     auto sectors_to_visit =
         get_sectors_layout_and_write_data_from_cache(ids, n, output_data);
     if (0 == sectors_to_visit.size()) {
       return;
     }
 
-    ThreadData<T> data = this->thread_data.pop();
-    while (data.scratch.sector_scratch == nullptr) {
-      this->thread_data.wait_for_push_notify();
-      data = this->thread_data.pop();
-    }
-
     const size_t batch_size =
         std::min(AioContextPool::GetGlobalAioPool()->max_events_per_ctx(),
                  std::min(defaults::MAX_N_SECTOR_READS / 2UL, sectors_to_visit.size()));
-    const size_t half_buf_idx = defaults::MAX_N_SECTOR_READS / 2 * read_len_for_node;
-    char        *sector_scratch = data.scratch.sector_scratch;
+    // Vector retrieval can run on an external thread. Allocate only its two
+    // overlapping I/O batches and release them when this call returns.
+    const size_t half_buf_idx = batch_size * read_len_for_node;
+    const size_t buffers = sectors_to_visit.size() > batch_size ? 2 : 1;
+    std::unique_ptr<void, decltype(&aligned_free)> sectors(
+        std::aligned_alloc(defaults::SECTOR_LEN, buffers * half_buf_idx), aligned_free);
+    if (!sectors)
+      throw std::bad_alloc();
+    auto *sector_scratch = static_cast<char *>(sectors.get());
     std::vector<AlignedRead> frontier_read_reqs;
     frontier_read_reqs.reserve(batch_size);
 
@@ -1720,7 +1688,8 @@ namespace diskann {
       sector_offsets.emplace_back(it.first);
     }
 
-    auto                     ctx = this->reader->get_ctx();
+    auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
     const auto               sector_num = sector_offsets.size();
     const _u64               num_blocks = DIV_ROUND_UP(sector_num, batch_size);
     std::vector<AlignedRead> last_reqs;
@@ -1739,13 +1708,18 @@ namespace diskann {
       }
       rotate ^= 0x1;
       reader->submit_req(ctx, frontier_read_reqs);
-      for (const auto &req : last_reqs) {
-        auto  offset = req.offset;
-        char *sector_buf = static_cast<char *>(req.buf);
-        for (auto idx : sectors_to_visit.at(offset)) {
-          char *node_buf = get_offset_to_node(sector_buf, ids[idx]);
-          copy_vec_base_data(output_data, idx, node_buf);
+      try {
+        for (const auto &req : last_reqs) {
+          auto  offset = req.offset;
+          char *sector_buf = static_cast<char *>(req.buf);
+          for (auto idx : sectors_to_visit.at(offset)) {
+            char *node_buf = get_offset_to_node(sector_buf, ids[idx]);
+            copy_vec_base_data(output_data, idx, node_buf);
+          }
         }
+      } catch (...) {
+        reader->get_submitted_req(ctx, frontier_read_reqs.size());
+        throw;
       }
       reader->get_submitted_req(ctx, frontier_read_reqs.size());
     }
@@ -1759,10 +1733,6 @@ namespace diskann {
         copy_vec_base_data(output_data, idx, node_buf);
       }
     }
-
-    this->reader->put_ctx(ctx);
-    this->thread_data.push(data);
-    this->thread_data.push_notify_all();
   }
 
   template<typename T>
@@ -1806,14 +1776,9 @@ namespace diskann {
       return;
     }
 
-    ThreadData<T> data = this->thread_data.pop();
-    while (data.scratch.sector_scratch ==
-           nullptr) {  // wait thread_data release
-      this->thread_data.wait_for_push_notify();
-      data = this->thread_data.pop();
-    }
-    data.scratch.reset();
+    ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
     auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     // todo: switch to quant-bf
 
@@ -2012,10 +1977,6 @@ namespace diskann {
       workspace->move_last_full_retset_to_backup();
     }
 
-    // give back the memory buffer
-    this->reader->put_ctx(ctx);
-    this->thread_data.push(data);
-    this->thread_data.push_notify_all();
   }
 
   template<typename T>
@@ -2032,8 +1993,7 @@ namespace diskann {
   _u64 PQFlashIndex<T>::cal_size() {
     _u64 index_mem_size = 0;
     index_mem_size += sizeof(*this);
-    // thread data size:
-    index_mem_size += (_u64) this->thread_data.size() * get_thread_data_size();
+    // The executing thread owns query scratch across index lifetimes.
     // get cache size:
     auto num_cached_nodes = coord_cache.size();
     index_mem_size +=

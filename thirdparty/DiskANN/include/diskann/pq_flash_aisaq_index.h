@@ -10,15 +10,6 @@
 
 #pragma once
 namespace diskann {
-    template<typename T>
-    struct AisaqThreadData{
-        class AisaqPQReaderContext *aisaq_pq_reader_ctx = nullptr;
-        uint32_t aisaq_max_read_nodes;
-        std::vector<uint64_t> aisaq_scratch_mem_offset;
-        NeighborPriorityQueue retset;
-        std::vector<Neighbor> full_retset;
-    };
-
 class AisaqPQDataGetter: public PQDataGetter {
 	_u8* _pq_data;
 	uint32_t* _aisaq_rearranged_vectors_map;
@@ -95,7 +86,6 @@ public:
     T *offset_to_node_coords(char *node_buf);
 
     char *aisaq_offset_to_node_aisaq_data(char *node_buf);
-    uint64_t aisaq_get_thread_data_size();
     uint64_t aisaq_cal_size();
     int aisaq_init(const diskann::aisaq_pq_io_engine pq_io_engine, const char *index_prefix);
     std::vector<bool> read_nodes(const std::vector<uint32_t> &node_ids,
@@ -141,8 +131,6 @@ public:
     
     void load_cache_list(std::vector<uint32_t> &node_list);
     
-    void setup_thread_data(uint64_t nthreads);
-    
     uint64_t get_n_chunks();
     
     uint32_t get_max_node_len();
@@ -179,7 +167,6 @@ public:
     
     bool _reorder_data_exists = false;
     
-    ConcurrentQueue<AisaqThreadData <T>> aisaq_thread_data;
     std::string index_prefix;
 };
 } // namespace diskann
