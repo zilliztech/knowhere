@@ -5,6 +5,7 @@
 #include <cassert>
 #include <condition_variable>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -57,23 +58,41 @@ namespace diskann {
         nullptr;          // MUST BE AT LEAST [MAX_N_SECTOR_READS * SECTOR_LEN]
     _u64 sector_idx = 0;  // index of next [SECTOR_LEN] scratch to use
 
-    NavigationDistanceComputer *navigation = nullptr;
-    float                      *aligned_dist_scratch = nullptr;
+    NavigationScratch navigation;
+    float *aligned_dist_scratch = nullptr;
     T     *aligned_query_T = nullptr;
     float *aligned_query_float = nullptr;
 
-    tsl::robin_set<_u64> *visited = nullptr;
+    tsl::robin_set<_u64> visited;
 
-    void reset() {
-      sector_idx = 0;
-      visited->clear();  // does not deallocate memory.
-    }
-    
-    };
+    QueryScratch() : visited(4096) {}
+    ~QueryScratch();
+    QueryScratch(const QueryScratch &) = delete;
+    QueryScratch &operator=(const QueryScratch &) = delete;
 
+    void prepare(_u64 aligned_dim, _u64 read_len_for_node);
+    bool in_use = false;
+
+   private:
+    _u64 dim_capacity = 0;
+    _u64 read_capacity = 0;
+  };
+
+  // Borrow the thread's scratch for one synchronous operation. Nested calls
+  // need independent storage so they cannot resize or reset the outer query.
   template<typename T>
-  struct ThreadData {
-    QueryScratch<T> scratch;
+  class ScratchGuard {
+    std::unique_ptr<QueryScratch<T>> fallback;
+
+   public:
+    ScratchGuard(_u64 aligned_dim, _u64 read_len_for_node);
+    ~ScratchGuard() {
+      scratch.in_use = false;
+    }
+    ScratchGuard(const ScratchGuard &) = delete;
+    ScratchGuard &operator=(const ScratchGuard &) = delete;
+
+    QueryScratch<T> &scratch;
   };
 
   /** Algorithm Introduction for diskann-iterator
@@ -254,9 +273,6 @@ namespace diskann {
 
   protected:
     void use_medoids_data_as_centroids();
-    void setup_thread_data(_u64 nthreads);
-    void destroy_thread_data();
-    _u64 get_thread_data_size();
 
    //private:
     // sector # on disk where node_id is present with in the graph part
@@ -276,14 +292,14 @@ namespace diskann {
 
     // Init thread data and returns query norm if avaialble.
     // If there is no value, there is nothing to do with the given query
-    std::optional<float> init_thread_data(ThreadData<T> &data, const T *query1);
+    std::optional<float> init_thread_data(ScratchGuard<T> &data, const T *query1);
 
     // Brute force search for the given query. Use beam search rather than
     // sending whole bunch of requests at once to avoid all threads sending I/O
     // requests and the time overlaps.
     // The beam width is adjusted in the function.
     void brute_force_beam_search(
-        ThreadData<T> &data, const float query_norm, const _u64 k_search,
+        ScratchGuard<T> &data, const float query_norm, const _u64 k_search,
         _s64 *indices, float *distances, const _u64 beam_width_param,
         IOContext &ctx, QueryStats *stats,
         const knowhere::feder::diskann::FederResultUniq &feder,
@@ -296,8 +312,9 @@ namespace diskann {
     // queries. The first call ranks the unfiltered points by navigation
     // distance (memory only); each call then refines the next window from disk
     // if fewer than `lsearch` refined results are left unconsumed.
-    void iterator_brute_force_next_batch(IteratorWorkspace<T> *workspace,
-                                         ThreadData<T> &data, IOContext &ctx);
+    void iterator_brute_force_next_batch(
+        IteratorWorkspace<T> *workspace, ScratchGuard<T> &data, IOContext &ctx,
+        NavigationDistanceComputer &navigation);
 
     // Assign the index of ids to its corresponding sector and if it is in
     // cache, write to the output_data
@@ -400,9 +417,6 @@ namespace diskann {
     T                        *coord_cache_buf = nullptr;
     tsl::robin_map<_u32, T *> coord_cache;
 
-    // thread-specific scratch
-    ConcurrentQueue<ThreadData<T>> thread_data;
-    _u64                           max_nthreads;
     bool                           load_flag = false;
     std::atomic<bool>              count_visited_nodes = false;
     bool                           reorder_data_exists = false;

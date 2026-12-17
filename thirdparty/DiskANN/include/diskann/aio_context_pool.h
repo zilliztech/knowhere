@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <mutex>
 #include <queue>
 #include <libaio.h>
@@ -55,7 +56,22 @@ class AioContextPool {
     return max_events_;
   }
 
+  // A failed completion syscall leaves the number of pending writes unknown.
+  // io_destroy waits for them before the caller can reuse its read buffers.
+  void discard(io_context_t &ctx) {
+    std::scoped_lock lk(ctx_mtx_);
+    io_destroy(ctx);
+    std::erase(ctx_bak_, ctx);
+    ctx = nullptr;
+    if (ctx_bak_.empty()) {
+      stop_ = true;
+      ctx_cv_.notify_all();
+    }
+  }
+
   void push(io_context_t ctx) {
+    if (!ctx)
+      return;
     {
       std::scoped_lock lk(ctx_mtx_);
       ctx_q_.push(ctx);

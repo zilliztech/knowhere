@@ -146,6 +146,7 @@ public:
     
     bool _reorder_data_exists = false;
     
+    uint64_t _aisaq_slot_count = 0;
     ConcurrentQueue<AisaqThreadData <T>> aisaq_thread_data;
     std::string index_prefix;
 
