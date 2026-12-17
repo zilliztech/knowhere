@@ -428,6 +428,7 @@ class IndexNode : public Object {
      *
      * @param binset The BinarySet containing the serialized index.
      * @param config
+     * @param op_context Optional load context borrowed until deserialization completes.
      * @return Status indicating success or failure of the deserialization.
      *
      * @note
@@ -994,6 +995,7 @@ class IndexNode : public Object {
      *
      * @param binset The BinarySet containing the serialized index.
      * @param config
+     * @param op_context Optional load context borrowed until deserialization completes.
      * @return Status indicating success or failure of the deserialization.
      */
     virtual Status

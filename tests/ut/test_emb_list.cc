@@ -4359,7 +4359,7 @@ TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list]
     const int32_t NQ = 10;
     const int32_t TOPK = 8;
     const int EACH_EL_LEN = 10;
-    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    const auto version = GenTestEmbListVersionList();
 
     auto base_ds = GenEmbListDataSet(NB, DIM, 42, EACH_EL_LEN);
     auto query_ds = GenQueryEmbListDataSet(NQ, DIM, 7);

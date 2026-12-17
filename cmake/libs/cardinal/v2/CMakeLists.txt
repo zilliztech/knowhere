@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.26.4 FATAL_ERROR)
 project(knowhere CXX C)
 
-# Track the remote branch so checkout uses its latest fetched commit.
+# Track the companion Cardinal branch for the context-aware Deserialize API.
 set(CARDINAL_VERSION origin/codex/shared-admission-async-load)
 set(CARDINAL_REPO_URL "https://github.com/zilliztech/cardinal.git")
 

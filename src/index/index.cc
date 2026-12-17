@@ -801,18 +801,15 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index", 2);
+#endif
         res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), op_context);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         auto time = rc.ElapseFromBegin("done");
         time *= 0.001;  // convert to ms
         this->node->GetLoadLatencyMetric().Observe(time);
-#else
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), op_context);
-        if (res == Status::success) {
-            res = FinalizeNullableLoad(node, options, metric_type);
-        }
 #endif
         return res;
     });
