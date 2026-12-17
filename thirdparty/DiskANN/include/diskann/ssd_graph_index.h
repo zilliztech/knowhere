@@ -87,6 +87,7 @@ namespace diskann {
    public:
     ScratchGuard(_u64 aligned_dim, _u64 read_len_for_node);
     ~ScratchGuard() {
+      scratch.navigation.Release();
       scratch.in_use = false;
     }
     ScratchGuard(const ScratchGuard &) = delete;
@@ -314,7 +315,7 @@ namespace diskann {
     // if fewer than `lsearch` refined results are left unconsumed.
     void iterator_brute_force_next_batch(
         IteratorWorkspace<T> *workspace, ScratchGuard<T> &data, IOContext &ctx,
-        NavigationDistanceComputer &navigation);
+        NavigationDistanceComputer *navigation);
 
     // Assign the index of ids to its corresponding sector and if it is in
     // cache, write to the output_data
