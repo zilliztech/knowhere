@@ -121,7 +121,8 @@ class MinHashLSHNode : public IndexNode {
     Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override;
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
         LOG_KNOWHERE_ERROR_ << "minhash index doesn't support Deserialization from file.";
         return Status::not_implemented;
     }

@@ -666,7 +666,8 @@ IndexNode::DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_
 }
 
 Status
-IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_ptr<Config> config) {
+IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                                      milvus::OpContext* op_context) {
     auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
 
     auto metric_info_or = ParseEmbListMetric(cfg);
@@ -676,7 +677,7 @@ IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_p
     el_metric_type_ = metric_info_or.value().el_metric_type;
 
     cfg.metric_type = metric_info_or.value().sub_metric_type;
-    RETURN_IF_ERROR(DeserializeFromFile(filename, config));
+    RETURN_IF_ERROR(DeserializeFromFile(filename, config, op_context));
 
     if (!cfg.emb_list_meta_file_path.has_value() || cfg.emb_list_meta_file_path.value().empty()) {
         LOG_KNOWHERE_WARNING_ << "emb_list_meta_file is empty, but metric type is emb_list";

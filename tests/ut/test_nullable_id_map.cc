@@ -135,7 +135,8 @@ class NullableWrapperFakeIndexNode : public knowhere::IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<knowhere::Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<knowhere::Config> config,
+                        milvus::OpContext* op_context) override {
         return Status::success;
     }
 
@@ -281,7 +282,8 @@ class CapturingBitsetFakeIndexNode : public knowhere::IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<knowhere::Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<knowhere::Config> config,
+                        milvus::OpContext* op_context) override {
         return Status::success;
     }
 

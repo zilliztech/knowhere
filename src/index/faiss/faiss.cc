@@ -389,7 +389,8 @@ class FaissIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
         const auto* fc = static_cast<const FaissConfig*>(config.get());
         const bool use_mmap = fc->enable_mmap.value_or(false);
         try {

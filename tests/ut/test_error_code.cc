@@ -68,7 +68,7 @@ class ThrowingIndexNode : public knowhere::IndexNode {
     }
 
     knowhere::Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>, milvus::OpContext* op_context) override {
         throw std::runtime_error("boom deserialize file");
     }
 

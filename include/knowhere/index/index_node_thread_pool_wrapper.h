@@ -98,8 +98,9 @@ class IndexNodeThreadPoolWrapper : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
-        return index_node_->DeserializeFromFile(filename, move(cfg));
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override {
+        return index_node_->DeserializeFromFile(filename, move(cfg), op_context);
     }
 
     std::unique_ptr<BaseConfig>

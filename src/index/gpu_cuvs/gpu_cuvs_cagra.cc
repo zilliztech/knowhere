@@ -169,7 +169,7 @@ class GpuCuvsCagraHybridIndexNode : public GpuCuvsCagraIndexNode<DataType> {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         return Status::not_implemented;
     }
 

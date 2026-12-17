@@ -113,7 +113,9 @@ class BaseFlatIndexNode : public IndexNode {
     }
 
     virtual Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
+        load_context = op_context;
         LOG_KNOWHERE_INFO_ << "BaseFlatIndexNode::DeserializeFromFile()";
         return Status::success;
     }
@@ -470,7 +472,7 @@ TEST_CASE("Test index node") {
 #pragma GCC diagnostic pop
 }
 
-TEST_CASE("Deserialize forwards OpContext through index wrappers", "[load_context]") {
+TEST_CASE("Deserialization forwards OpContext through index wrappers", "[load_context]") {
     const std::string route = GENERATE("direct", "data-mock", "thread-pool", "mrl");
     CAPTURE(route);
     const auto version = Version::GetCurrentVersion().VersionNumber();
@@ -499,5 +501,14 @@ TEST_CASE("Deserialize forwards OpContext through index wrappers", "[load_contex
     REQUIRE(index.Deserialize(binary, config, {}, &context) == Status::success);
     REQUIRE(node->load_context == &context);
     REQUIRE(index.Deserialize(binary, config) == Status::success);
+    REQUIRE(node->load_context == nullptr);
+
+    if (route == "mrl") {
+        REQUIRE(index.DeserializeFromFile("unused", config, {}, &context) == Status::not_implemented);
+        return;
+    }
+    REQUIRE(index.DeserializeFromFile("unused", config, {}, &context) == Status::success);
+    REQUIRE(node->load_context == &context);
+    REQUIRE(index.DeserializeFromFile("unused", config) == Status::success);
     REQUIRE(node->load_context == nullptr);
 }

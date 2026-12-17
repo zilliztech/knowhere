@@ -107,7 +107,8 @@ class NullableFakeIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
+        load_context = op_context;
         ++file_loads;
         return load_status;
     }
@@ -452,7 +453,10 @@ TEST_CASE("Embedding list deserialization forwards the load context and cancella
     milvus::OpContext context;
     const Json list_config{{meta::METRIC_TYPE, metric::MAX_SIM_L2}};
 
-    REQUIRE(index.Deserialize(BinarySet{}, list_config, {}, &context) == Status::cancelled);
+    const auto from_file = GENERATE(false, true);
+    const auto status = from_file ? index.DeserializeFromFile("unused", list_config, {}, &context)
+                                  : index.Deserialize(BinarySet{}, list_config, {}, &context);
+    REQUIRE(status == Status::cancelled);
     REQUIRE(backend->load_context == &context);
     REQUIRE(backend->finalizes == 0);
 }

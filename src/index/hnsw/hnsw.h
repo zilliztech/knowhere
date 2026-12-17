@@ -540,7 +540,8 @@ class HnswIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override {
         if (index_) {
             delete index_;
         }

@@ -303,7 +303,8 @@ class Index {
                 milvus::OpContext* op_context = nullptr) noexcept;
 
     Status
-    DeserializeFromFile(const std::string& filename, const Json& json = {}, const LoadOptions& options = {}) noexcept;
+    DeserializeFromFile(const std::string& filename, const Json& json = {}, const LoadOptions& options = {},
+                        milvus::OpContext* op_context = nullptr) noexcept;
 
     int64_t
     Dim() const noexcept;

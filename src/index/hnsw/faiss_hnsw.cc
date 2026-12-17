@@ -262,7 +262,8 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
         auto cfg = static_cast<const knowhere::BaseConfig&>(*config);
 
         int io_flags = 0;
@@ -2393,11 +2394,12 @@ class HNSWIndexNodeWithFallback : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
         if (use_base_index) {
-            return base_index->DeserializeFromFile(filename, config);
+            return base_index->DeserializeFromFile(filename, config, op_context);
         } else {
-            return fallback_search_index->DeserializeFromFile(filename, config);
+            return fallback_search_index->DeserializeFromFile(filename, config, op_context);
         }
     }
 
@@ -2611,11 +2613,12 @@ class HNSWIndexNodeWithFallback : public IndexNode {
     }
 
     Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config,
+                              milvus::OpContext* op_context) override {
         if (use_base_index) {
-            return base_index->DeserializeFromFileIfNeed(filename, std::move(config));
+            return base_index->DeserializeFromFileIfNeed(filename, std::move(config), op_context);
         } else {
-            return fallback_search_index->DeserializeFromFileIfNeed(filename, std::move(config));
+            return fallback_search_index->DeserializeFromFileIfNeed(filename, std::move(config), op_context);
         }
     }
 
@@ -3161,7 +3164,7 @@ class BaseFaissRegularIndexHNSWRaBitQNode : public BaseFaissRegularIndexHNSWNode
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         try {
             faiss::FileIOReader reader(filename.c_str());
             return LoadRaBitQ(reader);

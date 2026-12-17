@@ -233,7 +233,8 @@ class SvsIvfIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override {
         auto base_cfg = static_cast<const knowhere::BaseConfig&>(*cfg);
         int io_flags = 0;
         if (base_cfg.enable_mmap.value()) {

@@ -474,7 +474,7 @@ MRLIndexNode::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, 
 }
 
 Status
-MRLIndexNode::DeserializeFromFile(const std::string&, std::shared_ptr<Config>) {
+MRLIndexNode::DeserializeFromFile(const std::string&, std::shared_ptr<Config>, milvus::OpContext* op_context) {
     return Status::not_implemented;
 }
 

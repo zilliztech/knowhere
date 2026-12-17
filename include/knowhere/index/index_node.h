@@ -448,10 +448,12 @@ class IndexNode : public Object {
      *
      * @param filename Path to the file containing the serialized index.
      * @param config
+     * @param op_context Optional load context borrowed until deserialization completes.
      * @return Status indicating success or failure of the deserialization.
      */
     virtual Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) = 0;
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context = nullptr) = 0;
 
     virtual std::unique_ptr<BaseConfig>
     CreateConfig() const = 0;
@@ -1020,15 +1022,16 @@ class IndexNode : public Object {
     }
 
     virtual Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config) {
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config,
+                              milvus::OpContext* op_context = nullptr) {
         auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
         auto el_metric_type_or = get_el_metric_type(cfg.metric_type.value());
         if (!el_metric_type_or.has_value()) {
             // not emb_list, use the default deserialize method
-            return DeserializeFromFile(filename, config);
+            return DeserializeFromFile(filename, config, op_context);
         }
 
-        return DeserializeEmbListFromFile(filename, config);
+        return DeserializeEmbListFromFile(filename, config, op_context);
     }
 
     virtual expected<DataSetPtr>
@@ -1111,7 +1114,8 @@ class IndexNode : public Object {
      * @brief Deserialize emb_list: base index, strategy, and optional raw index from files.
      */
     Status
-    DeserializeEmbListFromFile(const std::string& filename, std::shared_ptr<Config> config);
+    DeserializeEmbListFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                               milvus::OpContext* op_context = nullptr);
 
     /**
      * @brief Search embedding-list queries through the selected strategy.

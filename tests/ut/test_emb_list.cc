@@ -4323,7 +4323,7 @@ class CancelAtRerankIndexNode : public knowhere::IndexNode {
         return knowhere::Status::not_implemented;
     }
     knowhere::Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>, milvus::OpContext* op_context) override {
         return knowhere::Status::not_implemented;
     }
     std::unique_ptr<knowhere::BaseConfig>
