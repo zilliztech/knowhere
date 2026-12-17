@@ -19,12 +19,15 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "diskann/aisaq_pq_reader.h"
 #include "diskann/diskann_gpu.h"
 #include "diskann/linux_aligned_file_reader.h"
+#include "diskann/pq_flash_aisaq_index.h"
 #include "diskann/pq_flash_index.h"
 #include "diskann/utils.h"
 #include "filemanager/FileManager.h"
 #include "filemanager/impl/LocalFileManager.h"
+#include "folly/ScopeGuard.h"
 #include "index/diskann/diskann_config.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/knowhere_check.h"
@@ -84,6 +87,73 @@ constexpr float kL2RangeAp = 0.9;
 constexpr float kIpRangeAp = 0.9;
 constexpr float kCosineRangeAp = 0.9;
 }  // namespace
+TEST_CASE("AiSAQ drains pending reads on detach and rejects truncated PQ codes", "[diskann][scratch]") {
+    const auto path = (fs::current_path() / "aisaq_scratch_test.bin").string();
+    auto cleanup = folly::makeGuard([&] { fs::remove(path); });
+    std::vector<uint8_t> codes(24, 42);
+    diskann::save_bin<uint8_t>(path, codes.data(), 3, 8);
+    std::unique_ptr<diskann::AisaqPQReader> reader(
+        diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), false));
+    REQUIRE(reader);
+    auto pool = AioContextPool::GetGlobalAioPool();
+    auto handle = pool->pop();
+    auto put = folly::makeGuard([&] { pool->push(handle); });
+    auto* ctx = reader->create_context(1);
+    REQUIRE(ctx);
+    auto destroy = folly::makeGuard([&] { diskann::AisaqPQReader::destroy_context(*ctx); });
+    reader->set_io_ctx(*ctx, &handle);
+    uint32_t id = 2, count = 0, pos = 0;
+    uint8_t* code = nullptr;
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(count == 1);
+    reader->set_io_ctx(*ctx, nullptr);
+    io_event event;
+    timespec timeout{};
+    REQUIRE(io_getevents(handle, 0, 1, &event, &timeout) == 0);
+
+    // The final unpadded block is valid, but losing one code byte is not.
+    reader->set_io_ctx(*ctx, &handle);
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
+    REQUIRE(count == 1);
+    REQUIRE(code[7] == 42);
+    reader->read_pq_vectors_done(*ctx);
+    reader->set_io_ctx(*ctx, nullptr);
+
+    // A worker can outlive its index. Use another inode with the same page numbers.
+    reader.reset();
+    fs::remove(path);
+    std::fill(codes.begin(), codes.end(), 17);
+    diskann::save_bin<uint8_t>(path, codes.data(), 3, 8);
+    reader.reset(diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), false));
+    REQUIRE(reader);
+    REQUIRE(reader->compatible_context(*ctx, 1));
+    REQUIRE_FALSE(reader->compatible_context(*ctx, 2));
+    reader->set_io_ctx(*ctx, &handle);
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
+    REQUIRE(count == 1);
+    REQUIRE(code[7] == 17);
+    reader->read_pq_vectors_done(*ctx);
+
+    fs::resize_file(path, fs::file_size(path) - 1);
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) != 0);
+    reader->set_io_ctx(*ctx, nullptr);
+}
+
+TEST_CASE("DiskANN rejects disk PQ before copying raw coordinates", "[diskann][scratch]") {
+    struct CompressedIndex : diskann::PQFlashIndex<float> {
+        CompressedIndex() : PQFlashIndex(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2) {
+            use_disk_index_pq = true;
+        }
+    } index;
+    int64_t id = 0;
+    float out = -1;
+    REQUIRE_THROWS_AS(index.get_vector_by_ids(&id, 1, &out), diskann::ANNException);
+    REQUIRE(out == -1);
+}
+
 TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {
     constexpr auto sector = diskann::defaults::SECTOR_LEN;
     char* buffer = nullptr;
@@ -119,9 +189,11 @@ TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[dis
         REQUIRE(next.scratch.aligned_query_T[127] == 0);
         REQUIRE(next.scratch.aligned_query_float[127] == 0);
         REQUIRE(next.scratch.coord_scratch[127] == 0);
+        next.scratch.visited.reserve(100000);
     }
     {
         diskann::ScratchGuard<float> larger(256, 2 * sector);
+        REQUIRE(larger.scratch.visited.bucket_count() < 100000);
         REQUIRE(larger.scratch.aligned_query_T[255] == 0);
         REQUIRE(reinterpret_cast<uintptr_t>(larger.scratch.sector_scratch) % sector == 0);
         buffer = larger.scratch.sector_scratch;
@@ -511,7 +583,21 @@ TEST_CASE("Test DiskANN CalcDistByIDs with all vectors cached", "[diskann]") {
     // The same on-disk index must have the same footprint for different worker counts.
     {
         using Index = diskann::PQFlashIndex<knowhere::fp16>;
-        Index one(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::COSINE);
+        struct CountingReader : LinuxAlignedFileReader {
+            io_context_t
+            get_ctx() override {
+                ++borrowed;
+                return LinuxAlignedFileReader::get_ctx();
+            }
+            void
+            put_ctx(io_context_t ctx) override {
+                --borrowed;
+                LinuxAlignedFileReader::put_ctx(ctx);
+            }
+            int borrowed = 0;
+        };
+        auto reader = std::make_shared<CountingReader>();
+        Index one(reader, diskann::Metric::COSINE);
         Index many(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::COSINE);
         REQUIRE(one.load(1, kCOSINEIndexPrefix.c_str()) == 0);
         REQUIRE(many.load(8, kCOSINEIndexPrefix.c_str()) == 0);
@@ -522,13 +608,21 @@ TEST_CASE("Test DiskANN CalcDistByIDs with all vectors cached", "[diskann]") {
         int64_t id = 0;
         float distance = 0;
         one.cached_beam_search(base_ptr, 1, 32, &id, &distance, 4, false, nullptr, nullptr,
-                               knowhere::BitsetView(mask.data(), kNumRows));
+                               knowhere::BitsetView(mask.data(), kNumRows, kNumRows));
         REQUIRE(id == -1);
+        REQUIRE(reader->borrowed == 0);
         one.cached_beam_search(base_ptr, 1, 32, &id, &distance, 4);
         REQUIRE(id >= 0);
         const auto expected = id;
         many.cached_beam_search(base_ptr, 1, 32, &id, &distance, 4);
         REQUIRE(id == expected);
+
+        fs::resize_file(diskann::get_disk_index_filename(kCOSINEIndexPrefix), diskann::defaults::SECTOR_LEN);
+        REQUIRE_THROWS_AS(one.cached_beam_search(base_ptr, 1, 32, &id, &distance, 4), diskann::ANNException);
+        REQUIRE(reader->borrowed == 0);
+        std::vector<knowhere::fp16> output(kDim);
+        REQUIRE_THROWS_AS(one.get_vector_by_ids(&cached_id, 1, output.data()), diskann::ANNException);
+        REQUIRE(reader->borrowed == 0);
     }
 
     fs::remove_all(kDir);
@@ -1030,6 +1124,21 @@ TEST_CASE("Test_AiSAQ_GetVectorByIds", "[diskann]") {
         diskann.Build(ds_ptr, json);
         knowhere::BinarySet binset;
         diskann.Serialize(binset);
+
+        // The same worker must be able to query a new index after the previous one is unloaded.
+        auto load_and_search = [&](uint32_t workers) {
+            diskann::PQFlashAisaqIndex<float> index(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2);
+            REQUIRE(index.aisaq_load(workers, kL2IndexPrefix.c_str()) == 0);
+            REQUIRE(index.aisaq_init(diskann::aisaq_pq_io_engine_aio, kL2IndexPrefix.c_str()) == 0);
+            int64_t id = -1;
+            float distance = -1;
+            index.aisaq_cached_beam_search(base_ptr, 1, 32, &id, &distance, 4);
+            REQUIRE(id >= 0);
+            return std::make_tuple(index.aisaq_cal_size(), id, distance);
+        };
+        const auto one = load_and_search(1);
+        REQUIRE(one == load_and_search(8));
+
         {
             std::vector<double> cache_sizes = {0};
             for (const auto cache_size : cache_sizes) {

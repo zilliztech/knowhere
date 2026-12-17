@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <mutex>
 #include <queue>
 #include <libaio.h>
@@ -28,7 +29,47 @@ class AioContextPool {
     return max_events_;
   }
 
+  // A failed completion syscall leaves the number of pending reads unknown.
+  // Retire the exclusive borrower before its buffers can be released. Neither
+  // waiting for kernel I/O nor creating a replacement holds the queue lock.
+  void discard(io_context_t &ctx) {
+    if (!ctx)
+      return;
+    auto old = ctx;
+    ctx = nullptr;
+    {
+      std::scoped_lock lk(ctx_mtx_);
+      auto it = std::find(ctx_bak_.begin(), ctx_bak_.end(), old);
+      assert(it != ctx_bak_.end());
+      ctx_bak_.erase(it);
+      ++replacing_;
+    }
+    while (io_destroy(old) == -EINTR) {
+    }
+    io_context_t replacement = nullptr;
+    int rc;
+    do {
+      rc = io_setup(max_events_, &replacement);
+    } while (rc == -EINTR);
+    {
+      std::scoped_lock lk(ctx_mtx_);
+      --replacing_;
+      if (rc == 0 && !stop_) {
+        ctx_bak_.push_back(replacement);
+        ctx_q_.push(replacement);
+        replacement = nullptr;
+      } else if (ctx_bak_.empty() && replacing_ == 0) {
+        stop_ = true;
+      }
+    }
+    ctx_cv_.notify_all();
+    if (rc == 0 && replacement)
+      io_destroy(replacement);
+  }
+
   void push(io_context_t ctx) {
+    if (!ctx)
+      return;
     {
       std::scoped_lock lk(ctx_mtx_);
       ctx_q_.push(ctx);
@@ -38,13 +79,9 @@ class AioContextPool {
 
   io_context_t pop() {
     std::unique_lock lk(ctx_mtx_);
-    if (stop_) {
-      return nullptr;
-    }
-    ctx_cv_.wait(lk, [this] { return ctx_q_.size(); });
-    if (stop_) {
-      return nullptr;
-    }
+    ctx_cv_.wait(lk, [this] { return stop_ || !ctx_q_.empty(); });
+    if (stop_)
+      throw diskann::ANNException("No available AIO contexts", -1);
     auto ret = ctx_q_.front();
     ctx_q_.pop();
     return ret;
@@ -91,7 +128,10 @@ class AioContextPool {
   }
 
   ~AioContextPool() {
-    stop_ = true;
+    {
+      std::scoped_lock lk(ctx_mtx_);
+      stop_ = true;
+    }
     for (auto ctx : ctx_bak_) {
       io_destroy(ctx);
     }
@@ -104,6 +144,7 @@ class AioContextPool {
   std::mutex                ctx_mtx_;
   std::condition_variable   ctx_cv_;
   bool                      stop_ = false;
+  size_t                    replacing_ = 0;
   size_t                    num_ctx_;
   size_t                    max_events_;
   inline static size_t           global_aio_pool_size = 0;

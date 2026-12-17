@@ -8,6 +8,7 @@
 #include "diskann/percentile_stats.h"
 
 #include <algorithm>
+#include <folly/ScopeGuard.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -279,7 +280,13 @@ namespace diskann {
     std::fill_n(aligned_query_T, aligned_dim, T{});
     std::fill_n(aligned_query_float, aligned_dim, 0.0f);
     sector_idx = 0;
-    visited.clear();
+    // Keep an unusually large traversal from making every later clear on
+    // this worker scan its entire hash table.
+    constexpr size_t max_retained_buckets = 65536;
+    if (visited.bucket_count() > max_retained_buckets)
+      visited = tsl::robin_set<_u64>(4096);
+    else if (!visited.empty())
+      visited.clear();
   }
 
   namespace {
@@ -311,6 +318,7 @@ namespace diskann {
                         << " points) into memory...";
 
     auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     if (nhood_cache_buf == nullptr) {
       nhood_cache_buf =
@@ -334,6 +342,10 @@ namespace diskann {
       _u64 end_idx = (std::min)(num_cached_nodes, (block + 1) * BLOCK_SIZE);
       std::vector<AlignedRead>             read_reqs;
       std::vector<std::pair<_u32, char *>> nhoods;
+      auto release_buffers = folly::makeGuard([&] {
+        for (const auto &nhood : nhoods)
+          aligned_free(nhood.second);
+      });
       for (_u64 node_idx = start_idx; node_idx < end_idx; node_idx++) {
         AlignedRead read;
         char       *buf = nullptr;
@@ -369,11 +381,9 @@ namespace diskann {
           coord_cache.insert(std::make_pair(nhood.first, cached_coords));
           nhood_cache.insert(std::make_pair(nhood.first, cnhood));
         }
-        aligned_free(nhood.second);
         node_idx++;
       }
     }
-    this->reader->put_ctx(ctx);
     LOG_KNOWHERE_DEBUG_ << "done.";
   }
 
@@ -519,6 +529,7 @@ namespace diskann {
     node_list.clear();
 
     auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     std::unique_ptr<tsl::robin_set<unsigned>> cur_level, prev_level;
     cur_level = std::make_unique<tsl::robin_set<unsigned>>();
@@ -561,6 +572,10 @@ namespace diskann {
             (std::min)((block + 1) * BLOCK_SIZE, nodes_to_expand.size());
         std::vector<AlignedRead>             read_reqs;
         std::vector<std::pair<_u32, char *>> nhoods;
+        auto release_buffers = folly::makeGuard([&] {
+          for (const auto &nhood : nhoods)
+            aligned_free(nhood.second);
+        });
         for (size_t cur_pt = start; cur_pt < end; cur_pt++) {
           char *buf = nullptr;
           alloc_aligned((void **) &buf, read_len_for_node, diskann::defaults::SECTOR_LEN);
@@ -594,7 +609,6 @@ namespace diskann {
               finish_flag = true;
             }
           }
-          aligned_free(nhood.second);
         }
       }
 
@@ -620,7 +634,6 @@ namespace diskann {
                         << node_list.size() - prev_node_list_size
                         << ", #nodes thus far: " << node_list.size();
 
-    this->reader->put_ctx(ctx);
 
     LOG(INFO) << "done";
   }
@@ -643,6 +656,7 @@ namespace diskann {
     std::vector<T> coords(aligned_dim);
     T *medoid_coords = coords.data();
     auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     LOG(INFO) << "Loading centroid data from medoids vector data of "
               << num_medoids << " medoid(s)";
@@ -672,8 +686,6 @@ namespace diskann {
       }
     }
 
-    // return ctx
-    this->reader->put_ctx(ctx);
   }
 
   template<typename T>
@@ -1078,7 +1090,8 @@ namespace diskann {
       return;
     }
     float query_norm = query_norm_opt.value();
-    auto  ctx = this->reader->get_ctx();
+    auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     size_t bv_cnt = 0;
 
@@ -1097,14 +1110,12 @@ namespace diskann {
             distances[i] = -1;
           }
         }
-        this->reader->put_ctx(ctx);
         return;
       }
 
       if (bv_cnt >= bitset_view.size() * filter_threshold) {
         brute_force_beam_search(data, query_norm, k_search, indices, distances,
                                 beam_width, ctx, stats, feder, bitset_view, this);
-        this->reader->put_ctx(ctx);
         return;
       }
     }
@@ -1113,7 +1124,6 @@ namespace diskann {
     if (k_search > 0.5 * (num_points - bv_cnt)) {
       brute_force_beam_search(data, query_norm, k_search, indices, distances,
                               beam_width, ctx, stats, feder, bitset_view, this);
-      this->reader->put_ctx(ctx);
       return;
     }
 
@@ -1475,7 +1485,6 @@ namespace diskann {
       }
     }
 
-    this->reader->put_ctx(ctx);
 
     if (stats != nullptr) {
       stats->total_us = (double) query_timer.elapsed();
@@ -1496,7 +1505,8 @@ namespace diskann {
     }
     float query_norm = query_norm_opt.value();
 
-    auto     ctx = this->reader->get_ctx();
+    auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
     auto     query_scratch = &(data.scratch);
     const T *query = data.scratch.aligned_query_T;
 
@@ -1517,7 +1527,6 @@ namespace diskann {
         }
       }
 
-      this->reader->put_ctx(ctx);
     };
 
     // First, check cache for vectors and calculate distances
@@ -1566,7 +1575,6 @@ namespace diskann {
         {AioContextPool::GetGlobalAioPool()->max_events_per_ctx(),
         defaults::MAX_N_SECTOR_READS, sectors_to_visit.size()});
     if (batch_size == 0) {
-      this->reader->put_ctx(ctx);
       return;
     }
     std::vector<AlignedRead> frontier_read_reqs;
@@ -1650,20 +1658,27 @@ namespace diskann {
 
   template<typename T>
   void PQFlashIndex<T>::get_vector_by_ids(const int64_t *ids, const int64_t n,
-                                          T *output_data) {
+                                           T *output_data) {
+    if (use_disk_index_pq)
+      throw ANNException("Cannot retrieve raw vectors from disk PQ codes", -1);
     auto sectors_to_visit =
         get_sectors_layout_and_write_data_from_cache(ids, n, output_data);
     if (0 == sectors_to_visit.size()) {
       return;
     }
 
-    ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
-
     const size_t batch_size =
         std::min(AioContextPool::GetGlobalAioPool()->max_events_per_ctx(),
                  std::min(defaults::MAX_N_SECTOR_READS / 2UL, sectors_to_visit.size()));
-    const size_t half_buf_idx = defaults::MAX_N_SECTOR_READS / 2 * read_len_for_node;
-    char        *sector_scratch = data.scratch.sector_scratch;
+    // Vector retrieval can run on an external thread. Allocate only its two
+    // overlapping I/O batches and release them when this call returns.
+    const size_t half_buf_idx = batch_size * read_len_for_node;
+    const size_t buffers = sectors_to_visit.size() > batch_size ? 2 : 1;
+    std::unique_ptr<void, decltype(&aligned_free)> sectors(
+        std::aligned_alloc(defaults::SECTOR_LEN, buffers * half_buf_idx), aligned_free);
+    if (!sectors)
+      throw std::bad_alloc();
+    auto *sector_scratch = static_cast<char *>(sectors.get());
     std::vector<AlignedRead> frontier_read_reqs;
     frontier_read_reqs.reserve(batch_size);
 
@@ -1673,7 +1688,8 @@ namespace diskann {
       sector_offsets.emplace_back(it.first);
     }
 
-    auto                     ctx = this->reader->get_ctx();
+    auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
     const auto               sector_num = sector_offsets.size();
     const _u64               num_blocks = DIV_ROUND_UP(sector_num, batch_size);
     std::vector<AlignedRead> last_reqs;
@@ -1692,13 +1708,18 @@ namespace diskann {
       }
       rotate ^= 0x1;
       reader->submit_req(ctx, frontier_read_reqs);
-      for (const auto &req : last_reqs) {
-        auto  offset = req.offset;
-        char *sector_buf = static_cast<char *>(req.buf);
-        for (auto idx : sectors_to_visit.at(offset)) {
-          char *node_buf = get_offset_to_node(sector_buf, ids[idx]);
-          copy_vec_base_data(output_data, idx, node_buf);
+      try {
+        for (const auto &req : last_reqs) {
+          auto  offset = req.offset;
+          char *sector_buf = static_cast<char *>(req.buf);
+          for (auto idx : sectors_to_visit.at(offset)) {
+            char *node_buf = get_offset_to_node(sector_buf, ids[idx]);
+            copy_vec_base_data(output_data, idx, node_buf);
+          }
         }
+      } catch (...) {
+        reader->get_submitted_req(ctx, frontier_read_reqs.size());
+        throw;
       }
       reader->get_submitted_req(ctx, frontier_read_reqs.size());
     }
@@ -1712,8 +1733,6 @@ namespace diskann {
         copy_vec_base_data(output_data, idx, node_buf);
       }
     }
-
-    this->reader->put_ctx(ctx);
   }
 
   template<typename T>
@@ -1759,6 +1778,7 @@ namespace diskann {
 
     ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
     auto ctx = this->reader->get_ctx();
+    auto release_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     // todo: switch to quant-bf
 
@@ -1957,7 +1977,6 @@ namespace diskann {
       workspace->move_last_full_retset_to_backup();
     }
 
-    this->reader->put_ctx(ctx);
   }
 
   template<typename T>

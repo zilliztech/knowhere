@@ -19,7 +19,8 @@ namespace diskann {
         virtual const char *get_io_engine_name() = 0;
         virtual AisaqPQReaderContext *create_context(uint32_t max_ios) = 0;
         uint32_t get_context_size(AisaqPQReaderContext &ctx);
-        virtual void destroy_context(AisaqPQReaderContext &ctx) = 0;
+        static void destroy_context(AisaqPQReaderContext &ctx);
+        bool compatible_context(const AisaqPQReaderContext &ctx, uint32_t max_ios) const;
         virtual int read_pq_vectors_submit(AisaqPQReaderContext &ctx, const uint32_t *ids, const uint32_t n_ids, uint32_t &io_count) = 0;
         virtual int read_pq_vectors_wait_completion(AisaqPQReaderContext &ctx, uint32_t *read_vec, uint8_t **pq_vectors, uint32_t nr_events,
                 uint32_t max_events, uint32_t &rcount) = 0;
@@ -28,7 +29,9 @@ namespace diskann {
         bool set_page_cache_size(AisaqPQReaderContext &ctx, uint64_t page_cache_size_bytes);
         void hibernate(AisaqPQReaderContext &ctx);
         static void get_buffers_pool_info(uint64_t &total_allocated /* in bytes */, uint64_t &total_in_pool /* in bytes */);
-        void set_io_ctx(AisaqPQReaderContext &ctx, IOContext io_ctx);
+        // Borrow the caller's handle so a fatal completion error invalidates it
+        // for both the PQ and graph readers. Detach before returning the handle.
+        void set_io_ctx(AisaqPQReaderContext &ctx, IOContext *io_ctx);
     protected:
         AisaqPQReader();
         virtual int init_reader(const char *pq_file_path, bool rearranged) = 0;
@@ -41,7 +44,6 @@ namespace diskann {
         uint8_t *get_free_data_buffer(AisaqPQReaderContext &ctx);
         void add_pending_io_completion_event(AisaqPQReaderContext &ctx, uint32_t completed_index);
 
-        std::string m_pq_file_path;
         bool m_rearranged;
         uint32_t m_rearranged_pq_page_size; /* applicable with rearranged only */
         uint32_t m_rearranged_pq_vectors_per_page; /* applicable with rearranged only */
