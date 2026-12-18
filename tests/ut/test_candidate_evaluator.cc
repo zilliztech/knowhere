@@ -68,12 +68,12 @@ class PlainFakeIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet&, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet&, std::shared_ptr<Config>, milvus::OpContext* = nullptr) override {
         return Status::success;
     }
 
     Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         return Status::success;
     }
 

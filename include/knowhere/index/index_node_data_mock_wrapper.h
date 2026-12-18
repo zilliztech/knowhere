@@ -114,13 +114,14 @@ class IndexNodeDataMockWrapper : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
-        return index_node_->Deserialize(binset, std::move(cfg));
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override {
+        return index_node_->Deserialize(binset, std::move(cfg), op_context);
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
-        return index_node_->DeserializeFromFile(filename, std::move(cfg));
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override {
+        return index_node_->DeserializeFromFile(filename, std::move(cfg), op_context);
     }
 
     std::unique_ptr<BaseConfig>

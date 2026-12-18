@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.26.4 FATAL_ERROR)
 project(knowhere CXX C)
 
-# Use short SHA1 as version
-# currenly checkout a commit for cardinal v2. TODO: need a tag here
-set(CARDINAL_VERSION v3.0.13)
+# Pin Cardinal v2 to a commit from master.
+set(CARDINAL_VERSION 724d6562a6f0c574df18afcdefb387e31d939319)
 set(CARDINAL_REPO_URL "https://github.com/zilliztech/cardinal.git")
 
 set(CARDINAL_ROOT  "${KNOWHERE_THRID_ROOT}/cardinalv2")

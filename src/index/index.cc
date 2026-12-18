@@ -775,7 +775,8 @@ Index<T>::InspectLoadRequirements(const BinarySet& binset, const Json& json) noe
 
 template <typename T>
 inline Status
-Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options) noexcept {
+Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options,
+                      milvus::OpContext* op_context) noexcept {
     return GuardedCall([&]() -> Status {
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
@@ -800,18 +801,15 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index", 2);
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg));
+#endif
+        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg), op_context);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         auto time = rc.ElapseFromBegin("done");
         time *= 0.001;  // convert to ms
         this->node->GetLoadLatencyMetric().Observe(time);
-#else
-        res = this->node->DeserializeEmbListIfNeed(binset, std::move(cfg));
-        if (res == Status::success) {
-            res = FinalizeNullableLoad(node, options, metric_type);
-        }
 #endif
         return res;
     });
@@ -819,7 +817,8 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
 
 template <typename T>
 inline Status
-Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, const LoadOptions& options) noexcept {
+Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, const LoadOptions& options,
+                              milvus::OpContext* op_context) noexcept {
     return GuardedCall([&]() -> Status {
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
@@ -844,18 +843,15 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, con
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Load index from file", 2);
-        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg));
+#endif
+        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg), op_context);
         if (res == Status::success) {
             res = FinalizeNullableLoad(node, options, metric_type);
         }
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         auto time = rc.ElapseFromBegin("done");
         time *= 0.001;  // convert to ms
         this->node->GetLoadLatencyMetric().Observe(time);
-#else
-        res = this->node->DeserializeFromFileIfNeed(filename, std::move(cfg));
-        if (res == Status::success) {
-            res = FinalizeNullableLoad(node, options, metric_type);
-        }
 #endif
         return res;
     });
