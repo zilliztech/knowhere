@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -11,7 +12,7 @@ namespace knowhere {
 
 enum class CandidateEvalStatus : uint32_t { Success = 0, InvalidArgument = 1, Failed = 2 };
 
-enum class FilterStrategy : uint8_t { Pre = 0, Iterative = 1 };
+enum class FilterStrategy : uint8_t { Pre = 0, In = 1 };
 
 // Creates one private mutable workspace. context is the query-owned factory;
 // output is caller-owned and receives an opaque worker on success, nullptr on
@@ -28,9 +29,12 @@ using CandidateEvalBatchFn = CandidateEvalStatus (*)(void* worker, const int32_t
                                                      const uint64_t* active_mask, uint64_t* accepted_mask) noexcept;
 
 // Borrowed during a synchronous search; worker state is private to a search task.
+// estimated_filter_ratio carries the caller's sampled filter-out ratio in [0.0f, 1.0f]
+// when available, or -1.0f when unknown/unsampled so backends avoid redundant sampling.
 // No STL ownership crosses libraries.
 struct CandidateEvaluatorView {
     size_t row_count = 0;
+    float estimated_filter_ratio = -1.0f;
     const void* context = nullptr;
     CandidateCreateWorkerFn create_worker = nullptr;
     CandidateDestroyWorkerFn destroy_worker = nullptr;
@@ -38,8 +42,12 @@ struct CandidateEvaluatorView {
 
     bool
     valid() const noexcept {
+        const bool ratio_ok =
+            std::isfinite(estimated_filter_ratio) &&
+            (estimated_filter_ratio == -1.0f || (estimated_filter_ratio >= 0.0f && estimated_filter_ratio <= 1.0f));
         return row_count != 0 && row_count <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1 &&
-               context != nullptr && create_worker != nullptr && destroy_worker != nullptr && eval_batch != nullptr;
+               ratio_ok && context != nullptr && create_worker != nullptr && destroy_worker != nullptr &&
+               eval_batch != nullptr;
     }
 };
 

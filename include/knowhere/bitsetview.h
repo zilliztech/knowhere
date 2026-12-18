@@ -55,8 +55,7 @@ class BitsetView {
     // Bitmap counts remain mandatory-only; the descriptor and its backing context
     // must outlive synchronous search execution.
     void
-    set_candidate_evaluator(const CandidateEvaluatorView* evaluator,
-                            FilterStrategy strategy = FilterStrategy::Iterative) {
+    set_candidate_evaluator(const CandidateEvaluatorView* evaluator, FilterStrategy strategy = FilterStrategy::In) {
         if (evaluator == nullptr) {
             candidate_evaluator_ = nullptr;
             filter_strategy_ = FilterStrategy::Pre;
