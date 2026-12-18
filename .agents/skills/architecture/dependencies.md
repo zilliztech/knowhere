@@ -36,6 +36,17 @@ Located in `thirdparty/`, these are forked/customized versions of core algorithm
   - SSD-optimized I/O patterns
 - **AISAQ extension**: KIOXIA's enhancement with PQ compression and optimized I/O
 
+## TieredQ
+
+- **Source**: TieredQ vector codec (MIT), a pinned copy of its `include/` and `src/` (commit in `VERSION`)
+- **Location**: `thirdparty/tieredq/`, built by `cmake/libs/libtieredq.cmake`
+- **Provides**: The TieredQ codec and its fast-scan list blocks
+- **Used by**: IVF_TIEREDQ (`src/index/ivf/tieredq/`, a `faiss::IndexIVF` subclass, and `src/index/ivf/ivftq_wrapper.cc`)
+- **Key features**:
+  - Fractional bit budgets per dimension
+  - Kernels chosen at run time (scalar, AVX2, AVX-512, NEON)
+  - Training uses the BLAS/LAPACK that Faiss links
+
 ## Build Dependencies
 
 Use `conanfile.py` and `cmake/libs/` for the current versions and platform conditions.

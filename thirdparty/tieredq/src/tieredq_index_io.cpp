@@ -1,0 +1,137 @@
+// Exact/fast index persistence: legacy packed rows or a self-contained fast representation.
+#include "tieredq/tieredq.h"
+#include "tieredq_index_read.h"
+#include <span>
+namespace tq {
+using tieredq_detail::Layout;
+using tieredq_detail::bad;
+using tieredq_detail::product;
+using tieredq_detail::save_file;
+std::vector<uint8_t> TieredQIndex::fast_payload() const {
+  auto storage=fast_ ? fast_ : make_fast_storage(nullptr,0);
+  const bool implicit=storage->centroid.empty() && storage->count;
+  uint32_t version=tieredq_detail::fast_payload_version,flags=0;
+  if (storage->compact_meta) {
+    version=tieredq_detail::fast_compact_meta_version;
+    if (implicit && !fine_tiers_) flags|=tieredq_detail::fast_flag_implicit_centroid;
+    if (fine_tiers_) flags|=tieredq_detail::fast_flag_fine_tiers;
+  } else {
+    version=fine_tiers_ ? tieredq_detail::fine_payload_version
+        : implicit ? tieredq_detail::fast_implicit_centroid_version
+        : tieredq_detail::fast_payload_version;
+  }
+  auto payload=tieredq_detail::serialize_fast_storage(*storage,version,flags);
+  if (!fine_tiers_) return payload;
+  tieredq_detail::Writer fine{std::move(payload)};
+  tieredq_detail::write_fast_bytes(fine,std::span(fine_).first(product(size(),fine_tiers_->fine_bytes)));
+  return std::move(fine.data);
+}
+void TieredQIndex::save(const std::string& path) const {
+  if (!manifold_buckets_.empty()) {
+    tieredq_detail::Writer w;
+    w.u32(uint32_t(manifold_buckets_.size()));
+    for (uint32_t sz : manifold_sizes_) w.u32(sz);
+    const auto& words = manifold_ids_.words();
+    w.u64(words.size());
+    for (uint64_t word : words) w.u64(word);
+    for (const auto& b : manifold_buckets_) {
+      if (fast_mode_) {
+        const auto p = b.fast_payload();
+        w.u64(p.size());
+        w.data.insert(w.data.end(), p.begin(), p.end());
+      } else {
+        const size_t stride = b.codec_.bytes_per_vector();
+        std::vector<uint8_t> rows(product(b.size(), stride));
+        for (size_t i = 0; i < b.size(); ++i)
+          for (size_t byte = 0; byte < stride; ++byte)
+            rows[i * stride + byte] = b.payload_[(i / 16) * 16 * stride + byte * 16 + i % 16];
+        w.u64(rows.size());
+        w.data.insert(w.data.end(), rows.begin(), rows.end());
+      }
+    }
+    save_file(path, codec_.serialize(), w.data, size(),
+              fast_mode_ ? tieredq_detail::fast_index_file_kind : tieredq_detail::exact_index_file_kind);
+    return;
+  }
+  if (fast_mode_) {
+    save_file(path,codec_.serialize(),fast_payload(),size(),tieredq_detail::fast_index_file_kind);
+    return;
+  }
+  const size_t stride=codec_.bytes_per_vector();
+  std::vector<uint8_t> rows(product(size(),stride));
+  for (size_t i=0;i<size();++i) for (size_t byte=0;byte<stride;++byte)
+    rows[i*stride+byte]=payload_[(i/16)*16*stride+byte*16+i%16];
+  save_file(path,codec_.serialize(),rows,size(),tieredq_detail::exact_index_file_kind);
+}
+// Parses the payload straight from the file into its final layout, so peak memory stays near
+// the loaded index size. Payload corruption reports as a checksum failure, as with buffered loads.
+TieredQIndex TieredQIndex::load(const std::string& path) {
+  auto file=tieredq_detail::open_file(path,0);
+  const auto& header=file.header;
+  if (header.kind!=tieredq_detail::exact_index_file_kind && header.kind!=tieredq_detail::fast_index_file_kind) bad("wrong index file kind");
+  if (header.rows>UINT32_MAX) bad("index exceeds uint32 document ids");
+  tieredq_detail::StreamReader reader(file.in,size_t(header.payload_length));
+  auto parse=[&] {
+    TieredQIndex index(TieredQ::deserialize(file.model),header.kind==tieredq_detail::fast_index_file_kind ? TieredQIndexMode::fast : TieredQIndexMode::full);
+    file.model=std::vector<uint8_t>();
+    if (!index.manifold_buckets_.empty()) {
+      const uint32_t m_count = reader.u32();
+      if (m_count != index.manifold_buckets_.size()) bad("multi-manifold index bucket count mismatch");
+      index.manifold_sizes_.resize(m_count);
+      uint64_t sum = 0;
+      for (uint32_t m = 0; m < m_count; ++m) { index.manifold_sizes_[m] = reader.u32(); sum += index.manifold_sizes_[m]; }
+      if (sum != header.rows) bad("multi-manifold index row count mismatch");
+      const uint64_t wc = reader.u64();
+      if (wc > reader.remaining() / sizeof(uint64_t)) bad("invalid multi-manifold id words");
+      std::vector<uint64_t> words(static_cast<size_t>(wc));
+      for (size_t i = 0; i < words.size(); ++i) words[i] = reader.u64();
+      index.manifold_ids_ = tieredq_detail::EliasFanoLists::decode(index.manifold_sizes_, std::move(words));
+      for (uint32_t m = 0; m < m_count; ++m) {
+        const uint64_t len = reader.u64();
+        if (len > reader.remaining()) bad("truncated multi-manifold bucket");
+        std::vector<uint8_t> bytes(static_cast<size_t>(len));
+        reader.bytes(bytes.data(), bytes.size());
+        auto& b = index.manifold_buckets_[m];
+        if (index.fast_mode_) {
+          tieredq_detail::Reader br{bytes};
+          b.read_fast_payload(br, index.manifold_sizes_[m]);
+          if (br.remaining()) bad("trailing multi-manifold bucket bytes");
+        } else {
+          const size_t stride = b.codec_.bytes_per_vector();
+          if (bytes.size() != product(size_t(index.manifold_sizes_[m]), stride)) bad("multi-manifold exact payload mismatch");
+          b.add_encoded(bytes.data(), index.manifold_sizes_[m]);
+        }
+      }
+      if (reader.remaining()) bad("trailing multi-manifold index bytes");
+      index.count_ = size_t(header.rows);
+      return index;
+    }
+    if (index.fast_mode_) {
+      index.read_fast_payload(reader,size_t(header.rows));
+      return index;
+    }
+    const size_t stride=index.codec_.bytes_per_vector();
+    if (product(size_t(header.rows),stride)!=header.payload_length) bad("payload length mismatch");
+    const Layout layout{index.codec_.code_bytes()};
+    index.count_=size_t(header.rows);
+    index.payload_.resize(product(index.size()/16+(index.size()%16!=0),product(16,stride)),0);
+    std::vector<uint8_t> doc(stride);
+    for (size_t i=0;i<index.size();++i) {
+      reader.bytes(doc.data(),stride);
+      layout.validate_payload(doc.data());
+      if (doc[layout.centroid_offset()]>=index.codec_.config().num_centroids) bad("invalid centroid id");
+      if (index.codec_.config().code_bits%8 && (doc[index.codec_.code_bytes()-1]>>(index.codec_.config().code_bits%8))) bad("nonzero code padding");
+      for (size_t byte=0;byte<stride;++byte) index.payload_[(i/16)*16*stride+byte*16+i%16]=doc[byte];
+    }
+    return index;
+  };
+  try {
+    auto index=parse();
+    if (!reader.verify(header.payload_hash)) bad("checksum mismatch");
+    return index;
+  } catch (...) {
+    if (!reader.verify(header.payload_hash)) bad("checksum mismatch");
+    throw;
+  }
+}
+} // namespace tq

@@ -29,6 +29,7 @@
 #include "faiss/cppcontrib/knowhere/IndexIVFPQFastScan.h"
 #include "faiss/cppcontrib/knowhere/IndexScalarQuantizer.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
+#include "faiss/impl/io.h"
 #include "faiss/index_io.h"
 #include "index/clustering_config.h"
 #include "index/data_view_dense_index/index_node_with_data_view_refiner.h"
@@ -36,6 +37,8 @@
 #include "index/ivf/ivf_wrapper.h"
 #include "index/ivf/ivfrbq_fastscan_wrapper.h"
 #include "index/ivf/ivfrbq_wrapper.h"
+#include "index/ivf/ivftq_wrapper.h"
+#include "index/ivf/tieredq/index_ivf_tieredq.h"
 #include "io/memory_io.h"
 #include "knowhere/bitsetview_idselector.h"
 #include "knowhere/context.h"
@@ -77,7 +80,8 @@ class IvfIndexNode : public IndexNode {
                           std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexScaNN> ||
                           std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexIVFScalarQuantizerCC> ||
                           std::is_same_v<IndexType, IndexIVFRaBitQWrapper> ||
-                          std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper>,
+                          std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper> ||
+                          std::is_same_v<IndexType, IndexIVFTieredQWrapper>,
                       "not support");
         static_assert(std::is_same_v<DataType, fp32> || std::is_same_v<DataType, bin1>,
                       "IvfIndexNode only support float/binary");
@@ -275,6 +279,9 @@ class IvfIndexNode : public IndexNode {
         if constexpr (std::is_same_v<IndexIVFRaBitQFastScanWrapper, IndexType>) {
             return std::make_unique<IvfRaBitQFastScanConfig>();
         }
+        if constexpr (std::is_same_v<IndexIVFTieredQWrapper, IndexType>) {
+            return std::make_unique<IvfTieredQConfig>();
+        }
     };
 
     std::unique_ptr<BaseConfig>
@@ -333,6 +340,9 @@ class IvfIndexNode : public IndexNode {
         if constexpr (std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper>) {
             return index_->size();
         }
+        if constexpr (std::is_same_v<IndexType, IndexIVFTieredQWrapper>) {
+            return index_->size();
+        }
     };
     int64_t
     Count() const override {
@@ -370,6 +380,9 @@ class IvfIndexNode : public IndexNode {
         if constexpr (std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper>) {
             return knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN;
         }
+        if constexpr (std::is_same_v<IndexType, IndexIVFTieredQWrapper>) {
+            return knowhere::IndexEnum::INDEX_FAISS_IVFTIEREDQ;
+        }
     };
 
  protected:
@@ -396,7 +409,8 @@ class IvfIndexNode : public IndexNode {
                std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexIVFScalarQuantizerCC> ||
                std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexScaNN> ||
                std::is_same_v<IndexType, IndexIVFRaBitQWrapper> ||
-               std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper>;
+               std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper> ||
+               std::is_same_v<IndexType, IndexIVFTieredQWrapper>;
     }
 
  private:
@@ -560,7 +574,8 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
     // do normalize for COSINE metric type
     if constexpr (std::is_same_v<IndexIVFPQWrapper, IndexType> || std::is_same_v<IndexIVFSQWrapper, IndexType> ||
                   std::is_same_v<IndexIVFRaBitQWrapper, IndexType> ||
-                  std::is_same_v<IndexIVFRaBitQFastScanWrapper, IndexType>) {
+                  std::is_same_v<IndexIVFRaBitQFastScanWrapper, IndexType> ||
+                  std::is_same_v<IndexIVFTieredQWrapper, IndexType>) {
         if (is_cosine) {
             NormalizeDataset<DataType>(dataset);
         }
@@ -816,6 +831,18 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
             ApplyClusteringConfig(fs_idx->cp);
             fs_idx->cp.use_super_kmeans = use_super_kmeans;
         }
+        index->train(rows, static_cast<const float*>(data));
+    }
+    if constexpr (std::is_same_v<IndexIVFTieredQWrapper, IndexType>) {
+        const IvfTieredQConfig& tq_cfg = static_cast<const IvfTieredQConfig&>(*cfg);
+        auto nlist = MatchNlist(rows, tq_cfg.nlist.value());
+        auto result = IndexIVFTieredQWrapper::create(dim, nlist, tq_cfg, metric.value());
+        if (!result.has_value()) {
+            return result.error();
+        }
+        index = std::move(result.value());
+        ApplyClusteringConfig(index->get_ivf_index()->cp);
+        index->get_ivf_index()->cp.use_super_kmeans = use_super_kmeans;
         index->train(rows, static_cast<const float*>(data));
     }
     index_ = std::move(index);
@@ -1080,6 +1107,17 @@ IvfIndexNode<DataType, IndexType>::Search(const DataSetPtr dataset, std::unique_
                     } else {
                         index_->search(1, cur_query, k, distances.get() + offset, ids.get() + offset, &fs_base_params);
                     }
+                } else if constexpr (std::is_same_v<IndexType, IndexIVFTieredQWrapper>) {
+                    auto cur_query = static_cast<const float*>(data) + index * dim;
+                    if (is_cosine) {
+                        copied_query = CopyAndNormalizeVecs(cur_query, 1, dim);
+                        cur_query = copied_query.get();
+                    }
+
+                    faiss::IVFSearchParameters tq_search_params;
+                    tq_search_params.nprobe = nprobe;
+                    tq_search_params.sel = id_selector;
+                    index_->search(1, cur_query, k, distances.get() + offset, ids.get() + offset, &tq_search_params);
                 } else if constexpr (std::is_same_v<IndexType, IndexIVFPQWrapper>) {
                     auto cur_query = static_cast<const float*>(data) + index * dim;
                     if (is_cosine) {
@@ -1400,6 +1438,18 @@ IvfIndexNode<DataType, IndexType>::RangeSearch(const DataSetPtr dataset, std::un
                     } else {
                         index_->range_search(1, cur_query, radius, &res, &fs_base_params);
                     }
+                } else if constexpr (std::is_same_v<IndexType, IndexIVFTieredQWrapper>) {
+                    auto cur_query = static_cast<const float*>(xq) + index * dim;
+                    if (is_cosine) {
+                        copied_query = CopyAndNormalizeVecs(cur_query, 1, dim);
+                        cur_query = copied_query.get();
+                    }
+
+                    // Range search examines every list, as the other IVF types do.
+                    faiss::IVFSearchParameters tq_search_params;
+                    tq_search_params.nprobe = index_->get_nlist();
+                    tq_search_params.sel = id_selector;
+                    index_->range_search(1, cur_query, radius, &res, &tq_search_params);
                 } else if constexpr (std::is_same_v<IndexType, IndexIVFPQWrapper>) {
                     auto cur_query = static_cast<const float*>(xq) + index * dim;
                     if (is_cosine) {
@@ -1752,6 +1802,9 @@ IvfIndexNode<DataType, IndexType>::SerializeImpl(BinarySet& binset) const {
         } else if constexpr (std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper>) {
             // FastScan uses core Faiss types end-to-end, so serialize with core IO.
             faiss::write_index(index_->index.get(), &writer);
+        } else if constexpr (std::is_same_v<IndexType, IndexIVFTieredQWrapper>) {
+            // Faiss's index IO cannot know this type; the wrapper writes it, quantizer included.
+            index_->serialize(&writer);
         } else if constexpr (std::is_same_v<IndexType, IndexIVFPQWrapper>) {
             faiss::cppcontrib::knowhere::write_index(index_->index.get(), &writer);
         } else if constexpr (std::is_same_v<IndexType, IndexIVFSQWrapper>) {
@@ -1804,6 +1857,8 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
                 return Status::invalid_serialized_index_type;
             }
             index_ = std::move(index_wr);
+        } else if constexpr (std::is_same_v<IndexType, IndexIVFTieredQWrapper>) {
+            index_ = IndexIVFTieredQWrapper::deserialize(&reader);
         } else if constexpr (std::is_same_v<IndexType, IndexIVFPQWrapper>) {
             // deserialize
             auto index_raw = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(&reader));
@@ -1893,6 +1948,10 @@ IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filena
                 return Status::invalid_serialized_index_type;
             }
             index_ = std::move(index_wr);
+        } else if constexpr (std::is_same_v<IndexType, IndexIVFTieredQWrapper>) {
+            // Loads into memory: IVF_TIEREDQ is not registered with the MMAP feature.
+            faiss::FileIOReader file_reader(filename.data());
+            index_ = IndexIVFTieredQWrapper::deserialize(&file_reader);
         } else if constexpr (std::is_same_v<IndexType, IndexIVFPQWrapper>) {
             // deserialize into a wrapper
             auto index_raw =
@@ -1972,6 +2031,8 @@ KNOWHERE_MOCK_REGISTER_DENSE_FLOAT_ALL_GLOBAL(IVFRABITQ, IvfIndexNode, knowhere:
 KNOWHERE_MOCK_REGISTER_DENSE_FLOAT_ALL_GLOBAL(IVF_RABITQ, IvfIndexNode, knowhere::feature::MMAP, IndexIVFRaBitQWrapper)
 KNOWHERE_MOCK_REGISTER_DENSE_FLOAT_ALL_GLOBAL(IVF_RABITQ_FASTSCAN, IvfIndexNode, knowhere::feature::MMAP,
                                               IndexIVFRaBitQFastScanWrapper)
+KNOWHERE_MOCK_REGISTER_DENSE_FLOAT_ALL_GLOBAL(IVF_TIEREDQ, IvfIndexNode, knowhere::feature::NONE,
+                                              IndexIVFTieredQWrapper)
 // int
 KNOWHERE_MOCK_REGISTER_DENSE_INT_GLOBAL(IVFFLAT, IvfIndexNode, knowhere::feature::MMAP | knowhere::feature::EMB_LIST,
                                         faiss::cppcontrib::knowhere::IndexIVFFlat)
