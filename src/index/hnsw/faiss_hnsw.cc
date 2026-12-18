@@ -1496,6 +1496,18 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
         if (hnsw_cfg.ef.has_value()) {
             hnsw_search_params.efSearch = hnsw_cfg.ef.value();
         }
+        if (is_refined && hnsw_cfg.search_width_multiplier.has_value() &&
+            hnsw_cfg.search_width_multiplier.value() > 1.0f) {
+            const float k_factor = hnsw_cfg.refine_k.value_or(1.0f);
+            const double raw_k_base = static_cast<double>(static_cast<faiss::idx_t>(k) * k_factor);
+            const auto clamped_k_base =
+                (!std::isfinite(raw_k_base) || raw_k_base >= static_cast<double>(Config::kMaxSearchWidth))
+                    ? static_cast<CFG_INT::value_type>(Config::kMaxSearchWidth)
+                    : static_cast<CFG_INT::value_type>(std::max<int64_t>(k, static_cast<int64_t>(raw_k_base)));
+            hnsw_search_params.efSearch = std::max<int>(
+                hnsw_search_params.efSearch,
+                Config::ScaleSearchWidth(clamped_k_base, clamped_k_base, hnsw_cfg.search_width_multiplier.value()));
+        }
 
         // do not collect HNSW stats
         hnsw_search_params.hnsw_stats = nullptr;

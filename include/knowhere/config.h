@@ -560,6 +560,21 @@ class Config {
     virtual ~Config() {
     }
 
+    static constexpr int64_t kMaxSearchWidth = 65536;
+
+    static CFG_INT::value_type
+    ScaleSearchWidth(CFG_INT::value_type base, CFG_INT::value_type k, CFG_FLOAT::value_type multiplier) {
+        const int64_t effective_base = std::max<int64_t>(base, k);
+        if (!std::isfinite(multiplier) || multiplier <= 1.0f) {
+            return static_cast<CFG_INT::value_type>(effective_base);
+        }
+        const double scaled = std::ceil(static_cast<double>(effective_base) * static_cast<double>(multiplier));
+        if (!std::isfinite(scaled) || scaled >= static_cast<double>(kMaxSearchWidth)) {
+            return static_cast<CFG_INT::value_type>(std::max<int64_t>(effective_base, kMaxSearchWidth));
+        }
+        return static_cast<CFG_INT::value_type>(std::max<int64_t>(effective_base, static_cast<int64_t>(scaled)));
+    }
+
     using VarEntry = std::variant<Entry<CFG_STRING>, Entry<CFG_FLOAT>, Entry<CFG_INT>, Entry<CFG_INT64>,
                                   Entry<CFG_BOOL>, Entry<CFG_MATERIALIZED_VIEW_SEARCH_INFO_TYPE>>;
     std::unordered_map<std::string, VarEntry> __DICT__;
@@ -571,19 +586,6 @@ class Config {
     }
     virtual void
     ApplySearchWidthMultiplier() {
-    }
-    static CFG_INT::value_type
-    ScaleSearchWidth(CFG_INT::value_type base, CFG_INT::value_type k, CFG_FLOAT::value_type multiplier) {
-        constexpr int64_t kMaxSearchWidth = 65536;
-        const int64_t effective_base = std::max<int64_t>(base, k);
-        if (!std::isfinite(multiplier) || multiplier <= 1.0f) {
-            return static_cast<CFG_INT::value_type>(effective_base);
-        }
-        const double scaled = std::ceil(static_cast<double>(effective_base) * static_cast<double>(multiplier));
-        if (!std::isfinite(scaled) || scaled >= static_cast<double>(kMaxSearchWidth)) {
-            return static_cast<CFG_INT::value_type>(std::max<int64_t>(effective_base, kMaxSearchWidth));
-        }
-        return static_cast<CFG_INT::value_type>(std::max<int64_t>(effective_base, static_cast<int64_t>(scaled)));
     }
     inline virtual Status
     CheckAndAdjust(PARAM_TYPE param_type, std::string* const err_msg) {

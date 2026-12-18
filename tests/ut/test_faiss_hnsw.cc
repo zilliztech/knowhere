@@ -2858,3 +2858,53 @@ TEST_CASE("HNSW preserved scalar groups retain filtered IDs after serialization"
         REQUIRE(check_search(restored) == original_results);
     }
 }
+
+TEST_CASE("Refined HNSW search_width_multiplier scales k * refine_k candidate beam",
+          "[faiss_hnsw][search_width_multiplier]") {
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    constexpr int64_t rows = 1024;
+    constexpr int64_t dim = 32;
+    constexpr int64_t k = 10;
+    auto base = GenDataSet(rows, dim, 20261218);
+    auto query = GenDataSet(1, dim, 20261219);
+
+    knowhere::Json build_conf = {
+        {"dim", dim},     {"metric_type", "L2"},   {"M", 8}, {"efConstruction", 64}, {"sq_type", "SQ8"},
+        {"refine", true}, {"refine_type", "fp32"},
+    };
+    auto index =
+        knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW_SQ, version).value();
+    REQUIRE(index.Build(base, build_conf) == knowhere::Status::success);
+
+    auto run_traced = [&](knowhere::Json req) {
+        req["metric_type"] = "L2";
+        req["k"] = k;
+        req["refine_k"] = 4;
+        req["trace_visit"] = true;
+        auto res = index.Search(query, req, nullptr);
+        REQUIRE(res.has_value());
+        return res.value();
+    };
+
+    // 1. Explicit ef < k * refine_k (16 < 40): multiplier 2.0 must scale k_base=40 to 80 rather than max(32, 40)=40.
+    const auto unscaled = run_traced({{"ef", 16}});
+    const auto scaled_small_ef = run_traced({{"ef", 16}, {"search_width_multiplier", 2.0}});
+    const auto explicit_ef80 = run_traced({{"ef", 80}});
+    REQUIRE(knowhere::Json::parse(scaled_small_ef->GetJsonIdSet()).size() >
+            knowhere::Json::parse(unscaled->GetJsonIdSet()).size());
+    REQUIRE(scaled_small_ef->GetJsonInfo() == explicit_ef80->GetJsonInfo());
+    for (int64_t i = 0; i < k; ++i) {
+        REQUIRE(scaled_small_ef->GetIds()[i] == explicit_ef80->GetIds()[i]);
+        REQUIRE(scaled_small_ef->GetDistance()[i] == explicit_ef80->GetDistance()[i]);
+    }
+
+    // 2. Omitted ef (defaults to 16 < 40): multiplier 2.5 scales k_base=40 to 100.
+    const auto scaled_omitted_ef = run_traced({{"search_width_multiplier", 2.5}});
+    const auto explicit_ef100 = run_traced({{"ef", 100}});
+    REQUIRE(scaled_omitted_ef->GetJsonInfo() == explicit_ef100->GetJsonInfo());
+
+    // 3. Explicit ef > k * refine_k (60 > 40): multiplier 2.0 scales ef=60 to 120 without double-scaling.
+    const auto scaled_large_ef = run_traced({{"ef", 60}, {"search_width_multiplier", 2.0}});
+    const auto explicit_ef120 = run_traced({{"ef", 120}});
+    REQUIRE(scaled_large_ef->GetJsonInfo() == explicit_ef120->GetJsonInfo());
+}
