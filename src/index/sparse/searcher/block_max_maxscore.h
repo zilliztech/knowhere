@@ -136,9 +136,9 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         return upper_bounds;
     }
 
-    template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
+    template <IndexScorerType ScorerType, PostingFilterMode FilterMode, typename BM25Ctx>
     void
-    run_sorted_linear() {
+    run_sorted_linear_impl(const BM25Ctx& bm25) {
         auto upper_bounds = calc_upper_bounds();
 
         float threshold = topk_.Threshold();
@@ -153,13 +153,13 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
             uint32_t next_cand_vec_id = max_vec_id_;
             float doc_norm = 0.0F;
             if constexpr (ScorerType == IndexScorerType::BM25) {
-                doc_norm = bm25_context_.doc_norm(curr_cand_vec_id);
+                doc_norm = bm25.doc_norm(curr_cand_vec_id);
             }
 
             auto score_term = [&](Cursor& cursor) -> float {
                 if constexpr (ScorerType == IndexScorerType::BM25) {
                     const float tf = static_cast<float>(cursor.index_cursor.val());
-                    return bm25_context_.score(cursor.qval_p1, tf, doc_norm);
+                    return bm25.score(cursor.qval_p1, tf, doc_norm);
                 } else {
                     return cursor.score();
                 }
@@ -170,6 +170,11 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
                 if (cursors_[i].vec_id() == curr_cand_vec_id) {
                     score += score_term(cursors_[i]);
                     cursors_[i].template next<FilterMode>();
+                    if constexpr (ScorerType == IndexScorerType::BM25) {
+                        if (cursors_[i].vec_id() < max_vec_id_) {
+                            bm25.prefetch_document(cursors_[i].vec_id());
+                        }
+                    }
                 }
                 if (cursors_[i].vec_id() < next_cand_vec_id) {
                     next_cand_vec_id = cursors_[i].vec_id();
@@ -214,6 +219,18 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
             }
             curr_cand_vec_id = next_cand_vec_id;
         }
+    }
+
+    template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
+    void
+    run_sorted_linear() {
+        if constexpr (ScorerType == IndexScorerType::BM25) {
+            if (bm25_context_.mode() == RowSumsStorage::Mode::U16) [[likely]] {
+                run_sorted_linear_impl<ScorerType, FilterMode>(bm25_context_.u16_view());
+                return;
+            }
+        }
+        run_sorted_linear_impl<ScorerType, FilterMode>(bm25_context_);
     }
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode>

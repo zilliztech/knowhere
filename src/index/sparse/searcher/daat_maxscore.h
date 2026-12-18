@@ -113,9 +113,9 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     enum class UpdateResult : bool { Continue, ShortCircuit };
     enum class VectorStatus : bool { Insert, Skip };
 
-    template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
+    template <IndexScorerType ScorerType, PostingFilterMode FilterMode, typename BM25Ctx>
     void
-    run_sorted_linear(std::vector<Cursor>& cursors, uint32_t max_vec_id) {
+    run_sorted_linear_impl(std::vector<Cursor>& cursors, uint32_t max_vec_id, const BM25Ctx& bm25) {
         auto upper_bounds = calc_upper_bounds(cursors);
         auto above_threshold = [&](auto score) { return topk_.WouldEnter(score); };
 
@@ -155,14 +155,14 @@ class DaatMaxScoreSearcher : public RankedSearcher {
                 if constexpr (ScorerType == IndexScorerType::BM25) {
                     // Prefetch row_sums_ for next iterations that will be used by the BM25 scorer
                     // Experiments show this prefetch pattern is optimal vs only prefetching next_vec_id
-                    bm25_context_.prefetch_document(current_vec_id);
-                    doc_norm = bm25_context_.doc_norm(current_vec_id);
+                    bm25.prefetch_document(current_vec_id);
+                    doc_norm = bm25.doc_norm(current_vec_id);
                 }
 
                 auto score_term = [&](auto& cursor) -> float {
                     if constexpr (ScorerType == IndexScorerType::BM25) {
                         const float tf = static_cast<float>(cursor.index_cursor.val());
-                        return bm25_context_.score(cursor.qval_p1, tf, doc_norm);
+                        return bm25.score(cursor.qval_p1, tf, doc_norm);
                     } else {
                         return cursor.qval_p1 * static_cast<float>(cursor.index_cursor.val());
                     }
@@ -176,7 +176,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
                             // Prefetch row_sums_ for next iterations that will be used by the BM25 scorer
                             // Experiments show this prefetch pattern is optimal vs only prefetching next_vec_id
                             if (cursor.vec_id() < max_vec_id) {
-                                bm25_context_.prefetch_document(cursor.vec_id());
+                                bm25.prefetch_document(cursor.vec_id());
                             }
                         }
                     }
@@ -204,6 +204,18 @@ class DaatMaxScoreSearcher : public RankedSearcher {
                 return;
             }
         }
+    }
+
+    template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
+    void
+    run_sorted_linear(std::vector<Cursor>& cursors, uint32_t max_vec_id) {
+        if constexpr (ScorerType == IndexScorerType::BM25) {
+            if (bm25_context_.mode() == RowSumsStorage::Mode::U16) [[likely]] {
+                run_sorted_linear_impl<ScorerType, FilterMode>(cursors, max_vec_id, bm25_context_.u16_view());
+                return;
+            }
+        }
+        run_sorted_linear_impl<ScorerType, FilterMode>(cursors, max_vec_id, bm25_context_);
     }
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
