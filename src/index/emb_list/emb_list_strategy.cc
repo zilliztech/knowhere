@@ -27,6 +27,8 @@ EmbListStrategyPtr
 CreateMuveraEmbListStrategy();
 EmbListStrategyPtr
 CreateLemurEmbListStrategy();
+expected<EmbListStrategyPtr>
+CreateSiftMaxEmbListStrategy(const BaseConfig& config);
 
 expected<EmbListStrategyPtr>
 CreateEmbListStrategy(const std::string& strategy_type, const BaseConfig& config) {
@@ -38,6 +40,9 @@ CreateEmbListStrategy(const std::string& strategy_type, const BaseConfig& config
     }
     if (strategy_type == meta::EMB_LIST_STRATEGY_LEMUR) {
         return CreateLemurEmbListStrategy();
+    }
+    if (strategy_type == meta::EMB_LIST_STRATEGY_SIFTMAX) {
+        return CreateSiftMaxEmbListStrategy(config);
     }
     LOG_KNOWHERE_ERROR_ << "Unknown emb_list strategy: " << strategy_type;
     return expected<EmbListStrategyPtr>::Err(Status::invalid_args, "unknown emb_list strategy: " + strategy_type);
