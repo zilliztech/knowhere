@@ -25,8 +25,8 @@ namespace diskann {
    public:
     PQNavigationDistanceComputer(
         const PQNavigationStore& model, uint64_t aligned_dimension,
-        uint64_t batch_capacity = defaults::MAX_GRAPH_DEGREE);
-    ~PQNavigationDistanceComputer() override;
+        uint64_t batch_capacity = defaults::MAX_GRAPH_DEGREE,
+        NavigationScratch* scratch = nullptr);
     void set_query(const float* query) override;
     void compute_distances(const unsigned* ids, uint64_t count,
                            float* distances) override;
@@ -37,6 +37,7 @@ namespace diskann {
 
    private:
     const PQNavigationStore& model_;
+    NavigationScratch        owned_scratch_;
     uint8_t*                 gathered_codes_ = nullptr;
     float*                   lookup_table_ = nullptr;
   };
@@ -99,6 +100,8 @@ namespace diskann {
     std::unique_ptr<NavigationDistanceComputer> CreateDistanceComputer(
         uint64_t aligned_dimension,
         uint64_t batch_capacity = defaults::MAX_GRAPH_DEGREE) const override;
+    NavigationDistanceComputer* GetSearchDistanceComputer(
+        uint64_t aligned_dimension, NavigationScratch& scratch) const override;
     uint64_t ChunkCount() const {
       return chunks_;
     }

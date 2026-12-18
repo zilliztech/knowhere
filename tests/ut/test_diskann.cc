@@ -23,15 +23,19 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "diskann/aisaq_pq_reader.h"
 #include "diskann/aux_utils.h"
 #include "diskann/diskann_gpu.h"
 #include "diskann/linux_aligned_file_reader.h"
 #include "diskann/partition_and_pq.h"
+#include "diskann/pq_flash_aisaq_index.h"
 #include "diskann/pq_navigation.h"
+#include "diskann/rabitq_navigation.h"
 #include "diskann/ssd_graph_index.h"
 #include "diskann/utils.h"
 #include "filemanager/FileManager.h"
 #include "filemanager/impl/LocalFileManager.h"
+#include "folly/ScopeGuard.h"
 #include "index/diskann/diskann_config.h"
 #include "index/diskann/pq_navigation_config.h"
 #include "knowhere/comp/brute_force.h"
@@ -171,6 +175,122 @@ TEST_CASE("DiskANN native graph degree respects the backend limit", "[diskann][n
     // The shared SSD configuration retains its own limits for other backends.
     knowhere::DiskANNSSDConfig shared;
     REQUIRE(knowhere::Config::Load(shared, request, knowhere::PARAM_TYPE::TRAIN) == knowhere::Status::success);
+}
+
+TEST_CASE("AiSAQ drains pending reads on detach and rejects truncated PQ codes", "[diskann][scratch]") {
+    const auto path = (fs::current_path() / "aisaq_scratch_test.bin").string();
+    auto cleanup = folly::makeGuard([&] { fs::remove(path); });
+    std::vector<uint8_t> codes(24, 42);
+    diskann::save_bin<uint8_t>(path, codes.data(), 3, 8);
+    std::unique_ptr<diskann::AisaqPQReader> reader(
+        diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), false));
+    REQUIRE(reader);
+    auto pool = AioContextPool::GetGlobalAioPool();
+    auto handle = pool->pop();
+    auto put = folly::makeGuard([&] { pool->push(handle); });
+    auto* ctx = reader->create_context(1);
+    REQUIRE(ctx);
+    auto destroy = folly::makeGuard([&] { diskann::AisaqPQReader::destroy_context(*ctx); });
+    reader->set_io_ctx(*ctx, &handle);
+    uint32_t id = 2, count = 0, pos = 0;
+    uint8_t* code = nullptr;
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(count == 1);
+    reader->set_io_ctx(*ctx, nullptr);
+    io_event event;
+    timespec timeout{};
+    REQUIRE(io_getevents(handle, 0, 1, &event, &timeout) == 0);
+
+    // The final unpadded block is valid, but losing one code byte is not.
+    reader->set_io_ctx(*ctx, &handle);
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
+    REQUIRE(count == 1);
+    REQUIRE(code[7] == 42);
+    reader->read_pq_vectors_done(*ctx);
+    reader->set_io_ctx(*ctx, nullptr);
+
+    // A worker can outlive its index. Use another inode with the same page numbers.
+    reader.reset();
+    fs::remove(path);
+    std::fill(codes.begin(), codes.end(), 17);
+    diskann::save_bin<uint8_t>(path, codes.data(), 3, 8);
+    reader.reset(diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), false));
+    REQUIRE(reader);
+    REQUIRE(reader->compatible_context(*ctx, 1));
+    REQUIRE_FALSE(reader->compatible_context(*ctx, 2));
+    reader->set_io_ctx(*ctx, &handle);
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
+    REQUIRE(count == 1);
+    REQUIRE(code[7] == 17);
+    reader->read_pq_vectors_done(*ctx);
+
+    fs::resize_file(path, fs::file_size(path) - 1);
+    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) != 0);
+    reader->set_io_ctx(*ctx, nullptr);
+}
+
+TEST_CASE("DiskANN rejects disk PQ before copying raw coordinates", "[diskann][scratch]") {
+    struct CompressedIndex : diskann::SSDGraphIndex<float> {
+        CompressedIndex() : SSDGraphIndex(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2) {
+            use_disk_index_pq = true;
+        }
+    } index;
+    int64_t id = 0;
+    float out = -1;
+    REQUIRE_THROWS_AS(index.get_vector_by_ids(&id, 1, &out), diskann::ANNException);
+    REQUIRE(out == -1);
+}
+
+TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {
+    constexpr auto sector = diskann::defaults::SECTOR_LEN;
+    char* buffer = nullptr;
+    {
+        diskann::ScratchGuard<float> first(128, sector);
+        auto& scratch = first.scratch;
+        buffer = scratch.sector_scratch;
+        scratch.sector_idx = 1;
+        scratch.visited.insert(42);
+        // A following 121-dimensional query will not write the last seven lanes.
+        scratch.aligned_query_T[127] = 1;
+        scratch.aligned_query_float[127] = 2;
+        scratch.coord_scratch[127] = 3;
+        {
+            diskann::ScratchGuard<float> nested(256, 2 * sector);
+            REQUIRE(nested.scratch.sector_scratch != buffer);
+        }
+        bool isolated = false;
+        std::thread other([&] {
+            diskann::ScratchGuard<float> guard(128, sector);
+            isolated = guard.scratch.sector_scratch != buffer && guard.scratch.visited.empty();
+        });
+        other.join();
+        REQUIRE(isolated);
+        REQUIRE(scratch.visited.count(42) == 1);
+        REQUIRE(scratch.aligned_query_T[127] == 1);
+    }
+    {
+        diskann::ScratchGuard<float> next(128, sector);
+        REQUIRE(next.scratch.sector_scratch == buffer);
+        REQUIRE(next.scratch.sector_idx == 0);
+        REQUIRE(next.scratch.visited.empty());
+        REQUIRE(next.scratch.aligned_query_T[127] == 0);
+        REQUIRE(next.scratch.aligned_query_float[127] == 0);
+        REQUIRE(next.scratch.coord_scratch[127] == 0);
+        next.scratch.visited.reserve(100000);
+    }
+    {
+        diskann::ScratchGuard<float> larger(256, 2 * sector);
+        REQUIRE(larger.scratch.visited.bucket_count() < 100000);
+        REQUIRE(larger.scratch.aligned_query_T[255] == 0);
+        REQUIRE(reinterpret_cast<uintptr_t>(larger.scratch.sector_scratch) % sector == 0);
+        buffer = larger.scratch.sector_scratch;
+        buffer[2 * sector * diskann::defaults::MAX_N_SECTOR_READS - 1] = 1;
+    }
+    diskann::ScratchGuard<float> smaller(64, sector);
+    REQUIRE(smaller.scratch.sector_scratch == buffer);
 }
 
 TEST_CASE("Valid diskann build params test", "[diskann]") {
@@ -510,9 +630,7 @@ base_search() {
                 }
             }
 
-            // A fully filtered search returns before doing any I/O. Verify that
-            // the early return still restores the scratch slot to thread_data;
-            // cal_size() includes the number of currently available slots.
+            // A fully filtered search returns before doing any I/O and leaves the index size unchanged.
             auto fully_filtered_query = knowhere::ConvertToDataTypeIfNeeded<DataType>(GenDataSet(1, kDim, 43));
             auto fully_filtered_data = GenerateBitsetWithFirstTbitsSet(kNumRows, kNumRows);
             knowhere::BitsetView fully_filtered_bitset(fully_filtered_data.data(), kNumRows);
@@ -1298,6 +1416,23 @@ TEST_CASE("Test_AiSAQ_GetVectorByIds", "[diskann]") {
         diskann.Build(ds_ptr, json);
         knowhere::BinarySet binset;
         diskann.Serialize(binset);
+
+        // The same worker must be able to query a new index after the previous one is unloaded.
+        auto load_and_search = [&](uint32_t workers) {
+            diskann::PQFlashAisaqIndex<float> index(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2);
+            auto model = std::make_unique<diskann::PQNavigationStore>(false, false);
+            REQUIRE(model->Load(kL2IndexPrefix) == 0);
+            REQUIRE(index.aisaq_load(workers, kL2IndexPrefix.c_str(), std::move(model)) == 0);
+            REQUIRE(index.aisaq_init(diskann::aisaq_pq_io_engine_aio, kL2IndexPrefix.c_str()) == 0);
+            int64_t id = -1;
+            float distance = -1;
+            index.aisaq_cached_beam_search(base_ptr, 1, 32, &id, &distance, 4);
+            REQUIRE(id >= 0);
+            return std::make_tuple(index.aisaq_cal_size(), id, distance);
+        };
+        const auto one = load_and_search(1);
+        REQUIRE(one == load_and_search(8));
+
         {
             std::vector<double> cache_sizes = {0};
             for (const auto cache_size : cache_sizes) {
@@ -2532,6 +2667,101 @@ TEST_CASE("DiskANN navigation codec selection", "[diskann][navigation]") {
         REQUIRE(manager->loaded.empty());
     }
 }
+TEST_CASE("DiskANN shares scratch across indexes and binds the current navigation model", "[diskann][scratch]") {
+    NativePQFixture fixture("worker_scratch");
+    const auto prefix = (fixture.path / "index").string();
+    using Index = diskann::SSDGraphIndex<float>;
+    auto load = [&](const std::string& codec, uint32_t workers) {
+        auto model = diskann::CreateNavigationStore(codec);
+        REQUIRE(model->Load(prefix) == 0);
+        auto index = std::make_unique<Index>(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2);
+        REQUIRE(index->load(workers, prefix.c_str(), std::move(model)) == 0);
+        return index;
+    };
+    auto pq = load("PQ", 1);
+    auto many = load("PQ", 8);
+    REQUIRE(pq->cal_size() == many->cal_size());
+
+    size_t nq, dim;
+    std::unique_ptr<float[]> queries;
+    diskann::load_bin<float>((fixture.path / "queries.bin").string(), queries, nq, dim);
+    auto writer = diskann::CreateNavigationStore("RABITQ");
+    REQUIRE(writer->Build({prefix, (fixture.path / "base.bin").string(), knowhere::DataFormatEnum::fp32,
+                           diskann::Metric::L2, pq->get_num_points(), dim, nullptr, 0}) == 0);
+    auto rabitq = load("RABITQ", 1);
+
+    // Run synchronously on the same worker, including after unloading the previous model.
+    auto search = [&](Index& index) {
+        std::vector<int64_t> ids(8, -1);
+        std::vector<float> scores(8);
+        auto setup = [&](diskann::NavigationDistanceComputer& computer) {
+            if (&index == rabitq.get()) {
+                diskann::RaBitQNavigationStore::ConfigureQuery(computer, 4);
+            } else {
+                REQUIRE(dynamic_cast<diskann::PQNavigationDistanceComputer*>(&computer) != nullptr);
+            }
+        };
+        index.cached_beam_search(queries.get(), 8, 64, ids.data(), scores.data(), 4, false, nullptr, nullptr, nullptr,
+                                 -1, setup);
+        REQUIRE(ids.front() >= 0);
+        return std::make_pair(ids, scores);
+    };
+    const auto expected = search(*pq);
+    auto pq_buffer = [&] {
+        diskann::ScratchGuard<float> guard(ROUND_UP(dim, 8), diskann::defaults::SECTOR_LEN);
+        return guard.scratch.navigation.buffer.get();
+    };
+    auto* buffer = pq_buffer();
+    REQUIRE(buffer != nullptr);
+    pq.reset();
+    search(*rabitq);
+    rabitq.reset();
+    REQUIRE(search(*many) == expected);
+    REQUIRE(pq_buffer() == buffer);
+}
+
+TEST_CASE("DiskANN rejects short reads before reusing query scratch", "[diskann][scratch]") {
+    struct CountingReader : LinuxAlignedFileReader {
+        io_context_t
+        get_ctx() override {
+            ++borrowed;
+            return LinuxAlignedFileReader::get_ctx();
+        }
+        void
+        put_ctx(io_context_t ctx) override {
+            --borrowed;
+            LinuxAlignedFileReader::put_ctx(ctx);
+        }
+        int borrowed = 0;
+    };
+    NativePQFixture fixture("scratch_short_read");
+    const auto prefix = (fixture.path / "index").string();
+    auto reader = std::make_shared<CountingReader>();
+    diskann::SSDGraphIndex<float> index(reader);
+    auto pq = diskann::CreateNavigationStore("PQ");
+    REQUIRE(pq->Load(prefix) == 0);
+    REQUIRE(index.load(1, prefix.c_str(), std::move(pq)) == 0);
+    const auto rows = index.get_num_points();
+    std::vector<uint8_t> mask((rows + 7) / 8, 0xff);
+    knowhere::BitsetView all(mask.data(), rows, rows);
+    std::vector<float> query(index.get_data_dim(), 1.0f);
+    int64_t id = 0;
+    float score;
+    index.cached_beam_search(query.data(), 1, 64, &id, &score, 4, false, nullptr, nullptr, all);
+    REQUIRE(id == -1);
+    REQUIRE(reader->borrowed == 0);
+    index.cached_beam_search(query.data(), 1, 64, &id, &score, 4);
+    REQUIRE(id >= 0);
+
+    // Leave the header intact but remove the sectors from the previous search.
+    fs::resize_file(diskann::get_disk_index_filename(prefix), diskann::defaults::SECTOR_LEN);
+    REQUIRE_THROWS_AS(index.cached_beam_search(query.data(), 1, 64, &id, &score, 4), diskann::ANNException);
+    REQUIRE(reader->borrowed == 0);
+    id = 0;
+    REQUIRE_THROWS_AS(index.get_vector_by_ids(&id, 1, query.data()), diskann::ANNException);
+    REQUIRE(reader->borrowed == 0);
+}
+
 TEST_CASE("PQ navigation matches the original lookup", "[diskann][navigation]") {
     NativePQFixture fixture("pq_lookup_source");
     const auto prefix = (fixture.path / "index").string();

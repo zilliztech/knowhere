@@ -705,6 +705,36 @@ TEST_CASE("RaBitQ loading rejects wrong metadata and unsupported consumers", "[d
     }
 }
 
+TEST_CASE("RaBitQ reuses query storage and rebinds codes after unloading a store", "[diskann][diskann-rabitq]") {
+    diskann::NavigationScratch scratch;
+    diskann::NavigationDistanceComputer* previous = nullptr;
+    for (size_t dim : {16, 16, 32}) {
+        RaBitQFixture f(dim);
+        if (previous) {
+            std::reverse(f.base.begin(), f.base.end());
+            diskann::save_bin<float>(f.source, f.base.data(), f.rows, f.dim);
+        }
+        diskann::RaBitQNavigationStore model;
+        REQUIRE(model.Build(f.Context()) == 0);
+        REQUIRE(model.Load(f.prefix) == 0);
+        auto reference = model.CreateDistanceComputer(dim);
+        auto* worker = model.GetSearchDistanceComputer(dim, scratch);
+        if (previous)
+            REQUIRE(worker == previous);
+        previous = worker;
+        worker->ResetQueryParameters();
+        worker->set_query(f.query.data());
+        reference->set_query(f.query.data());
+        const unsigned ids[] = {1, 7, 23, 51};
+        std::vector<float> expected(4), actual(4);
+        reference->compute_distances(ids, 4, expected.data());
+        worker->compute_distances(ids, 4, actual.data());
+        REQUIRE(actual == expected);
+        diskann::RaBitQNavigationStore::ConfigureQuery(*worker, 1);
+        scratch.Release();
+    }
+}
+
 TEST_CASE("RaBitQ query setup failures return the borrowed thread slot", "[diskann][diskann-rabitq]") {
     RaBitQFixture f;
     {
@@ -730,6 +760,16 @@ TEST_CASE("RaBitQ query setup failures return the borrowed thread slot", "[diska
     workspace->navigation_setup = {};
     index.getIteratorNextBatch(workspace.get());
     REQUIRE_FALSE(workspace->backup_res.empty());
+
+    std::vector<uint8_t> mask(f.rows / 8, 0xff);
+    std::fill_n(mask.begin(), 8, 0);
+    knowhere::BitsetView filter(mask.data(), f.rows, f.rows - 64);
+    auto filtered = index.getIteratorWorkspace(f.query.data(), 4, 4, 0.5f, filter);
+    index.getIteratorNextBatch(filtered.get());
+    REQUIRE(filtered->bf_mode);
+    REQUIRE(filtered->initialized);
+    filtered->navigation_setup = fail;
+    REQUIRE_NOTHROW(index.getIteratorNextBatch(filtered.get()));
 }
 
 TEST_CASE("DiskANN load admission preserves legacy PQ estimates", "[diskann][diskann-rabitq]") {
