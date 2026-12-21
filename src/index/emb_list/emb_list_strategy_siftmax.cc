@@ -769,17 +769,19 @@ class SiftMaxNativeNode : public IndexNode {
     }
 
     Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
-        return Deserialize(binset, std::move(cfg));
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                             milvus::OpContext* op_context) override {
+        return Deserialize(binset, std::move(cfg), op_context);
     }
 
     Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> cfg) override {
-        return DeserializeFromFile(filename, std::move(cfg));
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> cfg,
+                              milvus::OpContext* op_context) override {
+        return DeserializeFromFile(filename, std::move(cfg), op_context);
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext*) override {
         const auto meta_blob = binset.GetByName(meta::EMB_LIST_META);
         if (meta_blob == nullptr || meta_blob->data == nullptr || meta_blob->size <= 0) {
             return Status::invalid_binary_set;
@@ -796,7 +798,7 @@ class SiftMaxNativeNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& path, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& path, std::shared_ptr<Config> config, milvus::OpContext*) override {
         const auto& meta_path = static_cast<const BaseConfig&>(*config).emb_list_meta_file_path;
         const bool paired = meta_path.has_value() && !meta_path->empty();
         try {
