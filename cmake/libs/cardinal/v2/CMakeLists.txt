@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.26.4 FATAL_ERROR)
 project(knowhere CXX C)
 
 # Pin Cardinal v2 to a commit from master.
-set(CARDINAL_VERSION 724d6562a6f0c574df18afcdefb387e31d939319)
+set(CARDINAL_VERSION 011ba031fd4008fe72de91a40e4ef0184b6b51e7)
 set(CARDINAL_REPO_URL "https://github.com/zilliztech/cardinal.git")
 
 set(CARDINAL_ROOT  "${KNOWHERE_THRID_ROOT}/cardinalv2")
