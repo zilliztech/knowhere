@@ -34,8 +34,8 @@ inline constexpr size_t kInvertedIndexQuantTypeOffset = sizeof(uint32_t) * 4;
 inline constexpr size_t kInvertedIndexHeaderFlagsOffset = sizeof(uint32_t) * 5;
 inline constexpr uint32_t kInvertedIndexHeaderFlagCompactBlockPosting = 1U << 0;
 inline constexpr uint32_t kInvertedIndexHeaderFlagHasMergedBlockMax = 1U << 1;
-inline constexpr uint32_t kInvertedIndexHeaderFlagSplitEfDimOffsets = 1U << 2;
-inline constexpr uint32_t kInvertedIndexHeaderFlagSingleBlockNoMaxId = 1U << 3;
+inline constexpr uint32_t kInvertedIndexHeaderFlagsKnownMask =
+    kInvertedIndexHeaderFlagCompactBlockPosting | kInvertedIndexHeaderFlagHasMergedBlockMax;
 enum class InvertedIndexQuantType : uint32_t {
     UNSPECIFIED = 0,
     IP_FP16 = 1,

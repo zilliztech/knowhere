@@ -598,69 +598,6 @@ class SplitEfDimOffsetsView {
     const uint8_t* ef_lower_bits_ptr_{nullptr};
 };
 
-// 64-bit tagged inline singleton helpers (fallback when entry_bits > 57 or legacy v3 compact format).
-// Bit 63 == 1 marks an inlined singleton (0 bytes stored in posting_blocks_data_):
-//   bits  0..31 : uint32_t doc_id
-//   bits 32..62 : 31-bit value payload:
-//     - BM25       : TF - 1 (when <= 2^31 - 1)
-//     - IP fp16    : raw uint16_t fp16 bits in bits 32..47
-//     - IP float32 : raw uint32_t bits when non-negative (sign bit 31 == 0)
-inline constexpr uint64_t kInlineSingletonTag = uint64_t{1} << 63;
-
-[[nodiscard]] inline constexpr bool
-is_inline_singleton_entry(uint64_t entry) noexcept {
-    return (entry & kInlineSingletonTag) != 0;
-}
-
-[[nodiscard]] inline constexpr uint32_t
-inline_singleton_doc_id(uint64_t entry) noexcept {
-    return static_cast<uint32_t>(entry & 0xFFFFFFFFULL);
-}
-
-[[nodiscard]] inline constexpr uint32_t
-inline_singleton_payload(uint64_t entry) noexcept {
-    return static_cast<uint32_t>((entry >> 32) & 0x7FFFFFFFULL);
-}
-
-template <IndexScorerType MetricType, typename QType>
-[[nodiscard]] inline std::optional<uint64_t>
-try_pack_inline_singleton(uint32_t doc_id, QType val) noexcept {
-    if constexpr (MetricType == IndexScorerType::IP) {
-        if constexpr (std::is_same_v<QType, knowhere::fp16>) {
-            const uint64_t bits = static_cast<uint64_t>(std::bit_cast<uint16_t>(val));
-            return kInlineSingletonTag | (bits << 32) | static_cast<uint64_t>(doc_id);
-        } else {
-            static_assert(std::is_same_v<QType, float>);
-            const uint32_t bits = std::bit_cast<uint32_t>(val);
-            if ((bits & 0x80000000U) != 0) {
-                return std::nullopt;  // Negative float (or -0.0f) uses out-of-line posting list.
-            }
-            return kInlineSingletonTag | (static_cast<uint64_t>(bits) << 32) | static_cast<uint64_t>(doc_id);
-        }
-    } else {
-        const uint32_t tf_m1 = static_cast<uint32_t>(get_quant_val<decltype(val - 1), QType>(val - 1));
-        if (tf_m1 > 0x7FFFFFFFU) {
-            return std::nullopt;
-        }
-        return kInlineSingletonTag | (static_cast<uint64_t>(tf_m1) << 32) | static_cast<uint64_t>(doc_id);
-    }
-}
-
-template <typename VType>
-[[nodiscard]] inline VType
-unpack_inline_singleton_val(uint64_t entry) noexcept {
-    const uint32_t payload = inline_singleton_payload(entry);
-    if constexpr (std::is_same_v<VType, uint32_t>) {
-        // Stored as TF - 1; return logical TF directly.
-        return payload + 1U;
-    } else if constexpr (std::is_same_v<VType, knowhere::fp16>) {
-        return std::bit_cast<knowhere::fp16>(static_cast<uint16_t>(payload & 0xFFFFU));
-    } else {
-        static_assert(std::is_same_v<VType, float>);
-        return std::bit_cast<float>(payload);
-    }
-}
-
 // Short-list / tail-block BM25 interleaved encoding (gap << 1 | (tf == 1)).
 // Inspired by IResearch / Lucene: when tf == 1 (tf_m1 == 0), sets the low bit of the gap code
 // and omits the frequency varint altogether; otherwise encodes varint(tf_m1 - 1) immediately after.
@@ -732,8 +669,7 @@ load_compact_u32(const uint8_t* base, uint32_t idx) noexcept {
 }
 
 [[nodiscard]] inline CompactPostingHeader
-parse_compact_posting_header(const uint8_t* data, size_t block_size, bool has_block_max,
-                             bool single_block_has_max_id = false) noexcept {
+parse_compact_posting_header(const uint8_t* data, size_t block_size, bool has_block_max) noexcept {
     CompactPostingHeader h{};
     uint32_t header_word = 0;
     const uint8_t* p = varint_decode_one(data, header_word);
@@ -743,12 +679,7 @@ parse_compact_posting_header(const uint8_t* data, size_t block_size, bool has_bl
     h.has_block_max = has_block_max && h.nr_blocks > 1;
 
     if (h.nr_blocks == 1) {
-        if (single_block_has_max_id) {
-            h.block_max_ids = p;
-            p += sizeof(uint32_t);
-        } else {
-            h.block_max_ids = nullptr;
-        }
+        h.block_max_ids = nullptr;
         h.blocks_data = p;
         return h;
     }

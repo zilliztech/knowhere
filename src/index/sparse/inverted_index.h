@@ -140,11 +140,38 @@ struct InvertedIndexMetaData {
     }
 
     void
-    set_max_score_per_dim_fp16_view(const uint16_t* data, size_t size) {
+    set_max_score_per_dim_fp16_view(const uint8_t* data, size_t size) {
         max_score_per_dim_container_.clear();
         max_score_per_dim_ = std::span<float>();
         max_score_per_dim_fp16_container_.clear();
-        max_score_per_dim_fp16_ = std::span<const uint16_t>(data, size);
+        if (size == 0) {
+            max_score_per_dim_fp16_ = std::span<const uint16_t>();
+            return;
+        }
+        if (reinterpret_cast<uintptr_t>(data) % alignof(uint16_t) == 0) {
+            max_score_per_dim_fp16_ = std::span<const uint16_t>(reinterpret_cast<const uint16_t*>(data), size);
+        } else {
+            max_score_per_dim_fp16_container_.resize(size);
+            std::memcpy(max_score_per_dim_fp16_container_.data(), data, size * sizeof(uint16_t));
+            max_score_per_dim_fp16_ = std::span<const uint16_t>(max_score_per_dim_fp16_container_.data(),
+                                                                max_score_per_dim_fp16_container_.size());
+        }
+    }
+
+    // Returns true iff every per-dim upper bound is finite and <= kMaxSafeUpperBoundFp16 (65504),
+    // guaranteeing that rounded-up fp16 block-max upper bounds will never produce +infinity (which
+    // would cause (+inf) - (+inf) = NaN in BlockMaxWandSearcher).
+    [[nodiscard]] bool
+    can_encode_finite_fp16_upper_bounds() const noexcept {
+        if (!max_score_per_dim_fp16_.empty()) {
+            return true;
+        }
+        for (const float v : max_score_per_dim_) {
+            if (!std::isfinite(v) || v > kMaxSafeUpperBoundFp16) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Compress float32 max_score_per_dim into conservative rounded-up IEEE-754 fp16 iff every value
