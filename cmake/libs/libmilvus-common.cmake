@@ -1,7 +1,7 @@
 include(FetchContent)
 
 if(NOT TARGET milvus-common)
-    set(MILVUS_COMMON_VERSION 5173e18d391953ab7bdd459c650fe328cf1dfd94)
+    set(MILVUS_COMMON_VERSION 2d0a6d5bf253add848bb41282f2f4dd8e834d6c9)
     set(GIT_REPOSITORY "https://github.com/zilliztech/milvus-common.git")
 
     message(STATUS "milvus-common repo: ${GIT_REPOSITORY}")

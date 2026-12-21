@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.26.4 FATAL_ERROR)
 project(knowhere CXX C)
 
-# Pin Cardinal v2 to a commit from master.
-set(CARDINAL_VERSION 87250f91919c66ed638aacfd4c8ce68dde7d06f1)
+# Pin Cardinal v2 to the shared load admission PR until it merges.
+set(CARDINAL_VERSION bcb06fda8ce1b06707da6d897ddb459195955253)
 set(CARDINAL_REPO_URL "https://github.com/zilliztech/cardinal.git")
 
 set(CARDINAL_ROOT  "${KNOWHERE_THRID_ROOT}/cardinalv2")
