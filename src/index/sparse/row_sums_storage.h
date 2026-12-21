@@ -30,79 +30,15 @@
 namespace knowhere::sparse::inverted {
 
 /**
- * Lucene SmallFloat 1-byte document length quantization (intToByte4 / byte4ToInt).
+ * Lossless compressed storage for BM25 document lengths (row sums).
  *
- * Exact for integers 0..40, and uses 3-bit mantissa + 5-bit exponent (with 3-bit shift) above 40,
- * representing values up to ~2.1e9 in 1 byte per document.
- */
-namespace small_float {
-
-inline constexpr int kNumFreeValues = 40;  // Values 0..40 are represented exactly.
-
-[[nodiscard]] inline uint8_t
-int_to_byte4(uint32_t i) noexcept {
-    if (i <= static_cast<uint32_t>(kNumFreeValues)) {
-        return static_cast<uint8_t>(i);
-    }
-    const uint32_t shifted = i - static_cast<uint32_t>(kNumFreeValues);
-    // Find leading 1 bit position (0-based). Value >= 1, so bit_width >= 1.
-    const int highest_bit = static_cast<int>(std::bit_width(shifted)) - 1;
-    if (highest_bit < 3) {
-        // Fits in 3 mantissa bits with exponent 0.
-        return static_cast<uint8_t>(kNumFreeValues + shifted);
-    }
-    const int exp = highest_bit - 2;
-    if (exp >= 27) {
-        return 255;
-    }
-    const uint32_t mantissa = (shifted >> (exp - 1)) & 0x7U;
-    return static_cast<uint8_t>(kNumFreeValues + (static_cast<uint32_t>(exp) << 3) + mantissa);
-}
-
-[[nodiscard]] inline constexpr uint32_t
-byte4_to_int(uint8_t b) noexcept {
-    if (b <= static_cast<uint8_t>(kNumFreeValues)) {
-        return static_cast<uint32_t>(b);
-    }
-    const uint32_t code = static_cast<uint32_t>(b - kNumFreeValues);
-    const uint32_t exp = code >> 3;
-    const uint32_t mantissa = code & 0x7U;
-    if (exp == 0) {
-        return static_cast<uint32_t>(kNumFreeValues) + mantissa;
-    }
-    return static_cast<uint32_t>(kNumFreeValues) + ((8U | mantissa) << (exp - 1));
-}
-
-inline const std::array<float, 256>&
-decode_table() noexcept {
-    static const std::array<float, 256> kTable = [] {
-        std::array<float, 256> table{};
-        for (size_t i = 0; i < 256; ++i) {
-            table[i] = static_cast<float>(byte4_to_int(static_cast<uint8_t>(i)));
-        }
-        return table;
-    }();
-    return kTable;
-}
-
-}  // namespace small_float
-
-/**
- * Compressed storage for BM25 document lengths (row sums).
- *
- * Inspired by SereneDB / IResearch (Norm2 adaptive 1B/2B/4B + PR #1241 row-group bit-packing)
- * and Apache Lucene (SmallFloat 1B quantization):
- *
- * Lossless modes (selected automatically by smallest serialized byte size):
+ * Inspired by SereneDB / IResearch (Norm2 adaptive 1B/2B/4B + row-group bit-packing):
  *   - Float32        : raw float[N] (fallback for non-integer or huge values)
  *   - U8             : uint8_t[N] (exact integers in [0, 255], 1B/doc)
  *   - U16            : uint16_t[N] (exact integers in [0, 65535], 2B/doc)
- *   - RowGroupPacked : 256-doc row groups, each storing an 8-byte header
+ *   - RowGroupPacked : 256-doc row groups for >16-bit exact integers, each storing an 8-byte header
  *                      (byte_offset, min_val << 5 | bit_width) + tightly bit-packed deltas
  *                      with 8-byte zero guard for branchless O(1) random access.
- *
- * Optional lossy mode:
- *   - SmallFloat1B   : Lucene intToByte4 1B/doc encoding with 256-entry L1 float LUT.
  *
  * Supports both owning buffers (build path) and zero-copy views (mmap / deserialize path).
  */
@@ -121,7 +57,6 @@ class RowSumsStorage {
         U8 = 1,
         U16 = 2,
         RowGroupPacked = 3,
-        SmallFloat1B = 4,
     };
 
     struct RowGroupMeta {
@@ -147,6 +82,8 @@ class RowSumsStorage {
           group_meta_view_(other.group_meta_view_),
           packed_data_view_(other.packed_data_view_) {
         refresh_views();
+        other.mode_ = Mode::Float32;
+        other.count_ = 0;
         other.clear_non_owning();
     }
 
@@ -164,6 +101,8 @@ class RowSumsStorage {
         group_meta_view_ = other.group_meta_view_;
         packed_data_view_ = other.packed_data_view_;
         refresh_views();
+        other.mode_ = Mode::Float32;
+        other.count_ = 0;
         other.clear_non_owning();
         return *this;
     }
@@ -194,7 +133,6 @@ class RowSumsStorage {
             case Mode::Float32:
                 return count_ * sizeof(float);
             case Mode::U8:
-            case Mode::SmallFloat1B:
                 return count_;
             case Mode::U16:
                 return count_ * sizeof(uint16_t);
@@ -221,13 +159,24 @@ class RowSumsStorage {
     }
 
     // Mutable raw float access for incremental/build-time population before compression.
+    // Preserves existing values when already in Mode::Float32 (required by GrowableInvertedIndex incremental add()).
     void
     resize_raw(size_t n) {
-        clear();
-        mode_ = Mode::Float32;
-        count_ = n;
+        if (mode_ != Mode::Float32) {
+            clear();
+            mode_ = Mode::Float32;
+        } else if (owned_floats_.empty() && !float_view_.empty()) {
+            owned_floats_.assign(float_view_.begin(), float_view_.end());
+        }
         owned_floats_.resize(n, 0.0f);
+        count_ = n;
         float_view_ = owned_floats_;
+    }
+
+    void
+    reserve_raw(size_t n) {
+        assert(mode_ == Mode::Float32);
+        owned_floats_.reserve(n);
     }
 
     void
@@ -272,12 +221,11 @@ class RowSumsStorage {
     }
 
     // Compress the currently stored Float32 values in place.
-    // When allow_lossy_small_float is false (default), lossless flat modes (U8 for <=255,
-    // U16 for <=65535) are preferred so random-access DAAT prefetch_document() stays a single
-    // flat cache-line load; RowGroupPacked is used automatically for >16-bit exact integers
-    // (or when allow_row_group_packed_under_u16 is explicitly requested).
+    // Lossless flat modes (U8 for <=255, U16 for <=65535) are preferred so random-access DAAT
+    // prefetch_document() stays a single flat cache-line load; RowGroupPacked is used automatically
+    // for >16-bit exact integers.
     void
-    compress_in_place(bool allow_lossy_small_float = false, bool allow_row_group_packed_under_u16 = false) {
+    compress_in_place() {
         if (mode_ != Mode::Float32 || count_ == 0) {
             return;
         }
@@ -287,31 +235,16 @@ class RowSumsStorage {
             source = std::move(owned_floats_);
             values = source;
         }
-        compress_from(values, allow_lossy_small_float, allow_row_group_packed_under_u16);
+        compress_from(values);
     }
 
     void
-    compress_from(std::span<const float> values, bool allow_lossy_small_float = false,
-                  bool allow_row_group_packed_under_u16 = false) {
+    compress_from(std::span<const float> values) {
         clear();
         count_ = values.size();
         if (count_ == 0) {
             mode_ = Mode::Float32;
             return;
-        }
-
-        if (allow_lossy_small_float) {
-            bool all_non_negative_finite = true;
-            for (float v : values) {
-                if (!std::isfinite(v) || v < 0.0f) {
-                    all_non_negative_finite = false;
-                    break;
-                }
-            }
-            if (all_non_negative_finite) {
-                encode_small_float(values);
-                return;
-            }
         }
 
         // Check whether all values are exact non-negative integers representable in [0, 2^24 - 1].
@@ -351,12 +284,10 @@ class RowSumsStorage {
         }
 
         // Flat U8 / U16 give single-load O(1) prefetchable lookups for DAAT scoring.
-        // Only evaluate RowGroupPacked when values exceed 16 bits (where the alternative is
-        // Float32) or when the caller explicitly requests aggressive packing under U16.
-        const bool consider_row_group_packed = allow_row_group_packed_under_u16 || (best_mode == Mode::Float32);
+        // Evaluate RowGroupPacked when values exceed 16 bits (where the alternative is Float32).
         size_t nr_groups = 0;
         size_t rg_packed_payload_bytes = 0;
-        if (consider_row_group_packed) {
+        if (best_mode == Mode::Float32) {
             nr_groups = (count_ + kRowGroupSize - 1) / kRowGroupSize;
             for (size_t g = 0; g < nr_groups; ++g) {
                 const size_t begin = g * kRowGroupSize;
@@ -375,7 +306,7 @@ class RowSumsStorage {
             }
             const size_t rg_total_bytes =
                 nr_groups * sizeof(RowGroupMeta) + rg_packed_payload_bytes + kPackedGuardBytes;
-            if (rg_total_bytes < best_bytes) {
+            if (rg_packed_payload_bytes <= UINT32_MAX && rg_total_bytes < best_bytes) {
                 best_bytes = rg_total_bytes;
                 best_mode = Mode::RowGroupPacked;
             }
@@ -428,8 +359,6 @@ class RowSumsStorage {
                 const uint32_t delta = static_cast<uint32_t>(word >> (bit_pos & 7U)) & mask;
                 return static_cast<float>(min_val + delta);
             }
-            case Mode::SmallFloat1B:
-                return small_float::decode_table()[byte_view_[doc_id]];
         }
         return 0.0f;
     }
@@ -446,7 +375,6 @@ class RowSumsStorage {
                 __builtin_prefetch(&float_view_[doc_id], 0, 3);
                 break;
             case Mode::U8:
-            case Mode::SmallFloat1B:
                 __builtin_prefetch(byte_view_.data() + doc_id, 0, 3);
                 break;
             case Mode::U16:
@@ -465,7 +393,6 @@ class RowSumsStorage {
     //   [4..]   payload:
     //     - Float32       : float[count]
     //     - U8            : uint8_t[count]
-    //     - SmallFloat1B  : uint8_t[count]
     //     - U16           : uint16_t[count]
     //     - RowGroupPacked: RowGroupMeta[nr_groups] + packed_bytes (including 8B zero guard)
     [[nodiscard]] size_t
@@ -485,7 +412,6 @@ class RowSumsStorage {
                 writer.write(float_view_.data(), sizeof(float), count_);
                 break;
             case Mode::U8:
-            case Mode::SmallFloat1B:
                 writer.write(byte_view_.data(), sizeof(uint8_t), count_);
                 break;
             case Mode::U16:
@@ -509,11 +435,16 @@ class RowSumsStorage {
         uint32_t header = 0;
         std::memcpy(&header, data, sizeof(header));
         const uint32_t version = header >> 8;
-        const auto mode = static_cast<Mode>(header & 0xFFU);
+        const uint32_t raw_mode = header & 0xFFU;
         if (version != kSectionFormatVersion) {
             LOG_KNOWHERE_ERROR_ << "Unsupported ROW_SUMS_COMPRESSED format version: " << version;
             return Status::invalid_serialized_index_type;
         }
+        if (raw_mode > static_cast<uint32_t>(Mode::RowGroupPacked)) {
+            LOG_KNOWHERE_ERROR_ << "Unsupported ROW_SUMS_COMPRESSED mode: " << raw_mode;
+            return Status::invalid_serialized_index_type;
+        }
+        const auto mode = static_cast<Mode>(raw_mode);
 
         const uint8_t* payload = data + sizeof(uint32_t);
         const size_t payload_size = section_size - sizeof(uint32_t);
@@ -528,6 +459,7 @@ class RowSumsStorage {
             case Mode::Float32: {
                 const size_t need = static_cast<size_t>(expected_rows) * sizeof(float);
                 if (payload_size < need) {
+                    clear();
                     return Status::invalid_serialized_index_type;
                 }
                 if (reinterpret_cast<uintptr_t>(payload) % alignof(float) == 0) {
@@ -539,9 +471,9 @@ class RowSumsStorage {
                 }
                 return Status::success;
             }
-            case Mode::U8:
-            case Mode::SmallFloat1B: {
+            case Mode::U8: {
                 if (payload_size < expected_rows) {
+                    clear();
                     return Status::invalid_serialized_index_type;
                 }
                 byte_view_ = std::span<const uint8_t>(payload, expected_rows);
@@ -550,6 +482,7 @@ class RowSumsStorage {
             case Mode::U16: {
                 const size_t need = static_cast<size_t>(expected_rows) * sizeof(uint16_t);
                 if (payload_size < need) {
+                    clear();
                     return Status::invalid_serialized_index_type;
                 }
                 byte_view_ = std::span<const uint8_t>(payload, need);
@@ -559,6 +492,7 @@ class RowSumsStorage {
                 const size_t nr_groups = (static_cast<size_t>(expected_rows) + kRowGroupSize - 1) / kRowGroupSize;
                 const size_t meta_bytes = nr_groups * sizeof(RowGroupMeta);
                 if (payload_size < meta_bytes + kPackedGuardBytes) {
+                    clear();
                     return Status::invalid_serialized_index_type;
                 }
                 if (reinterpret_cast<uintptr_t>(payload) % alignof(RowGroupMeta) == 0) {
@@ -591,6 +525,7 @@ class RowSumsStorage {
                 return Status::success;
             }
         }
+        clear();
         return Status::invalid_serialized_index_type;
     }
 
@@ -670,19 +605,6 @@ class RowSumsStorage {
         for (size_t i = 0; i < values.size(); ++i) {
             const auto v = static_cast<uint16_t>(static_cast<uint32_t>(values[i]));
             std::memcpy(owned_bytes_.data() + i * sizeof(uint16_t), &v, sizeof(v));
-        }
-        byte_view_ = owned_bytes_;
-    }
-
-    void
-    encode_small_float(std::span<const float> values) {
-        mode_ = Mode::SmallFloat1B;
-        owned_bytes_.resize(values.size());
-        for (size_t i = 0; i < values.size(); ++i) {
-            const double rounded = std::round(static_cast<double>(values[i]));
-            const uint32_t iv =
-                rounded >= static_cast<double>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(rounded);
-            owned_bytes_[i] = small_float::int_to_byte4(iv);
         }
         byte_view_ = owned_bytes_;
     }

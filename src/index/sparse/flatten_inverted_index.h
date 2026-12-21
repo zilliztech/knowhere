@@ -359,6 +359,10 @@ FlattenInvertedIndex<DType, QType>::build_raw_index(MemoryIOReader& reader, bool
         curr_offsets[i] = raw_index_offsets_[i];
     }
 
+    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+        this->meta_data_.row_sums_.reserve_raw(this->nr_rows_);
+    }
+
     auto build_progress_interval = this->nr_rows_ / 10;
     for (size_t i = 0; i < this->nr_rows_; ++i) {
         if (build_progress_interval > 0 && i % build_progress_interval == 0) {
@@ -483,6 +487,10 @@ FlattenInvertedIndex<DType, QType>::build_from_raw_data(MemoryIOReader& reader, 
     // build block max data if the flag is set
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
         build_block_max_data(enable_mmap, backed_filename);
+    }
+
+    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+        this->meta_data_.row_sums_.compress_in_place();
     }
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
@@ -855,8 +863,8 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                                             << section_header.size << ", expected_bytes=" << max_score_bytes;
                         return Status::invalid_serialized_index_type;
                     }
-                    this->meta_data_.set_max_score_per_dim_fp16_view(
-                        reinterpret_cast<const uint16_t*>(reader.data() + reader.tellg()), this->nr_inner_dims_);
+                    this->meta_data_.set_max_score_per_dim_fp16_view(reader.data() + reader.tellg(),
+                                                                     this->nr_inner_dims_);
                     reader.advance(static_cast<size_t>(max_score_bytes));
                     break;
                 }

@@ -166,8 +166,6 @@ class BM25ScoringContext {
                 return p3 * static_cast<float>(static_cast<const uint8_t*>(data_ptr)[vec_id]);
             } else if constexpr (Mode == RowSumsStorage::Mode::Float32) {
                 return p3 * static_cast<const float*>(data_ptr)[vec_id];
-            } else if constexpr (Mode == RowSumsStorage::Mode::SmallFloat1B) {
-                return p3 * small_float::decode_table()[static_cast<const uint8_t*>(data_ptr)[vec_id]];
             } else {
                 return p3 * static_cast<const RowSumsStorage*>(data_ptr)->get(vec_id);
             }
@@ -178,7 +176,7 @@ class BM25ScoringContext {
             if constexpr (Mode == RowSumsStorage::Mode::U16) {
                 __builtin_prefetch(
                     static_cast<const uint8_t*>(data_ptr) + static_cast<size_t>(vec_id) * sizeof(uint16_t), 0, 3);
-            } else if constexpr (Mode == RowSumsStorage::Mode::U8 || Mode == RowSumsStorage::Mode::SmallFloat1B) {
+            } else if constexpr (Mode == RowSumsStorage::Mode::U8) {
                 __builtin_prefetch(static_cast<const uint8_t*>(data_ptr) + vec_id, 0, 3);
             } else if constexpr (Mode == RowSumsStorage::Mode::Float32) {
                 __builtin_prefetch(static_cast<const float*>(data_ptr) + vec_id, 0, 3);
@@ -210,8 +208,7 @@ class BM25ScoringContext {
         }
         if (mode_ == RowSumsStorage::Mode::Float32) {
             float_ptr_ = row_sums.raw_float_data();
-        } else if (mode_ == RowSumsStorage::Mode::U8 || mode_ == RowSumsStorage::Mode::U16 ||
-                   mode_ == RowSumsStorage::Mode::SmallFloat1B) {
+        } else if (mode_ == RowSumsStorage::Mode::U8 || mode_ == RowSumsStorage::Mode::U16) {
             byte_ptr_ = row_sums.raw_bytes_data();
         }
     }
@@ -262,9 +259,6 @@ class BM25ScoringContext {
         if (mode_ == RowSumsStorage::Mode::U8) {
             return p3_ * static_cast<float>(byte_ptr_[vec_id]);
         }
-        if (mode_ == RowSumsStorage::Mode::SmallFloat1B) {
-            return p3_ * small_float::decode_table()[byte_ptr_[vec_id]];
-        }
         return p3_ * row_sums_->get(vec_id);
     }
 
@@ -288,7 +282,7 @@ class BM25ScoringContext {
             __builtin_prefetch(float_ptr_ + vec_id, 0, 3);
             return;
         }
-        if (mode_ == RowSumsStorage::Mode::U8 || mode_ == RowSumsStorage::Mode::SmallFloat1B) {
+        if (mode_ == RowSumsStorage::Mode::U8) {
             __builtin_prefetch(byte_ptr_ + vec_id, 0, 3);
             return;
         }

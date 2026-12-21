@@ -19,6 +19,7 @@
 #include "index/sparse/codec/maskedvbyte.h"
 #include "index/sparse/codec/streamvbyte.h"
 #include "index/sparse/compact_posting.h"
+#include "index/sparse/growable_inverted_index.h"
 #include "index/sparse/row_sums_storage.h"
 #include "io/memory_io.h"
 
@@ -219,18 +220,12 @@ TEST_CASE("Sparse RowSumsStorage compresses document lengths adaptively and roun
         const size_t bytes = round_trip_check(vals, sparse::RowSumsStorage::Mode::RowGroupPacked);
         REQUIRE(bytes < vals.size());  // Strictly smaller than 1 byte/doc while lossless over >16-bit values!
 
-        // Under 16-bit max, default lossless mode prefers flat U16 for single-load prefetchable DAAT lookups,
-        // while aggressive packing can still opt into RowGroupPacked explicitly.
+        // Under 16-bit max, lossless mode prefers flat U16 for single-load prefetchable DAAT lookups.
         std::vector<float> sub16(256 * 4 + 17, 500.0F);
         for (size_t i = 256; i < sub16.size(); ++i) {
             sub16[i] = static_cast<float>(1000 + (i % 64));
         }
         round_trip_check(sub16, sparse::RowSumsStorage::Mode::U16);
-        sparse::RowSumsStorage packed;
-        packed.compress_from(sub16, /*allow_lossy_small_float=*/false,
-                             /*allow_row_group_packed_under_u16=*/true);
-        REQUIRE(packed.mode() == sparse::RowSumsStorage::Mode::RowGroupPacked);
-        REQUIRE(packed.byte_size() < sub16.size());
     }
 
     SECTION("Float32 fallback for fractional values") {
@@ -239,26 +234,26 @@ TEST_CASE("Sparse RowSumsStorage compresses document lengths adaptively and roun
         REQUIRE(bytes == vals.size() * sizeof(float));
     }
 
-    SECTION("SmallFloat1B Lucene quantization is exact up to 40 and bounded above") {
-        std::vector<float> vals(500);
-        for (size_t i = 0; i < 50; ++i) {
-            vals[i] = static_cast<float>(i);
-        }
-        for (size_t i = 50; i < vals.size(); ++i) {
-            vals[i] = static_cast<float>(50 + (i - 50) * 137);
-        }
+    SECTION("resize_raw preserves earlier values and move resets source") {
         sparse::RowSumsStorage storage;
-        storage.compress_from(vals, /*allow_lossy_small_float=*/true);
-        REQUIRE(storage.mode() == sparse::RowSumsStorage::Mode::SmallFloat1B);
-        REQUIRE(storage.byte_size() == vals.size());
-        for (size_t i = 0; i <= 40; ++i) {
-            REQUIRE(storage.get(static_cast<uint32_t>(i)) == vals[i]);
-        }
-        for (size_t i = 41; i < vals.size(); ++i) {
-            const float decoded = storage.get(static_cast<uint32_t>(i));
-            REQUIRE(decoded <= vals[i]);
-            REQUIRE(std::abs(decoded - vals[i]) / vals[i] < 0.15F);
-        }
+        storage.resize_raw(3);
+        storage.mutable_raw_vector()[0] = 10.0F;
+        storage.mutable_raw_vector()[1] = 20.0F;
+        storage.mutable_raw_vector()[2] = 30.0F;
+        storage.resize_raw(5);
+        storage.mutable_raw_vector()[3] = 40.0F;
+        storage.mutable_raw_vector()[4] = 50.0F;
+        REQUIRE(storage.size() == 5);
+        REQUIRE(storage.get(0) == 10.0F);
+        REQUIRE(storage.get(1) == 20.0F);
+        REQUIRE(storage.get(2) == 30.0F);
+        REQUIRE(storage.get(3) == 40.0F);
+        REQUIRE(storage.get(4) == 50.0F);
+
+        sparse::RowSumsStorage moved(std::move(storage));
+        REQUIRE(moved.size() == 5);
+        REQUIRE(storage.empty());
+        REQUIRE(storage.byte_size() == 0);
     }
 
     SECTION("Rejects corrupted ROW_SUMS_COMPRESSED payload") {
@@ -273,10 +268,17 @@ TEST_CASE("Sparse RowSumsStorage compresses document lengths adaptively and roun
         std::memcpy(bad_buf.data(), &bad_ver, sizeof(bad_ver));
         REQUIRE(loaded.load_compressed_section(bad_buf.data(), bad_buf.size(), 10) ==
                 knowhere::Status::invalid_serialized_index_type);
+
+        // Invalid mode even when expected_rows == 0.
+        const uint32_t bad_mode = (sparse::RowSumsStorage::kSectionFormatVersion << 8) | 0xFFU;
+        std::array<uint8_t, 4> bad_mode_buf{};
+        std::memcpy(bad_mode_buf.data(), &bad_mode, sizeof(bad_mode));
+        REQUIRE(loaded.load_compressed_section(bad_mode_buf.data(), bad_mode_buf.size(), 0) ==
+                knowhere::Status::invalid_serialized_index_type);
     }
 }
 
-TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, interleaved BM25",
+TEST_CASE("Sparse compact posting helpers: fp16 upper bound, SplitEfDimOffsets, interleaved BM25",
           "[sparse][posting-encoder][compact]") {
     SECTION("encode_upper_bound_fp16 is a tight conservative upper bound") {
         const std::array<float, 14> samples{
@@ -294,35 +296,6 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, i
         REQUIRE(sparse::decode_upper_bound_fp16(sparse::encode_upper_bound_fp16(-5.0F)) == 0.0F);
         const float nan_val = std::numeric_limits<float>::quiet_NaN();
         REQUIRE(sparse::decode_upper_bound_fp16(sparse::encode_upper_bound_fp16(nan_val)) == 0.0F);
-    }
-
-    SECTION("64-bit inline singleton packing and unpacking") {
-        // BM25 within 31-bit TF-1 range.
-        for (const uint32_t tf : {1U, 2U, 42U, 0x80000000U}) {
-            const auto packed = sparse::try_pack_inline_singleton<sparse::IndexScorerType::BM25, uint32_t>(123456U, tf);
-            REQUIRE(packed.has_value());
-            REQUIRE(sparse::is_inline_singleton_entry(*packed));
-            REQUIRE(sparse::inline_singleton_doc_id(*packed) == 123456U);
-            REQUIRE(sparse::unpack_inline_singleton_val<uint32_t>(*packed) == tf);
-        }
-        // BM25 overflow beyond 31 bits falls back cleanly.
-        REQUIRE_FALSE(
-            sparse::try_pack_inline_singleton<sparse::IndexScorerType::BM25, uint32_t>(7U, 0x80000001U).has_value());
-
-        // IP fp16 (both positive and negative).
-        for (const float f : {0.0F, 3.5F, -2.25F}) {
-            const knowhere::fp16 h(f);
-            const auto packed = sparse::try_pack_inline_singleton<sparse::IndexScorerType::IP, knowhere::fp16>(99U, h);
-            REQUIRE(packed.has_value());
-            REQUIRE(sparse::inline_singleton_doc_id(*packed) == 99U);
-            REQUIRE(sparse::unpack_inline_singleton_val<knowhere::fp16>(*packed) == h);
-        }
-
-        // IP float32: non-negative inlines bit-exact, negative falls back.
-        const auto pos_f = sparse::try_pack_inline_singleton<sparse::IndexScorerType::IP, float>(42U, 3.1415927F);
-        REQUIRE(pos_f.has_value());
-        REQUIRE(sparse::unpack_inline_singleton_val<float>(*pos_f) == 3.1415927F);
-        REQUIRE_FALSE(sparse::try_pack_inline_singleton<sparse::IndexScorerType::IP, float>(42U, -1.5F).has_value());
     }
 
     SECTION("Short BM25 lists fuse tf==1 into gap bit and shrink vs separate codec") {
@@ -345,7 +318,7 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, i
 
         cws.encoded.resize(cws.encoded.size() + 16, 0);
         auto cursor =
-            sparse::BlockInvertedIndexCursor<uint32_t>::MakeCompact(codec, cws.encoded.data(), false, false, 3000U, {});
+            sparse::BlockInvertedIndexCursor<uint32_t>::MakeCompact(codec, cws.encoded.data(), false, 3000U, {});
         for (size_t i = 0; i < ids.size(); ++i) {
             REQUIRE(cursor.vec_id() == ids[i]);
             REQUIRE(cursor.val() == tfs[i]);
@@ -356,7 +329,7 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, i
         // Test reset(lower_bound) and next_geq on single-block list without stored block_max_id.
         {
             auto seek_hit = sparse::BlockInvertedIndexCursor<uint32_t>::MakeCompact(codec, cws.encoded.data(), false,
-                                                                                    false, 3000U, {}, 2501U);
+                                                                                    3000U, {}, 2501U);
             REQUIRE(seek_hit.valid());
             REQUIRE(seek_hit.vec_id() == 2510U);
             REQUIRE(seek_hit.val() == 1U);
@@ -367,7 +340,7 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, i
             REQUIRE_FALSE(seek_hit.valid());
 
             auto seek_miss = sparse::BlockInvertedIndexCursor<uint32_t>::MakeCompact(codec, cws.encoded.data(), false,
-                                                                                     false, 3000U, {}, 2521U);
+                                                                                     3000U, {}, 2521U);
             REQUIRE_FALSE(seek_miss.valid());
         }
 
@@ -391,7 +364,7 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, i
         REQUIRE(long_header.tail_interleaved);
         cws.encoded.resize(cws.encoded.size() + 16, 0);
         auto long_cursor =
-            sparse::BlockInvertedIndexCursor<uint32_t>::MakeCompact(codec, cws.encoded.data(), false, false, 6000U, {});
+            sparse::BlockInvertedIndexCursor<uint32_t>::MakeCompact(codec, cws.encoded.data(), false, 6000U, {});
         for (size_t i = 0; i < long_ids.size(); ++i) {
             REQUIRE(long_cursor.vec_id() == long_ids[i]);
             REQUIRE(long_cursor.val() == long_tfs[i]);
@@ -584,11 +557,11 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, i
     }
 }
 
-TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + compressed ROW_SUMS round-trip",
+TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + SplitEfDimOffsets + compressed ROW_SUMS",
           "[sparse][posting-encoder][compact]") {
     // Build a BM25 index with:
-    //   - 9500 rows (so a high-DF dim has > 32 blocks of 256, exercising Level-1 skip jump table!)
-    //   - many singleton dims (exercising 64-bit inline singletons)
+    //   - 9500 rows (so a high-DF dim has 38 blocks of 256, exercising multi-block skip + merged fp16 block-max)
+    //   - many singleton dims (exercising two-stream inline singletons)
     //   - short dims with mostly tf==1 (exercising interleaved short-list fusion)
     constexpr size_t kRows = 9500;
     constexpr uint32_t kHotDim = 0;
@@ -599,7 +572,7 @@ TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + c
     std::vector<knowhere::sparse::SparseRow<float>> rows(kRows);
     for (size_t r = 0; r < kRows; ++r) {
         std::vector<std::pair<uint32_t, float>> elems;
-        // Hot dim appears in almost every row (9500 postings -> 38 blocks of 256 -> L1 table active).
+        // Hot dim appears in every row (9500 postings -> 38 blocks of 256).
         elems.emplace_back(kHotDim, static_cast<float>(1 + (r % 5)));
         if (r % 900 == 17) {
             elems.emplace_back(kShortDim, (r % 2700 == 17) ? 2.0F : 1.0F);
@@ -619,7 +592,7 @@ TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + c
     index.set_build_scorer(scorer_cfg);
     REQUIRE(index.add(rows.data(), rows.size(), kSingletonDimBase + kNumSingletons) == knowhere::Status::success);
 
-    // ROW_SUMS must be compressed (all doc lengths are tiny integers 1..6 -> U8 or RowGroupPacked).
+    // ROW_SUMS must be compressed (all doc lengths are tiny integers 1..6 -> U8).
     REQUIRE(index.get_row_sums().is_compressed());
     REQUIRE(index.get_row_sums().byte_size() < kRows * sizeof(float) / 2);
 
@@ -632,10 +605,8 @@ TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + c
     header_reader.advance(sparse::kInvertedIndexHeaderFlagsOffset);
     uint32_t header_flags = 0;
     header_reader.read(&header_flags, sizeof(header_flags));
-    REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagCompactBlockPosting) != 0);
-    REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagHasMergedBlockMax) != 0);
-    REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagSplitEfDimOffsets) != 0);
-    REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagSingleBlockNoMaxId) != 0);
+    REQUIRE(header_flags ==
+            (sparse::kInvertedIndexHeaderFlagCompactBlockPosting | sparse::kInvertedIndexHeaderFlagHasMergedBlockMax));
     header_reader.seekg(sparse::kInvertedIndexFileHeaderSize);
     uint32_t nr_sections = 0;
     header_reader.read(&nr_sections, sizeof(nr_sections));
@@ -644,6 +615,23 @@ TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + c
     REQUIRE(sparse::find_section_header(headers, sparse::InvertedIndexSectionType::ROW_SUMS_COMPRESSED) != nullptr);
     REQUIRE(sparse::find_section_header(headers, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16) != nullptr);
     REQUIRE(sparse::find_section_header(headers, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM) == nullptr);
+
+    // Verify deserialize rejects unknown header_flags bits and invalid merged-without-compact combinations.
+    {
+        std::vector<uint8_t> bad_bytes(writer.data(), writer.data() + writer.tellg());
+        const uint32_t unknown_flag = header_flags | (1U << 15);
+        std::memcpy(bad_bytes.data() + sparse::kInvertedIndexHeaderFlagsOffset, &unknown_flag, sizeof(unknown_flag));
+        sparse::BlockInvertedIndex<float, uint32_t, sparse::IndexScorerType::BM25> bad_idx(codec);
+        bad_idx.set_build_algo("BLOCK_MAX_WAND", 256);
+        bad_idx.set_build_scorer(scorer_cfg);
+        knowhere::MemoryIOReader bad_reader(bad_bytes.data(), bad_bytes.size());
+        REQUIRE(bad_idx.deserialize(bad_reader) == knowhere::Status::invalid_serialized_index_type);
+
+        const uint32_t merged_only = sparse::kInvertedIndexHeaderFlagHasMergedBlockMax;
+        std::memcpy(bad_bytes.data() + sparse::kInvertedIndexHeaderFlagsOffset, &merged_only, sizeof(merged_only));
+        knowhere::MemoryIOReader bad_reader2(bad_bytes.data(), bad_bytes.size());
+        REQUIRE(bad_idx.deserialize(bad_reader2) == knowhere::Status::invalid_serialized_index_type);
+    }
 
     // Deserialize into a fresh BlockInvertedIndex and verify exact search parity across algorithms.
     sparse::BlockInvertedIndex<float, uint32_t, sparse::IndexScorerType::BM25> loaded(codec);
@@ -654,7 +642,7 @@ TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + c
     REQUIRE(loaded.has_block_max_scores());
     REQUIRE(loaded.get_row_sums().is_compressed());
 
-    // Verify L1 random seeks on the 38-block hot dim posting cursor and merged BlockMaxDataCursor.
+    // Verify random seeks on the 38-block hot dim posting cursor and merged BlockMaxDataCursor.
     {
         uint32_t hot_inner_dim = UINT32_MAX;
         for (uint32_t d = 0; d < 2U + kNumSingletons; ++d) {
@@ -712,6 +700,122 @@ TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + c
         for (size_t i = 0; i < kTopK; ++i) {
             REQUIRE(std::abs(d1[i] - ref_dists[i]) < 1e-5F);
             REQUIRE(std::abs(d2[i] - ref_dists[i]) < 1e-5F);
+        }
+    }
+}
+
+TEST_CASE("GrowableInvertedIndex incremental BM25 add preserves earlier row_sums",
+          "[sparse][posting-encoder][compact]") {
+    std::vector<knowhere::sparse::SparseRow<float>> rows(12);
+    for (size_t r = 0; r < rows.size(); ++r) {
+        rows[r] = knowhere::sparse::SparseRow<float>(
+            {{0U, static_cast<float>(1 + (r % 3))}, {1U, static_cast<float>(2 + r)}});
+    }
+
+    sparse::IndexScorerConfig scorer_cfg{};
+    scorer_cfg.scorer_type = sparse::IndexScorerType::BM25;
+    scorer_cfg.scorer_params.bm25 = {1.2F, 0.75F, 10.0F};
+
+    sparse::GrowableInvertedIndex<float, uint32_t> single_batch;
+    single_batch.set_build_algo("DAAT_MAXSCORE", 256);
+    single_batch.set_build_scorer(scorer_cfg);
+    REQUIRE(single_batch.add(rows.data(), rows.size(), 4) == knowhere::Status::success);
+
+    sparse::GrowableInvertedIndex<float, uint32_t> multi_batch;
+    multi_batch.set_build_algo("DAAT_MAXSCORE", 256);
+    multi_batch.set_build_scorer(scorer_cfg);
+    REQUIRE(multi_batch.add(rows.data(), 4, 4) == knowhere::Status::success);
+    REQUIRE(multi_batch.add(rows.data() + 4, 4, 4) == knowhere::Status::success);
+    REQUIRE(multi_batch.add(rows.data() + 8, 4, 4) == knowhere::Status::success);
+
+    REQUIRE(multi_batch.get_row_sums().size() == rows.size());
+    for (uint32_t r = 0; r < rows.size(); ++r) {
+        REQUIRE(multi_batch.get_row_sums().get(r) == single_batch.get_row_sums().get(r));
+    }
+
+    const knowhere::sparse::SparseRow<float> query({{0U, 1.5F}, {1U, 2.0F}});
+    constexpr size_t kTopK = 5;
+    std::vector<float> d_single(kTopK), d_multi(kTopK);
+    std::vector<knowhere::sparse::label_t> l_single(kTopK), l_multi(kTopK);
+    sparse::InvertedIndexSearchParams params{};
+    params.algo = sparse::InvertedIndexAlgo::DAAT_MAXSCORE;
+    params.scorer_config = scorer_cfg;
+    params.approx = {0.0F, 1.0F};
+    single_batch.search(query, kTopK, d_single.data(), l_single.data(), {}, params);
+    multi_batch.search(query, kTopK, d_multi.data(), l_multi.data(), {}, params);
+    REQUIRE(l_multi == l_single);
+    for (size_t i = 0; i < kTopK; ++i) {
+        REQUIRE(std::abs(d_multi[i] - d_single[i]) < 1e-6F);
+    }
+}
+
+TEST_CASE("BlockInvertedIndex IP weights > fp16 max fall back to float32 block-max without NaN",
+          "[sparse][posting-encoder][compact]") {
+    constexpr size_t kRows = 600;  // > 2 blocks of 256 to exercise multi-block BlockMax.
+    std::vector<knowhere::sparse::SparseRow<float>> rows(kRows);
+    for (size_t r = 0; r < kRows; ++r) {
+        const float w0 = (r == 550) ? 100000.0F : static_cast<float>(100 + (r % 50));
+        const float w1 = (r == 550) ? 200000.0F : static_cast<float>(50 + (r % 30));
+        rows[r] = knowhere::sparse::SparseRow<float>({{0U, w0}, {1U, w1}});
+    }
+
+    const auto codec = std::make_shared<sparse::AdaptiveBlockCodec>();
+    sparse::BlockInvertedIndex<float, float, sparse::IndexScorerType::IP> index(codec);
+    index.set_build_algo("BLOCK_MAX_WAND", 256);
+    sparse::IndexScorerConfig scorer_cfg{};
+    scorer_cfg.scorer_type = sparse::IndexScorerType::IP;
+    index.set_build_scorer(scorer_cfg);
+    REQUIRE(index.add(rows.data(), rows.size(), 4) == knowhere::Status::success);
+
+    // Must fall back to separate float32 BLOCK_MAX_SCORES and float32 MAX_SCORES_PER_DIM.
+    knowhere::MemoryIOWriter writer;
+    REQUIRE(index.serialize(writer) == knowhere::Status::success);
+    std::unique_ptr<uint8_t[]> writer_guard(writer.data());
+    knowhere::MemoryIOReader hdr_reader(writer.data(), writer.tellg());
+    hdr_reader.advance(sparse::kInvertedIndexHeaderFlagsOffset);
+    uint32_t header_flags = 0;
+    hdr_reader.read(&header_flags, sizeof(header_flags));
+    REQUIRE(header_flags == sparse::kInvertedIndexHeaderFlagCompactBlockPosting);
+    hdr_reader.seekg(sparse::kInvertedIndexFileHeaderSize);
+    uint32_t nr_sections = 0;
+    hdr_reader.read(&nr_sections, sizeof(nr_sections));
+    const auto headers = sparse::read_section_headers(hdr_reader, nr_sections);
+    REQUIRE(sparse::find_section_header(headers, sparse::InvertedIndexSectionType::BLOCK_MAX_SCORES) != nullptr);
+    REQUIRE(sparse::find_section_header(headers, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM) != nullptr);
+    REQUIRE(sparse::find_section_header(headers, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16) == nullptr);
+
+    sparse::BlockInvertedIndex<float, float, sparse::IndexScorerType::IP> loaded(codec);
+    loaded.set_build_algo("BLOCK_MAX_WAND", 256);
+    loaded.set_build_scorer(scorer_cfg);
+    knowhere::MemoryIOReader reader(writer.data(), writer.tellg());
+    REQUIRE(loaded.deserialize(reader) == knowhere::Status::success);
+    REQUIRE(loaded.has_block_max_scores());
+
+    const knowhere::sparse::SparseRow<float> query({{0U, 1.0F}, {1U, 1.0F}});
+    constexpr size_t kTopK = 5;
+    auto run_ip = [&](const auto& idx, sparse::InvertedIndexAlgo algo) {
+        std::vector<float> dists(kTopK);
+        std::vector<knowhere::sparse::label_t> labels(kTopK);
+        sparse::InvertedIndexSearchParams params{};
+        params.algo = algo;
+        params.scorer_config = scorer_cfg;
+        params.approx = {0.0F, 1.0F};
+        idx.search(query, kTopK, dists.data(), labels.data(), {}, params);
+        return std::pair{dists, labels};
+    };
+
+    const auto [ref_d, ref_l] = run_ip(index, sparse::InvertedIndexAlgo::TAAT_NAIVE);
+    REQUIRE(ref_l[0] == 550);
+    REQUIRE(ref_d[0] == 300000.0F);
+    for (const auto algo : {sparse::InvertedIndexAlgo::DAAT_MAXSCORE, sparse::InvertedIndexAlgo::BLOCK_MAX_WAND,
+                            sparse::InvertedIndexAlgo::BLOCK_MAX_MAXSCORE}) {
+        const auto [d1, l1] = run_ip(index, algo);
+        const auto [d2, l2] = run_ip(loaded, algo);
+        REQUIRE(l1 == ref_l);
+        REQUIRE(l2 == ref_l);
+        for (size_t i = 0; i < kTopK; ++i) {
+            REQUIRE(std::abs(d1[i] - ref_d[i]) < 1e-3F);
+            REQUIRE(std::abs(d2[i] - ref_d[i]) < 1e-3F);
         }
     }
 }
