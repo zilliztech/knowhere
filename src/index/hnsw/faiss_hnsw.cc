@@ -1235,6 +1235,17 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
     }
 
     bool
+    SupportsFilterStrategy(FilterStrategy strategy) const override {
+        if (strategy == FilterStrategy::Pre) {
+            return true;
+        }
+        if (strategy == FilterStrategy::In) {
+            return indexes.size() <= 1 && label_to_internal_offset.empty() && CanPrepareDeferredFilter();
+        }
+        return false;
+    }
+
+    bool
     HasRawData(const std::string& metric_type) const override {
         if (indexes.empty()) {
             return false;
@@ -1438,6 +1449,10 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
         const auto k = hnsw_cfg.k.value();
 
         BitsetView bitset(bitset_);
+        if (!bitset.is_bitmap() && (indexes.size() != 1 || !label_to_internal_offset.empty())) {
+            return expected<DataSetPtr>::Err(Status::not_implemented,
+                                             "Deferred filter is not supported on multi-subindex HNSW");
+        }
         auto index_id = getIndexToSearchByScalarInfo(bitset);
         if (index_id < 0) {
             return expected<DataSetPtr>::Err(Status::invalid_args, "partition key value not correctly set");
@@ -1448,7 +1463,9 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
         // An absent bitset means no filtering, but has zero size and count.
         // Use the selected index's population unless the prepared view filters it.
         const size_t eligible_count =
-            bitset.empty() ? static_cast<size_t>(indexes[index_id]->ntotal) : bitset.size() - bitset.count();
+            !bitset.is_bitmap()
+                ? static_cast<size_t>(indexes[index_id]->ntotal)
+                : (bitset.empty() ? static_cast<size_t>(indexes[index_id]->ntotal) : bitset.size() - bitset.count());
 
         feder::hnsw::FederResultUniq feder_result;
         if (hnsw_cfg.trace_visit.value()) {
@@ -1478,10 +1495,11 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
             return expected<DataSetPtr>::Err(Status::invalid_args, "an input index seems to be unrelated to HNSW");
         }
 
-        // set up a bf wrapper as fallback
+        // set up a bf wrapper as fallback (disabled in Fusing In-Filter mode so
+        // rare predicates matching < topk rows never trigger a full-segment scan)
         std::unique_ptr<faiss::Index> bf_index_wrapper = nullptr;
         faiss::Index* bf_index_wrapper_ptr = nullptr;
-        if (!whether_bf_search.value_or(false)) {
+        if (bitset.is_bitmap() && !whether_bf_search.value_or(false)) {
             std::tie(bf_index_wrapper, is_refined) =
                 create_conditional_hnsw_wrapper(indexes[index_id].get(), hnsw_cfg, true, whether_to_enable_refine);
             if (bf_index_wrapper == nullptr) {
@@ -1502,12 +1520,22 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
         hnsw_search_params.hnsw_stats = nullptr;
         // set up feder
         hnsw_search_params.feder = feder_result.get();
-        // set up kAlpha
-        hnsw_search_params.kAlpha = bitset.filter_ratio() * 0.7f;
+        // set up kAlpha (in Fusing In-Filter mode, bitset only carries mandatory
+        // MVCC exclusions, so use estimated_filter_ratio for bridge-hopping)
+        float effective_filter_ratio = 0.0f;
+        if (!bitset.is_bitmap()) {
+            const float mandatory_ratio = bitset.has_known_count() ? bitset.filter_ratio() : 0.0f;
+            const float est = bitset.candidate_evaluator()->estimated_filter_ratio;
+            const float deferred_ratio = (est >= 0.0f && est <= 1.0f) ? est : 0.5f;
+            effective_filter_ratio = std::max(mandatory_ratio, deferred_ratio);
+        } else {
+            effective_filter_ratio = bitset.filter_ratio();
+        }
+        hnsw_search_params.kAlpha = effective_filter_ratio * 0.7f;
 
-        // set up a selector
+        // set up a shared bitmap selector (Fusing In-Filter uses task-private selectors below)
         BitsetViewIDSelector bw_idselector(bitset);
-        faiss::IDSelector* id_selector = !bitset.empty() ? &bw_idselector : nullptr;
+        faiss::IDSelector* id_selector = (bitset.is_bitmap() && !bitset.empty()) ? &bw_idselector : nullptr;
         hnsw_search_params.sel = id_selector;
 
         // run
@@ -1561,23 +1589,50 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
                     };
 
                     // perform the search
-                    if (is_refined) {
-                        faiss::IndexRefineSearchParameters refine_params;
-                        refine_params.k_factor = hnsw_cfg.refine_k.value_or(1);
-                        // a refine procedure itself does not need to care about filtering
-                        refine_params.sel = nullptr;
-                        refine_params.base_index_params = &hnsw_search_params;
+                    std::unique_ptr<FusingBitsetIDSelector> fusing_selector;
+                    std::unique_ptr<SearchParametersHNSWWrapper> fusing_params;
+                    SearchParametersHNSWWrapper* active_hnsw_params = &hnsw_search_params;
+                    if (!bitset.is_bitmap()) {
+                        try {
+                            fusing_selector = std::make_unique<FusingBitsetIDSelector>(bitset);
+                        } catch (...) {
+                            knowhere::checkCancellation(op_context);
+                            throw;
+                        }
+                        fusing_params = CreateSearchParameters(hnsw_cfg);
+                        if (hnsw_cfg.ef.has_value()) {
+                            fusing_params->efSearch = hnsw_cfg.ef.value();
+                        }
+                        fusing_params->hnsw_stats = nullptr;
+                        fusing_params->feder = feder_result.get();
+                        fusing_params->kAlpha = hnsw_search_params.kAlpha;
+                        fusing_params->sel = fusing_selector.get();
+                        active_hnsw_params = fusing_params.get();
+                    }
 
-                        index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids, &refine_params);
-                        if (bf_search_needed()) {
-                            bf_index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids, &refine_params);
+                    try {
+                        if (is_refined) {
+                            faiss::IndexRefineSearchParameters refine_params;
+                            refine_params.k_factor = hnsw_cfg.refine_k.value_or(1);
+                            // a refine procedure itself does not need to care about filtering
+                            refine_params.sel = nullptr;
+                            refine_params.base_index_params = active_hnsw_params;
+
+                            index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids, &refine_params);
+                            if (bf_search_needed()) {
+                                bf_index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids,
+                                                             &refine_params);
+                            }
+                        } else {
+                            index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids, active_hnsw_params);
+                            if (bf_search_needed()) {
+                                bf_index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids,
+                                                             active_hnsw_params);
+                            }
                         }
-                    } else {
-                        index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids, &hnsw_search_params);
-                        if (bf_search_needed()) {
-                            bf_index_wrapper_ptr->search(1, cur_query, k, local_distances, local_ids,
-                                                         &hnsw_search_params);
-                        }
+                    } catch (...) {
+                        knowhere::checkCancellation(op_context);
+                        throw;
                     }
 
                     for (int j = 0; j < k; ++j) {
@@ -2337,6 +2392,17 @@ class HNSWIndexNodeWithFallback : public IndexNode {
         } else {
             return fallback_search_index->NeedBitsetExactCount();
         }
+    }
+
+    bool
+    SupportsFilterStrategy(FilterStrategy strategy) const override {
+        if (strategy == FilterStrategy::Pre) {
+            return true;
+        }
+        if (use_base_index && base_index != nullptr) {
+            return base_index->CanPrepareDeferredFilter() && base_index->SupportsFilterStrategy(strategy);
+        }
+        return false;
     }
 
     Status

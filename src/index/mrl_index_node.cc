@@ -401,6 +401,15 @@ MRLIndexNode::NeedBitsetExactCount() const {
 }
 
 bool
+MRLIndexNode::SupportsFilterStrategy(FilterStrategy strategy) const {
+    if (strategy == FilterStrategy::Pre) {
+        return true;
+    }
+    return base_index_.Node() != nullptr && base_index_.Node()->CanPrepareDeferredFilter() &&
+           base_index_.Node()->SupportsFilterStrategy(strategy);
+}
+
+bool
 MRLIndexNode::IsAdditionalScalarSupported(bool is_mv_only) const {
     return base_index_.Node()->IsAdditionalScalarSupported(is_mv_only);
 }

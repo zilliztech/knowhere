@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <queue>
+#include <type_traits>
 
 // Faiss-specific headers
 #include <faiss/Index.h>
@@ -44,6 +45,20 @@ namespace {
 
 // whether to track statistics
 constexpr bool track_hnsw_stats = true;
+
+template <typename SelectorT, typename = void>
+struct has_hop_batch_filter : std::false_type {};
+
+template <typename SelectorT>
+struct has_hop_batch_filter<
+        SelectorT,
+        std::void_t<
+                decltype(std::declval<const SelectorT&>()
+                                 .is_prescreened_rejected(idx_t{})),
+                decltype(std::declval<const SelectorT&>().eval_batch64(
+                        static_cast<const int32_t*>(nullptr),
+                        size_t{},
+                        uint64_t{}))>> : std::true_type {};
 
 } // namespace
 
@@ -197,34 +212,16 @@ struct v2_hnsw_searcher {
         int saved_statuses[4];
 
         size_t ndis = 0;
-        for (size_t j = begin; j < end; j++) {
-            const storage_idx_t v1 = hnsw.neighbors[j];
-
-            if (v1 < 0) {
-                // no more neighbors
-                break;
-            }
-
-            // already visited?
-            if (visited_nodes.get(v1)) {
-                // yes, visited.
-                graph_visitor.visit_edge(level, node_id, v1, -1);
-                continue;
-            }
-
-            // not visited. mark as visited.
-            visited_nodes.set(v1);
-
-            // is the node disabled?
+        auto accept_neighbor_status = [&](storage_idx_t v1, bool is_valid) {
             int status = knowhere::Neighbor::kValid;
-            if (!filter.is_member(v1)) {
+            if (!is_valid) {
                 // yes, disabled
                 status = knowhere::Neighbor::kInvalid;
 
                 // sometimes, disabled nodes are allowed to be used
                 accumulated_alpha += kAlpha;
                 if (accumulated_alpha < 1.0f) {
-                    continue;
+                    return;
                 }
 
                 accumulated_alpha -= 1.0f;
@@ -246,6 +243,63 @@ struct v2_hnsw_searcher {
                         });
 
                 counter = 0;
+            }
+        };
+
+        if constexpr (has_hop_batch_filter<FilterT>::value) {
+            size_t j = begin;
+            bool stop = false;
+            while (j < end && !stop) {
+                int32_t hop_ids[64];
+                size_t hop_count = 0;
+                uint64_t active_mask = 0;
+
+                for (; j < end && hop_count < 64; j++) {
+                    const storage_idx_t v1 = hnsw.neighbors[j];
+                    if (v1 < 0) {
+                        stop = true;
+                        break;
+                    }
+                    if (visited_nodes.get(v1)) {
+                        graph_visitor.visit_edge(level, node_id, v1, -1);
+                        continue;
+                    }
+                    visited_nodes.set(v1);
+                    hop_ids[hop_count] = v1;
+                    if (!filter.is_prescreened_rejected(v1)) {
+                        active_mask |= (uint64_t{1} << hop_count);
+                    }
+                    hop_count += 1;
+                }
+
+                const uint64_t accepted_mask = (active_mask != 0)
+                        ? filter.eval_batch64(hop_ids, hop_count, active_mask)
+                        : uint64_t{0};
+                for (size_t lane = 0; lane < hop_count; ++lane) {
+                    const bool is_valid = ((accepted_mask >> lane) & 1ULL) != 0;
+                    accept_neighbor_status(hop_ids[lane], is_valid);
+                }
+            }
+        } else {
+            for (size_t j = begin; j < end; j++) {
+                const storage_idx_t v1 = hnsw.neighbors[j];
+
+                if (v1 < 0) {
+                    // no more neighbors
+                    break;
+                }
+
+                // already visited?
+                if (visited_nodes.get(v1)) {
+                    // yes, visited.
+                    graph_visitor.visit_edge(level, node_id, v1, -1);
+                    continue;
+                }
+
+                // not visited. mark as visited.
+                visited_nodes.set(v1);
+
+                accept_neighbor_status(v1, filter.is_member(v1));
             }
         }
 
@@ -375,17 +429,14 @@ struct v2_hnsw_searcher {
 
         // initialize retset with a single 'nearest' point
         {
-            if (!filter.is_member(nearest)) {
-                retset.insert(knowhere::Neighbor(
-                        nearest, d_nearest, knowhere::Neighbor::kInvalid));
-            } else {
-                retset.insert(knowhere::Neighbor(
-                        nearest, d_nearest, knowhere::Neighbor::kValid));
-            }
+            const bool nearest_valid = filter.is_member(nearest);
+            const auto nearest_status = nearest_valid
+                    ? knowhere::Neighbor::kValid
+                    : knowhere::Neighbor::kInvalid;
+            retset.insert(knowhere::Neighbor(nearest, d_nearest, nearest_status));
 
             visited_nodes[nearest] = true;
-            evaluation.record(d_nearest, filter.is_member(nearest)
-                    ? knowhere::Neighbor::kValid : knowhere::Neighbor::kInvalid);
+            evaluation.record(d_nearest, nearest_status);
         }
 
         // perform the search of the level 0.

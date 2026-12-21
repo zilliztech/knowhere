@@ -35,6 +35,8 @@ search_hnsw_query(const faiss::cppcontrib::knowhere::HNSW& graph, faiss::Distanc
         DummyVisitor visitor;
         return run(visitor, selector);
     };
+    if (const auto* fusing_selector = params ? dynamic_cast<const FusingBitsetIDSelector*>(params->sel) : nullptr)
+        return visit(*fusing_selector);
     const auto* selector = params ? dynamic_cast<const BitsetViewIDSelector*>(params->sel) : nullptr;
     if (selector && !selector->bitset_view.empty())
         return visit(*selector);
