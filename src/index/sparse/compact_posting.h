@@ -77,36 +77,153 @@ varint_decode(const uint8_t* in, uint32_t* out, size_t n) {
     return in;
 }
 
-// Minimum bit-width bit-packed dim_offsets storage (entry_bits in [2, 57]).
-// Each entry uses:
-//   - top bit (bit entry_bits - 1) == 0 : byte offset into posting_blocks_data_
-//   - top bit (bit entry_bits - 1) == 1 : inline singleton (0 bytes in posting_blocks_data_):
-//       bits [0 .. doc_bits - 1]              : uint32_t doc_id
-//       bits [doc_bits .. entry_bits - 2]     : payload_bits = (entry_bits - 1) - doc_bits:
-//         - BM25       : tf - 1 when tf - 1 < (1ULL << payload_bits) (0 bits needed for tf == 1)
-//         - IP fp16    : raw uint16_t fp16 bits when payload_bits >= 16
-//         - IP float32 : raw 31-bit non-negative float bits when payload_bits >= 31
-inline constexpr uint8_t kMinPackedDimOffsetBits = 2;
-inline constexpr uint8_t kMaxPackedDimOffsetBits = 57;  // Guarantees 7 + 57 <= 64 for single unaligned u64 load.
-inline constexpr size_t kPackedDimOffsetsGuardBytes = sizeof(uint64_t);
+// Two-stream split + simplified PISA Elias-Fano dim_offsets storage:
+//   - Optional 1-bit is_singleton bitmap + uint32_t rank1 checkpoint every 512 dims
+//     (omitted when nr_singletons == 0 or nr_offsets == 0).
+//   - Inline singleton stream: nr_singletons bit-packed entries of (doc_bits + singleton_val_bits) bits.
+//   - Non-singleton offset stream: nr_offsets monotonic byte offsets in [0, ef_universe) encoded with
+//     Elias-Fano (pointers1 every 2^ef_log_sampling1 ones, higher_bits unary array, lower_bits packed array).
+//     Unlike PISA's general compact_elias_fano, pointers0 is omitted because endpoints only need random access.
+inline constexpr uint8_t kEfLogSampling1 = 6;       // Sample every 64 ones -> <= ~2 words popcount scan.
+inline constexpr uint8_t kMaxPackedFieldBits = 57;  // Guarantees (bit_pos & 7) + bits <= 64 for single u64 load.
+inline constexpr uint8_t kMaxEfLowerBits = 56;
+inline constexpr size_t kBitReadGuardBytes = sizeof(uint64_t);
+inline constexpr size_t kRankBlockBits = 512;  // 8 x uint64_t = 1 cache line per uint32_t rank checkpoint.
 
-struct PackedDimOffsetsHeader {
-    uint8_t entry_bits{0};
-    uint8_t doc_bits{0};
-    uint8_t reserved[6]{};
+struct SplitEfDimOffsetsHeader {
+    uint32_t nr_singletons{0};      // Inline singletons in [0, nr_dims]
+    uint32_t nr_offsets{0};         // Non-singleton offsets = nr_dims - nr_singletons
+    uint64_t ef_universe{0};        // Strict upper bound on offsets (>= max_offset + 1 when nr_offsets > 0)
+    uint8_t doc_bits{0};            // Bit width of doc_id in [1, 32] (when nr_singletons > 0)
+    uint8_t singleton_val_bits{0};  // Bit width of inline singleton value payload in [0, 31]
+    uint8_t ef_lower_bits{0};       // Elias-Fano lower bit width in [0, 56]
+    uint8_t ef_log_sampling1{0};    // Elias-Fano pointers1 log2 sampling stride (when nr_offsets > 0)
+    uint8_t reserved[4]{};
 };
-static_assert(sizeof(PackedDimOffsetsHeader) == 8);
+static_assert(sizeof(SplitEfDimOffsetsHeader) == 24);
+static_assert(std::endian::native == std::endian::little, "SplitEfDimOffsets requires little-endian byte order");
 
-[[nodiscard]] inline size_t
-packed_dim_offsets_payload_bytes(size_t nr_dims, uint8_t entry_bits) noexcept {
-    const uint64_t total_bits = static_cast<uint64_t>(nr_dims) * static_cast<uint64_t>(entry_bits);
-    return static_cast<size_t>((total_bits + 7ULL) >> 3);
-}
+struct SplitEfDimOffsetsLayout {
+    bool has_split{false};
+    uint8_t singleton_entry_bits{0};
+    uint8_t ef_pointer_bits{0};
+    uint32_t num_pointers1{0};
+    uint64_t higher_bits_length{0};
 
-[[nodiscard]] inline size_t
-packed_dim_offsets_section_bytes(size_t nr_dims, uint8_t entry_bits) noexcept {
-    return sizeof(PackedDimOffsetsHeader) + packed_dim_offsets_payload_bytes(nr_dims, entry_bits) +
-           kPackedDimOffsetsGuardBytes;
+    // Byte offsets relative to start of payload (immediately after SplitEfDimOffsetsHeader).
+    size_t rank_samples_offset{0};
+    size_t bitmap_offset{0};
+    size_t singletons_offset{0};
+    size_t ef_pointers1_offset{0};
+    size_t ef_higher_offset{0};
+    size_t ef_lower_offset{0};
+    size_t payload_bytes{0};
+    size_t section_bytes{0};
+
+    [[nodiscard]] static std::optional<SplitEfDimOffsetsLayout>
+    Compute(const SplitEfDimOffsetsHeader& hdr, size_t nr_dims) noexcept {
+        if (static_cast<uint64_t>(hdr.nr_singletons) + static_cast<uint64_t>(hdr.nr_offsets) !=
+            static_cast<uint64_t>(nr_dims)) {
+            return std::nullopt;
+        }
+        SplitEfDimOffsetsLayout layout{};
+        layout.has_split = (hdr.nr_singletons > 0 && hdr.nr_offsets > 0);
+
+        if (hdr.nr_singletons > 0) {
+            if (hdr.doc_bits < 1 || hdr.doc_bits > 32 || hdr.singleton_val_bits > 31) {
+                return std::nullopt;
+            }
+            const uint32_t entry_bits =
+                static_cast<uint32_t>(hdr.doc_bits) + static_cast<uint32_t>(hdr.singleton_val_bits);
+            if (entry_bits > kMaxPackedFieldBits) {
+                return std::nullopt;
+            }
+            layout.singleton_entry_bits = static_cast<uint8_t>(entry_bits);
+        }
+
+        if (hdr.nr_offsets > 0) {
+            if (hdr.ef_universe == 0 || hdr.ef_lower_bits > kMaxEfLowerBits || hdr.ef_log_sampling1 < 1 ||
+                hdr.ef_log_sampling1 > 16) {
+                return std::nullopt;
+            }
+            const uint64_t max_high = (hdr.ef_universe - 1ULL) >> hdr.ef_lower_bits;
+            if (max_high > (uint64_t{1} << 40)) {
+                return std::nullopt;
+            }
+            layout.higher_bits_length = max_high + static_cast<uint64_t>(hdr.nr_offsets);
+            layout.ef_pointer_bits = (layout.higher_bits_length <= 1)
+                                         ? 1
+                                         : static_cast<uint8_t>(std::bit_width(layout.higher_bits_length - 1ULL));
+            if (layout.ef_pointer_bits > kMaxPackedFieldBits) {
+                return std::nullopt;
+            }
+            layout.num_pointers1 = (hdr.nr_offsets - 1U) >> hdr.ef_log_sampling1;
+        }
+
+        uint64_t cur = 0;
+        layout.rank_samples_offset = static_cast<size_t>(cur);
+        if (layout.has_split) {
+            const uint64_t num_rank_blocks = (static_cast<uint64_t>(nr_dims) + kRankBlockBits - 1ULL) / kRankBlockBits;
+            cur += num_rank_blocks * sizeof(uint32_t);
+        }
+        layout.bitmap_offset = static_cast<size_t>(cur);
+        if (layout.has_split) {
+            const uint64_t num_bitmap_words = (static_cast<uint64_t>(nr_dims) + 63ULL) >> 6;
+            cur += num_bitmap_words * sizeof(uint64_t);
+        }
+        layout.singletons_offset = static_cast<size_t>(cur);
+        if (hdr.nr_singletons > 0) {
+            const uint64_t total_bits =
+                static_cast<uint64_t>(hdr.nr_singletons) * static_cast<uint64_t>(layout.singleton_entry_bits);
+            cur += (total_bits + 7ULL) >> 3;
+        }
+        layout.ef_pointers1_offset = static_cast<size_t>(cur);
+        if (hdr.nr_offsets > 0) {
+            const uint64_t total_bits =
+                static_cast<uint64_t>(layout.num_pointers1) * static_cast<uint64_t>(layout.ef_pointer_bits);
+            cur += (total_bits + 7ULL) >> 3;
+        }
+        layout.ef_higher_offset = static_cast<size_t>(cur);
+        if (hdr.nr_offsets > 0) {
+            const uint64_t num_higher_words = (layout.higher_bits_length + 63ULL) >> 6;
+            cur += num_higher_words * sizeof(uint64_t);
+        }
+        layout.ef_lower_offset = static_cast<size_t>(cur);
+        if (hdr.nr_offsets > 0 && hdr.ef_lower_bits > 0) {
+            const uint64_t total_bits =
+                static_cast<uint64_t>(hdr.nr_offsets) * static_cast<uint64_t>(hdr.ef_lower_bits);
+            cur += (total_bits + 7ULL) >> 3;
+        }
+        cur += kBitReadGuardBytes;
+        layout.payload_bytes = static_cast<size_t>(cur);
+        layout.section_bytes = sizeof(SplitEfDimOffsetsHeader) + layout.payload_bytes;
+        return layout;
+    }
+};
+
+[[nodiscard]] inline SplitEfDimOffsetsHeader
+make_split_ef_dim_offsets_header(uint32_t nr_singletons, uint32_t nr_offsets, uint64_t ef_universe, uint8_t doc_bits,
+                                 uint8_t singleton_val_bits) noexcept {
+    SplitEfDimOffsetsHeader hdr{};
+    hdr.nr_singletons = nr_singletons;
+    hdr.nr_offsets = nr_offsets;
+    if (nr_singletons > 0) {
+        hdr.doc_bits = doc_bits;
+        hdr.singleton_val_bits = singleton_val_bits;
+    }
+    if (nr_offsets > 0) {
+        const uint64_t safe_universe = std::max<uint64_t>(ef_universe, 1ULL);
+        hdr.ef_universe = safe_universe;
+        if (safe_universe > nr_offsets) {
+            const uint64_t ratio = safe_universe / static_cast<uint64_t>(nr_offsets);
+            hdr.ef_lower_bits = static_cast<uint8_t>(
+                std::min<uint64_t>(kMaxEfLowerBits, static_cast<uint64_t>(std::bit_width(ratio) - 1)));
+        } else {
+            hdr.ef_lower_bits = 0;
+        }
+        hdr.ef_log_sampling1 = kEfLogSampling1;
+    }
+    return hdr;
 }
 
 template <IndexScorerType MetricType, typename QType>
@@ -133,57 +250,243 @@ singleton_needed_val_bits(QType val) noexcept {
 }
 
 template <IndexScorerType MetricType, typename QType>
-[[nodiscard]] inline uint64_t
-pack_bitpacked_singleton(uint32_t doc_id, QType val, uint8_t entry_bits, uint8_t doc_bits) noexcept {
-    assert(entry_bits >= kMinPackedDimOffsetBits && entry_bits <= kMaxPackedDimOffsetBits);
-    assert(doc_bits >= 1 && doc_bits <= 32 && doc_bits <= entry_bits - 1);
-    const uint64_t tag = uint64_t{1} << (entry_bits - 1U);
-    uint64_t payload = 0;
+[[nodiscard]] inline uint32_t
+singleton_val_payload(QType val) noexcept {
     if constexpr (MetricType == IndexScorerType::IP) {
         if constexpr (std::is_same_v<QType, knowhere::fp16>) {
-            payload = static_cast<uint64_t>(std::bit_cast<uint16_t>(val));
+            return static_cast<uint32_t>(std::bit_cast<uint16_t>(val));
         } else {
             static_assert(std::is_same_v<QType, float>);
-            payload = static_cast<uint64_t>(std::bit_cast<uint32_t>(val));
+            return std::bit_cast<uint32_t>(val);
         }
     } else {
-        payload = static_cast<uint64_t>(get_quant_val<decltype(val - 1), QType>(val - 1));
+        return static_cast<uint32_t>(get_quant_val<decltype(val - 1), QType>(val - 1));
     }
-    return tag | (payload << doc_bits) | static_cast<uint64_t>(doc_id);
+}
+
+template <typename VType>
+[[nodiscard]] inline VType
+unpack_singleton_payload(uint32_t payload) noexcept {
+    if constexpr (std::is_same_v<VType, uint32_t>) {
+        return payload + 1U;
+    } else if constexpr (std::is_same_v<VType, knowhere::fp16>) {
+        return std::bit_cast<knowhere::fp16>(static_cast<uint16_t>(payload & 0xFFFFU));
+    } else {
+        static_assert(std::is_same_v<VType, float>);
+        return std::bit_cast<float>(payload);
+    }
 }
 
 inline void
-write_bitpacked_entry(uint8_t* dst, size_t idx, uint8_t entry_bits, uint64_t value) noexcept {
-    const uint64_t bit_pos = static_cast<uint64_t>(idx) * static_cast<uint64_t>(entry_bits);
+write_packed_bits(uint8_t* dst, uint64_t bit_pos, uint8_t width, uint64_t value) noexcept {
+    if (width == 0) {
+        return;
+    }
+    assert(width <= kMaxPackedFieldBits);
     const size_t byte_pos = static_cast<size_t>(bit_pos >> 3);
     const unsigned int bit_shift = static_cast<unsigned int>(bit_pos & 7ULL);
-    uint64_t word = 0;
-    std::memcpy(&word, dst + byte_pos, sizeof(word));
-    word |= (value << bit_shift);
-    std::memcpy(dst + byte_pos, &word, sizeof(word));
+    uint64_t shifted = value << bit_shift;
+    const size_t num_bytes = static_cast<size_t>((bit_shift + width + 7U) >> 3);
+    for (size_t b = 0; b < num_bytes; ++b) {
+        dst[byte_pos + b] |= static_cast<uint8_t>(shifted & 0xFFU);
+        shifted >>= 8;
+    }
 }
 
-class BitPackedDimOffsetsView {
- public:
-    BitPackedDimOffsetsView() = default;
+[[nodiscard]] inline uint64_t
+read_packed_bits(const uint8_t* src, uint64_t bit_pos, uint64_t mask) noexcept {
+    uint64_t word = 0;
+    std::memcpy(&word, src + (bit_pos >> 3), sizeof(word));
+    return (word >> (bit_pos & 7ULL)) & mask;
+}
 
-    BitPackedDimOffsetsView(const uint8_t* data, size_t nr_dims, uint8_t entry_bits, uint8_t doc_bits) noexcept
-        : data_(data),
+// Branchless 6-step popcount bisect: returns the 0-based bit position of the k-th (0-indexed) set bit in x.
+[[nodiscard]] inline uint32_t
+select_in_word(uint64_t x, uint32_t k) noexcept {
+    assert(k < static_cast<uint32_t>(std::popcount(x)));
+    uint32_t pos = 0;
+    uint32_t c = static_cast<uint32_t>(std::popcount(x & 0x00000000FFFFFFFFULL));
+    if (k >= c) {
+        k -= c;
+        x >>= 32;
+        pos += 32;
+    }
+    c = static_cast<uint32_t>(std::popcount(x & 0x0000FFFFULL));
+    if (k >= c) {
+        k -= c;
+        x >>= 16;
+        pos += 16;
+    }
+    c = static_cast<uint32_t>(std::popcount(x & 0x00FFULL));
+    if (k >= c) {
+        k -= c;
+        x >>= 8;
+        pos += 8;
+    }
+    c = static_cast<uint32_t>(std::popcount(x & 0x0FULL));
+    if (k >= c) {
+        k -= c;
+        x >>= 4;
+        pos += 4;
+    }
+    c = static_cast<uint32_t>(std::popcount(x & 0x03ULL));
+    if (k >= c) {
+        k -= c;
+        x >>= 2;
+        pos += 2;
+    }
+    if (k >= static_cast<uint32_t>(x & 1ULL)) {
+        pos += 1;
+    }
+    return pos;
+}
+
+[[nodiscard]] inline uint64_t
+select_kth_one_from(const uint8_t* higher_bits, uint64_t start_bit, uint32_t k) noexcept {
+    uint64_t word_idx = start_bit >> 6;
+    uint64_t word = 0;
+    std::memcpy(&word, higher_bits + word_idx * sizeof(uint64_t), sizeof(uint64_t));
+    word &= (~uint64_t{0} << (start_bit & 63U));
+    while (true) {
+        const uint32_t pc = static_cast<uint32_t>(std::popcount(word));
+        if (k < pc) {
+            break;
+        }
+        k -= pc;
+        ++word_idx;
+        std::memcpy(&word, higher_bits + word_idx * sizeof(uint64_t), sizeof(uint64_t));
+    }
+    return (word_idx << 6) + static_cast<uint64_t>(select_in_word(word, k));
+}
+
+class SplitEfDimOffsetsWriter {
+ public:
+    SplitEfDimOffsetsWriter(uint8_t* section_dst, const SplitEfDimOffsetsHeader& hdr,
+                            const SplitEfDimOffsetsLayout& layout) noexcept
+        : hdr_(hdr),
+          layout_(layout),
+          payload_dst_(section_dst + sizeof(SplitEfDimOffsetsHeader)),
+          rank_samples_dst_(payload_dst_ + layout.rank_samples_offset),
+          bitmap_dst_(payload_dst_ + layout.bitmap_offset),
+          singletons_dst_(payload_dst_ + layout.singletons_offset),
+          ef_pointers1_dst_(payload_dst_ + layout.ef_pointers1_offset),
+          ef_higher_dst_(payload_dst_ + layout.ef_higher_offset),
+          ef_lower_dst_(payload_dst_ + layout.ef_lower_offset),
+          ef_lower_mask_(hdr.ef_lower_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.ef_lower_bits) - 1ULL)),
+          ef_sampling1_mask_(hdr.ef_log_sampling1 == 0 ? 0U : ((1U << hdr.ef_log_sampling1) - 1U)) {
+        std::memcpy(section_dst, &hdr_, sizeof(hdr_));
+        std::memset(payload_dst_, 0, layout_.payload_bytes);
+    }
+
+    inline void
+    append_singleton(uint32_t dim_id, uint32_t doc_id, uint32_t val_payload) noexcept {
+        assert(sing_idx_ < hdr_.nr_singletons);
+        if (layout_.has_split) {
+            if ((dim_id & (kRankBlockBits - 1U)) == 0) {
+                std::memcpy(rank_samples_dst_ + (static_cast<size_t>(dim_id) >> 9) * sizeof(uint32_t), &sing_idx_,
+                            sizeof(uint32_t));
+            }
+            bitmap_dst_[dim_id >> 3] |= static_cast<uint8_t>(1U << (dim_id & 7U));
+        }
+        const uint64_t entry = (static_cast<uint64_t>(val_payload) << hdr_.doc_bits) | static_cast<uint64_t>(doc_id);
+        write_packed_bits(singletons_dst_,
+                          static_cast<uint64_t>(sing_idx_) * static_cast<uint64_t>(layout_.singleton_entry_bits),
+                          layout_.singleton_entry_bits, entry);
+        ++sing_idx_;
+    }
+
+    inline void
+    append_offset(uint32_t dim_id, uint64_t byte_offset) noexcept {
+        assert(off_idx_ < hdr_.nr_offsets);
+        assert(byte_offset < hdr_.ef_universe);
+        assert(off_idx_ == 0 || byte_offset >= last_offset_);
+        last_offset_ = byte_offset;
+        if (layout_.has_split && (dim_id & (kRankBlockBits - 1U)) == 0) {
+            std::memcpy(rank_samples_dst_ + (static_cast<size_t>(dim_id) >> 9) * sizeof(uint32_t), &sing_idx_,
+                        sizeof(uint32_t));
+        }
+        const uint64_t pos = (byte_offset >> hdr_.ef_lower_bits) + static_cast<uint64_t>(off_idx_);
+        assert(pos < layout_.higher_bits_length);
+        ef_higher_dst_[pos >> 3] |= static_cast<uint8_t>(1U << (pos & 7ULL));
+        if (off_idx_ > 0 && (off_idx_ & ef_sampling1_mask_) == 0) {
+            const uint32_t sample_idx = (off_idx_ >> hdr_.ef_log_sampling1) - 1U;
+            assert(sample_idx < layout_.num_pointers1);
+            write_packed_bits(ef_pointers1_dst_,
+                              static_cast<uint64_t>(sample_idx) * static_cast<uint64_t>(layout_.ef_pointer_bits),
+                              layout_.ef_pointer_bits, pos);
+        }
+        if (hdr_.ef_lower_bits > 0) {
+            write_packed_bits(ef_lower_dst_,
+                              static_cast<uint64_t>(off_idx_) * static_cast<uint64_t>(hdr_.ef_lower_bits),
+                              hdr_.ef_lower_bits, byte_offset & ef_lower_mask_);
+        }
+        ++off_idx_;
+    }
+
+    inline void
+    finish() const noexcept {
+        assert(sing_idx_ == hdr_.nr_singletons);
+        assert(off_idx_ == hdr_.nr_offsets);
+    }
+
+ private:
+    SplitEfDimOffsetsHeader hdr_;
+    SplitEfDimOffsetsLayout layout_;
+    uint8_t* payload_dst_{nullptr};
+    uint8_t* rank_samples_dst_{nullptr};
+    uint8_t* bitmap_dst_{nullptr};
+    uint8_t* singletons_dst_{nullptr};
+    uint8_t* ef_pointers1_dst_{nullptr};
+    uint8_t* ef_higher_dst_{nullptr};
+    uint8_t* ef_lower_dst_{nullptr};
+    uint64_t ef_lower_mask_{0};
+    uint32_t ef_sampling1_mask_{0};
+    uint32_t sing_idx_{0};
+    uint32_t off_idx_{0};
+    uint64_t last_offset_{0};
+};
+
+class SplitEfDimOffsetsView {
+ public:
+    struct LookupResult {
+        bool is_singleton{false};
+        uint32_t doc_id{0};
+        uint32_t val_payload{0};
+        uint64_t byte_offset{0};
+    };
+
+    SplitEfDimOffsetsView() = default;
+
+    SplitEfDimOffsetsView(const uint8_t* payload_data, size_t nr_dims, const SplitEfDimOffsetsHeader& hdr,
+                          const SplitEfDimOffsetsLayout& layout) noexcept
+        : valid_(true),
           nr_dims_(nr_dims),
-          entry_bits_(entry_bits),
-          doc_bits_(doc_bits),
-          entry_mask_((uint64_t{1} << entry_bits) - 1ULL),
-          tag_bit_(uint64_t{1} << (entry_bits - 1U)),
-          doc_mask_(doc_bits == 32 ? 0xFFFFFFFFULL : ((uint64_t{1} << doc_bits) - 1ULL)),
-          payload_mask_(((entry_bits - 1U - doc_bits) == 0) ? 0ULL
-                                                            : ((uint64_t{1} << (entry_bits - 1U - doc_bits)) - 1ULL)) {
-        assert(entry_bits >= kMinPackedDimOffsetBits && entry_bits <= kMaxPackedDimOffsetBits);
-        assert(doc_bits >= 1 && doc_bits <= 32 && doc_bits <= entry_bits - 1);
+          nr_singletons_(hdr.nr_singletons),
+          nr_offsets_(hdr.nr_offsets),
+          section_bytes_(layout.section_bytes),
+          doc_bits_(hdr.doc_bits),
+          singleton_entry_bits_(layout.singleton_entry_bits),
+          ef_lower_bits_(hdr.ef_lower_bits),
+          ef_log_sampling1_(hdr.ef_log_sampling1),
+          ef_pointer_bits_(layout.ef_pointer_bits),
+          ef_sampling1_mask_(hdr.ef_log_sampling1 == 0 ? 0U : ((1U << hdr.ef_log_sampling1) - 1U)),
+          doc_mask_(hdr.doc_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.doc_bits) - 1ULL)),
+          singleton_val_mask_(hdr.singleton_val_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.singleton_val_bits) - 1ULL)),
+          singleton_entry_mask_(
+              layout.singleton_entry_bits == 0 ? 0ULL : ((uint64_t{1} << layout.singleton_entry_bits) - 1ULL)),
+          ef_lower_mask_(hdr.ef_lower_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.ef_lower_bits) - 1ULL)),
+          ef_pointer_mask_(layout.ef_pointer_bits == 0 ? 0ULL : ((uint64_t{1} << layout.ef_pointer_bits) - 1ULL)),
+          rank_samples_(payload_data + layout.rank_samples_offset),
+          bitmap_(payload_data + layout.bitmap_offset),
+          singletons_(payload_data + layout.singletons_offset),
+          ef_pointers1_(payload_data + layout.ef_pointers1_offset),
+          ef_higher_bits_(payload_data + layout.ef_higher_offset),
+          ef_lower_bits_ptr_(payload_data + layout.ef_lower_offset) {
     }
 
     [[nodiscard]] bool
     valid() const noexcept {
-        return data_ != nullptr && entry_bits_ >= kMinPackedDimOffsetBits;
+        return valid_;
     }
 
     [[nodiscard]] size_t
@@ -191,63 +494,108 @@ class BitPackedDimOffsetsView {
         return nr_dims_;
     }
 
-    [[nodiscard]] uint8_t
-    entry_bits() const noexcept {
-        return entry_bits_;
+    [[nodiscard]] uint32_t
+    nr_singletons() const noexcept {
+        return nr_singletons_;
     }
 
-    [[nodiscard]] uint8_t
-    doc_bits() const noexcept {
-        return doc_bits_;
+    [[nodiscard]] uint32_t
+    nr_offsets() const noexcept {
+        return nr_offsets_;
     }
 
     [[nodiscard]] size_t
     byte_size() const noexcept {
-        return valid() ? packed_dim_offsets_section_bytes(nr_dims_, entry_bits_) : 0;
+        return valid_ ? section_bytes_ : 0;
     }
 
-    [[nodiscard]] inline uint64_t
-    get(uint32_t dim_id) const noexcept {
-        assert(dim_id < nr_dims_);
-        const uint64_t bit_pos = static_cast<uint64_t>(dim_id) * static_cast<uint64_t>(entry_bits_);
-        uint64_t word = 0;
-        std::memcpy(&word, data_ + (bit_pos >> 3), sizeof(word));
-        return (word >> (bit_pos & 7ULL)) & entry_mask_;
-    }
-
-    [[nodiscard]] inline bool
-    is_singleton(uint64_t entry) const noexcept {
-        return (entry & tag_bit_) != 0;
-    }
-
-    [[nodiscard]] inline uint32_t
-    singleton_doc_id(uint64_t entry) const noexcept {
-        return static_cast<uint32_t>(entry & doc_mask_);
-    }
-
-    template <typename VType>
-    [[nodiscard]] inline VType
-    unpack_singleton_val(uint64_t entry) const noexcept {
-        const uint32_t payload = static_cast<uint32_t>((entry >> doc_bits_) & payload_mask_);
-        if constexpr (std::is_same_v<VType, uint32_t>) {
-            return payload + 1U;
-        } else if constexpr (std::is_same_v<VType, knowhere::fp16>) {
-            return std::bit_cast<knowhere::fp16>(static_cast<uint16_t>(payload & 0xFFFFU));
-        } else {
-            static_assert(std::is_same_v<VType, float>);
-            return std::bit_cast<float>(payload);
+    [[nodiscard]] inline LookupResult
+    lookup(uint32_t dim_id) const noexcept {
+        assert(valid_ && dim_id < nr_dims_);
+        if (nr_singletons_ == 0) {
+            return {false, 0, 0, ef_get(dim_id)};
         }
+        if (nr_offsets_ == 0) {
+            return read_singleton(dim_id);
+        }
+        const uint32_t block = dim_id >> 9;
+        const uint32_t word_idx = dim_id >> 6;
+        const uint32_t block_word_begin = block << 3;
+        uint32_t rank1 = 0;
+        std::memcpy(&rank1, rank_samples_ + static_cast<size_t>(block) * sizeof(uint32_t), sizeof(uint32_t));
+        for (uint32_t w = block_word_begin; w < word_idx; ++w) {
+            uint64_t word = 0;
+            std::memcpy(&word, bitmap_ + static_cast<size_t>(w) * sizeof(uint64_t), sizeof(uint64_t));
+            rank1 += static_cast<uint32_t>(std::popcount(word));
+        }
+        uint64_t cur_word = 0;
+        std::memcpy(&cur_word, bitmap_ + static_cast<size_t>(word_idx) * sizeof(uint64_t), sizeof(uint64_t));
+        const uint32_t bit_in_word = dim_id & 63U;
+        const uint64_t mask = (uint64_t{1} << bit_in_word) - 1ULL;
+        rank1 += static_cast<uint32_t>(std::popcount(cur_word & mask));
+        if (((cur_word >> bit_in_word) & 1ULL) != 0) {
+            return read_singleton(rank1);
+        }
+        return {false, 0, 0, ef_get(dim_id - rank1)};
     }
 
  private:
-    const uint8_t* data_{nullptr};
+    [[nodiscard]] inline LookupResult
+    read_singleton(uint32_t sing_idx) const noexcept {
+        assert(sing_idx < nr_singletons_);
+        const uint64_t raw = read_packed_bits(
+            singletons_, static_cast<uint64_t>(sing_idx) * static_cast<uint64_t>(singleton_entry_bits_),
+            singleton_entry_mask_);
+        const uint32_t doc_id = static_cast<uint32_t>(raw & doc_mask_);
+        const uint32_t payload = static_cast<uint32_t>((raw >> doc_bits_) & singleton_val_mask_);
+        return {true, doc_id, payload, 0};
+    }
+
+    [[nodiscard]] inline uint64_t
+    ef_get(uint32_t idx) const noexcept {
+        assert(idx < nr_offsets_);
+        const uint32_t sample_idx = idx >> ef_log_sampling1_;
+        const uint32_t rem_ones = idx & ef_sampling1_mask_;
+        uint64_t pos = 0;
+        if (sample_idx > 0) {
+            const uint64_t start_bit = read_packed_bits(
+                ef_pointers1_, static_cast<uint64_t>(sample_idx - 1U) * static_cast<uint64_t>(ef_pointer_bits_),
+                ef_pointer_mask_);
+            pos = (rem_ones == 0) ? start_bit : select_kth_one_from(ef_higher_bits_, start_bit, rem_ones);
+        } else {
+            pos = select_kth_one_from(ef_higher_bits_, 0, rem_ones);
+        }
+        const uint64_t high = pos - static_cast<uint64_t>(idx);
+        if (ef_lower_bits_ == 0) {
+            return high;
+        }
+        const uint64_t low = read_packed_bits(
+            ef_lower_bits_ptr_, static_cast<uint64_t>(idx) * static_cast<uint64_t>(ef_lower_bits_), ef_lower_mask_);
+        return (high << ef_lower_bits_) | low;
+    }
+
+    bool valid_{false};
     size_t nr_dims_{0};
-    uint8_t entry_bits_{0};
+    uint32_t nr_singletons_{0};
+    uint32_t nr_offsets_{0};
+    size_t section_bytes_{0};
     uint8_t doc_bits_{0};
-    uint64_t entry_mask_{0};
-    uint64_t tag_bit_{0};
+    uint8_t singleton_entry_bits_{0};
+    uint8_t ef_lower_bits_{0};
+    uint8_t ef_log_sampling1_{0};
+    uint8_t ef_pointer_bits_{0};
+    uint32_t ef_sampling1_mask_{0};
     uint64_t doc_mask_{0};
-    uint64_t payload_mask_{0};
+    uint64_t singleton_val_mask_{0};
+    uint64_t singleton_entry_mask_{0};
+    uint64_t ef_lower_mask_{0};
+    uint64_t ef_pointer_mask_{0};
+    const uint8_t* rank_samples_{nullptr};
+    const uint8_t* bitmap_{nullptr};
+    const uint8_t* singletons_{nullptr};
+    const uint8_t* ef_pointers1_{nullptr};
+    const uint8_t* ef_higher_bits_{nullptr};
+    const uint8_t* ef_lower_bits_ptr_{nullptr};
 };
 
 // 64-bit tagged inline singleton helpers (fallback when entry_bits > 57 or legacy v3 compact format).
