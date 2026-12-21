@@ -400,50 +400,154 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, inline singleton, i
         REQUIRE_FALSE(long_cursor.valid());
     }
 
-    SECTION("BitPackedDimOffsetsView round-trip across bit widths and inline singletons") {
-        for (const auto& [entry_bits, doc_bits] : std::vector<std::pair<uint8_t, uint8_t>>{
-                 {2, 1}, {13, 8}, {28, 20}, {30, 23}, {32, 22}, {33, 24}, {57, 32}}) {
-            constexpr size_t kN = 17;
-            const size_t buf_bytes =
-                sparse::packed_dim_offsets_payload_bytes(kN, entry_bits) + sparse::kPackedDimOffsetsGuardBytes;
-            std::vector<uint8_t> buf(buf_bytes, 0);
-            const uint8_t val_bits = static_cast<uint8_t>(entry_bits - 1U);
-            const uint8_t payload_bits = static_cast<uint8_t>(val_bits - doc_bits);
-            const uint64_t max_off = (uint64_t{1} << val_bits) - 1ULL;
-            const uint32_t max_doc = (doc_bits == 32) ? 0xFFFFFFFFU : ((1U << doc_bits) - 1U);
-            const uint32_t max_tf_m1 =
-                (payload_bits >= 31) ? 0x7FFFFFFFU : ((payload_bits == 0) ? 0U : ((1U << payload_bits) - 1U));
+    SECTION("select_in_word edge cases and SplitEfDimOffsetsView round-trip") {
+        // Verify select_in_word across all 64 single-bit positions and dense/alternating masks.
+        for (uint32_t bit = 0; bit < 64; ++bit) {
+            REQUIRE(sparse::select_in_word(uint64_t{1} << bit, 0) == bit);
+        }
+        for (uint32_t k = 0; k < 64; ++k) {
+            REQUIRE(sparse::select_in_word(~uint64_t{0}, k) == k);
+        }
+        for (uint32_t k = 0; k < 32; ++k) {
+            REQUIRE(sparse::select_in_word(0xAAAAAAAAAAAAAAAAULL, k) == 2U * k + 1U);
+            REQUIRE(sparse::select_in_word(0x5555555555555555ULL, k) == 2U * k);
+        }
 
-            std::vector<bool> expect_singleton(kN, false);
-            std::vector<uint64_t> expect_offset(kN, 0);
-            std::vector<uint32_t> expect_doc(kN, 0);
-            std::vector<uint32_t> expect_tf(kN, 1);
-
-            for (size_t i = 0; i < kN; ++i) {
-                if ((i & 1U) == 0) {
-                    expect_singleton[i] = true;
-                    expect_doc[i] = (i == 0) ? 0U : std::min<uint32_t>(max_doc, static_cast<uint32_t>(i * 17U));
-                    expect_tf[i] = 1U + std::min<uint32_t>(max_tf_m1, static_cast<uint32_t>(i));
-                    const uint64_t entry = sparse::pack_bitpacked_singleton<sparse::IndexScorerType::BM25, uint32_t>(
-                        expect_doc[i], expect_tf[i], entry_bits, doc_bits);
-                    sparse::write_bitpacked_entry(buf.data(), i, entry_bits, entry);
+        // Case 1: Mixed two-stream split across multiple 512-dim rank blocks and 64-offset EF sample blocks.
+        {
+            constexpr uint32_t kDims = 1600;
+            constexpr uint8_t kDocBits = 22;
+            constexpr uint8_t kValBits = 3;
+            std::vector<bool> is_sing(kDims, false);
+            std::vector<uint32_t> expect_doc(kDims, 0);
+            std::vector<uint32_t> expect_val(kDims, 0);
+            std::vector<uint64_t> expect_off(kDims, 0);
+            uint32_t nr_sing = 0;
+            uint32_t nr_off = 0;
+            uint64_t cur_off = 0;
+            for (uint32_t i = 0; i < kDims; ++i) {
+                if ((i % 5U) != 0U && i != 511 && i != 512 && i != 1024) {
+                    is_sing[i] = true;
+                    expect_doc[i] = (i * 2654435U) & ((1U << kDocBits) - 1U);
+                    expect_val[i] = (i % 8U);
+                    ++nr_sing;
                 } else {
-                    expect_offset[i] = (i == kN - 2) ? max_off : (static_cast<uint64_t>(i * 1234567ULL) & max_off);
-                    sparse::write_bitpacked_entry(buf.data(), i, entry_bits, expect_offset[i]);
+                    expect_off[i] = cur_off;
+                    cur_off += 7ULL + ((i * 37ULL) % 500ULL);
+                    ++nr_off;
                 }
             }
-
-            const sparse::BitPackedDimOffsetsView view(buf.data(), kN, entry_bits, doc_bits);
-            for (size_t i = 0; i < kN; ++i) {
-                const uint64_t entry = view.get(static_cast<uint32_t>(i));
-                REQUIRE(view.is_singleton(entry) == expect_singleton[i]);
-                if (expect_singleton[i]) {
-                    REQUIRE(view.singleton_doc_id(entry) == expect_doc[i]);
-                    REQUIRE(view.unpack_singleton_val<uint32_t>(entry) == expect_tf[i]);
+            const auto hdr = sparse::make_split_ef_dim_offsets_header(nr_sing, nr_off, cur_off, kDocBits, kValBits);
+            const auto layout = sparse::SplitEfDimOffsetsLayout::Compute(hdr, kDims);
+            REQUIRE(layout.has_value());
+            REQUIRE(layout->has_split);
+            std::vector<uint8_t> buf(layout->section_bytes, 0);
+            {
+                sparse::SplitEfDimOffsetsWriter writer(buf.data(), hdr, *layout);
+                for (uint32_t i = 0; i < kDims; ++i) {
+                    if (is_sing[i]) {
+                        writer.append_singleton(i, expect_doc[i], expect_val[i]);
+                    } else {
+                        writer.append_offset(i, expect_off[i]);
+                    }
+                }
+                writer.finish();
+            }
+            const sparse::SplitEfDimOffsetsView view(buf.data() + sizeof(sparse::SplitEfDimOffsetsHeader), kDims, hdr,
+                                                     *layout);
+            REQUIRE(view.valid());
+            REQUIRE(view.byte_size() == layout->section_bytes);
+            for (uint32_t i = 0; i < kDims; ++i) {
+                const auto res = view.lookup(i);
+                REQUIRE(res.is_singleton == is_sing[i]);
+                if (is_sing[i]) {
+                    REQUIRE(res.doc_id == expect_doc[i]);
+                    REQUIRE(res.val_payload == expect_val[i]);
                 } else {
-                    REQUIRE(entry == expect_offset[i]);
+                    REQUIRE(res.byte_offset == expect_off[i]);
                 }
             }
+        }
+
+        // Case 2: All-offsets (nr_singletons == 0), including > 32-bit offsets and dense ef_lower_bits == 0.
+        for (const bool huge_offsets : {false, true}) {
+            constexpr uint32_t kN = 300;
+            std::vector<uint64_t> offsets(kN, 0);
+            uint64_t cur = 0;
+            for (uint32_t i = 0; i < kN; ++i) {
+                offsets[i] = cur;
+                cur += huge_offsets ? (25000000ULL + (i * 100003ULL)) : (i % 3 == 0 ? 0ULL : 1ULL);
+            }
+            const uint64_t universe = std::max<uint64_t>(cur, 1ULL);
+            const auto hdr = sparse::make_split_ef_dim_offsets_header(0, kN, universe, 0, 0);
+            const auto layout = sparse::SplitEfDimOffsetsLayout::Compute(hdr, kN);
+            REQUIRE(layout.has_value());
+            REQUIRE_FALSE(layout->has_split);
+            if (!huge_offsets) {
+                REQUIRE(hdr.ef_lower_bits == 0);
+            } else {
+                REQUIRE(offsets.back() > (uint64_t{1} << 32));
+            }
+            std::vector<uint8_t> buf(layout->section_bytes, 0);
+            {
+                sparse::SplitEfDimOffsetsWriter writer(buf.data(), hdr, *layout);
+                for (uint32_t i = 0; i < kN; ++i) {
+                    writer.append_offset(i, offsets[i]);
+                }
+                writer.finish();
+            }
+            const sparse::SplitEfDimOffsetsView view(buf.data() + sizeof(sparse::SplitEfDimOffsetsHeader), kN, hdr,
+                                                     *layout);
+            for (uint32_t i = 0; i < kN; ++i) {
+                const auto res = view.lookup(i);
+                REQUIRE_FALSE(res.is_singleton);
+                REQUIRE(res.byte_offset == offsets[i]);
+            }
+        }
+
+        // Case 3: All-singletons (nr_offsets == 0) across BM25 tf==1, IP fp16, and IP fp32 bit widths.
+        for (const auto& [doc_bits, val_bits] :
+             std::vector<std::pair<uint8_t, uint8_t>>{{1, 0}, {22, 0}, {32, 0}, {20, 16}, {26, 31}}) {
+            constexpr uint32_t kN = 130;
+            const uint32_t doc_mask = (doc_bits == 32) ? 0xFFFFFFFFU : ((1U << doc_bits) - 1U);
+            const uint32_t val_mask = (val_bits == 0) ? 0U : ((1U << val_bits) - 1U);
+            const auto hdr = sparse::make_split_ef_dim_offsets_header(kN, 0, 0, doc_bits, val_bits);
+            const auto layout = sparse::SplitEfDimOffsetsLayout::Compute(hdr, kN);
+            REQUIRE(layout.has_value());
+            REQUIRE_FALSE(layout->has_split);
+            std::vector<uint8_t> buf(layout->section_bytes, 0);
+            {
+                sparse::SplitEfDimOffsetsWriter writer(buf.data(), hdr, *layout);
+                for (uint32_t i = 0; i < kN; ++i) {
+                    const uint32_t doc_id = (i == kN - 1) ? doc_mask : ((i * 7919U) & doc_mask);
+                    const uint32_t val_payload = (i == kN - 1) ? val_mask : ((i * 104729U) & val_mask);
+                    writer.append_singleton(i, doc_id, val_payload);
+                }
+                writer.finish();
+            }
+            const sparse::SplitEfDimOffsetsView view(buf.data() + sizeof(sparse::SplitEfDimOffsetsHeader), kN, hdr,
+                                                     *layout);
+            for (uint32_t i = 0; i < kN; ++i) {
+                const uint32_t expect_doc = (i == kN - 1) ? doc_mask : ((i * 7919U) & doc_mask);
+                const uint32_t expect_val = (i == kN - 1) ? val_mask : ((i * 104729U) & val_mask);
+                const auto res = view.lookup(i);
+                REQUIRE(res.is_singleton);
+                REQUIRE(res.doc_id == expect_doc);
+                REQUIRE(res.val_payload == expect_val);
+            }
+        }
+
+        // Case 4: Empty and invalid header rejection.
+        {
+            const auto empty_hdr = sparse::make_split_ef_dim_offsets_header(0, 0, 0, 0, 0);
+            const auto empty_layout = sparse::SplitEfDimOffsetsLayout::Compute(empty_hdr, 0);
+            REQUIRE(empty_layout.has_value());
+
+            sparse::SplitEfDimOffsetsHeader bad_hdr = empty_hdr;
+            bad_hdr.nr_singletons = 1;
+            bad_hdr.doc_bits = 32;
+            bad_hdr.singleton_val_bits = 31;  // 32 + 31 = 63 > 57
+            REQUIRE_FALSE(sparse::SplitEfDimOffsetsLayout::Compute(bad_hdr, 1).has_value());
         }
     }
 
@@ -530,7 +634,7 @@ TEST_CASE("BlockInvertedIndex compact skip + merged fp16 block-max + L1 jump + c
     header_reader.read(&header_flags, sizeof(header_flags));
     REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagCompactBlockPosting) != 0);
     REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagHasMergedBlockMax) != 0);
-    REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagPackedDimOffsets) != 0);
+    REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagSplitEfDimOffsets) != 0);
     REQUIRE((header_flags & sparse::kInvertedIndexHeaderFlagSingleBlockNoMaxId) != 0);
     header_reader.seekg(sparse::kInvertedIndexFileHeaderSize);
     uint32_t nr_sections = 0;

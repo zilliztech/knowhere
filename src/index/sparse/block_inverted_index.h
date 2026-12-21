@@ -829,8 +829,8 @@ class BlockInvertedIndex : public CRTPInvertedIndex<BlockInvertedIndex<DType, QT
 
         res += this->dim_map_.byte_size();
 
-        if (use_packed_dim_offsets_) {
-            res += packed_dim_offsets_.byte_size();
+        if (use_split_ef_dim_offsets_) {
+            res += split_ef_dim_offsets_.byte_size();
         } else {
             res += posting_blocks_dim_offsets_.size() * sizeof(size_t);
         }
@@ -936,13 +936,12 @@ class BlockInvertedIndex : public CRTPInvertedIndex<BlockInvertedIndex<DType, QT
     [[nodiscard]] inline CompactDimEntryLookup
     lookup_compact_dim_entry(uint32_t dim_id) const noexcept {
         using VType = typename CompactDimEntryLookup::VType;
-        if (use_packed_dim_offsets_) [[likely]] {
-            const uint64_t entry = packed_dim_offsets_.get(dim_id);
-            if (packed_dim_offsets_.is_singleton(entry)) {
-                return {true, packed_dim_offsets_.singleton_doc_id(entry),
-                        packed_dim_offsets_.unpack_singleton_val<VType>(entry), 0};
+        if (use_split_ef_dim_offsets_) [[likely]] {
+            const auto res = split_ef_dim_offsets_.lookup(dim_id);
+            if (res.is_singleton) {
+                return {true, res.doc_id, unpack_singleton_payload<VType>(res.val_payload), 0};
             }
-            return {false, 0, VType{}, entry};
+            return {false, 0, VType{}, res.byte_offset};
         }
         const uint64_t entry = static_cast<uint64_t>(this->posting_blocks_dim_offsets_[dim_id]);
         if (is_inline_singleton_entry(entry)) {
@@ -1061,9 +1060,9 @@ class BlockInvertedIndex : public CRTPInvertedIndex<BlockInvertedIndex<DType, QT
 
     // Inverted lists start offsets
     // Each dimension's inverted list is stored contiguously in a flattened array.
-    // Either stored as minimum bit-width bit-packed entries (packed_dim_offsets_) or legacy 64-bit size_t[].
+    // Either stored as two-stream split + Elias-Fano entries (split_ef_dim_offsets_) or legacy 64-bit size_t[].
     std::span<size_t> posting_blocks_dim_offsets_;
-    BitPackedDimOffsetsView packed_dim_offsets_;
+    SplitEfDimOffsetsView split_ef_dim_offsets_;
 
     // Posting headers and encoded document-ID/value blocks for all dimensions, followed by a decoder guard.
     std::span<uint8_t> posting_blocks_data_;
@@ -1071,11 +1070,11 @@ class BlockInvertedIndex : public CRTPInvertedIndex<BlockInvertedIndex<DType, QT
     // Block codec
     BlockCodecPtr block_codec_;
 
-    // Compact posting list format (unified skip + merged fp16 block-max, bit-packed dim_offsets with inline
-    // singletons, single-block no-maxid short lists, and BM25 short-list/tail-block tf==1 fusion).
+    // Compact posting list format (unified skip + merged fp16 block-max, two-stream split + Elias-Fano dim_offsets
+    // with inline singletons, single-block no-maxid short lists, and BM25 short-list/tail-block tf==1 fusion).
     bool use_compact_posting_format_{false};
     bool has_merged_block_max_{false};
-    bool use_packed_dim_offsets_{false};
+    bool use_split_ef_dim_offsets_{false};
     bool single_block_no_max_id_{false};
 };
 
@@ -1335,115 +1334,109 @@ BlockInvertedIndex<DType, QType, MetricType>::build_block_index(std::span<uint32
     }
 
     uint64_t non_singleton_bytes = 0;
+    uint32_t multi_dim_count = 0;
     for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
-        non_singleton_bytes += byte_offsets[i + 1];
+        if (byte_offsets[i + 1] > 0) {
+            non_singleton_bytes += byte_offsets[i + 1];
+            ++multi_dim_count;
+        }
     }
 
-    // Converge on minimum val_bits = max(doc_bits, offset_bits) while harvesting free (val_bits - doc_bits) bits
-    // to inline singletons with non-zero values (e.g. BM25 tf > 1, IP fp16/fp32).
-    uint8_t cur_val_bits = std::max<uint8_t>(
-        doc_bits, non_singleton_bytes <= 1 ? 1 : static_cast<uint8_t>(std::bit_width(non_singleton_bytes - 1)));
-    for (;;) {
-        const uint8_t payload_bits = cur_val_bits - doc_bits;
+    std::array<uint32_t, 65> nz_count_by_bits{};
+    std::array<uint64_t, 65> nz_bytes_by_bits{};
+    uint32_t total_nz_singletons = 0;
+    for (const auto& vec : worker_nz_singletons) {
+        for (const auto& s : vec) {
+            const size_t b = std::min<size_t>(s.needed_val_bits, 64);
+            ++nz_count_by_bits[b];
+            nz_bytes_by_bits[b] += s.fallback_size;
+            ++total_nz_singletons;
+        }
+    }
+    const uint32_t zero_val_singleton_count =
+        static_cast<uint32_t>(this->nr_inner_dims_) - multi_dim_count - total_nz_singletons;
+
+    // Pick singleton_val_bits minimizing exact (SplitEfDimOffsets section bytes + posting payload bytes).
+    const uint8_t max_singleton_val_bits =
+        (doc_bits < kMaxPackedFieldBits) ? static_cast<uint8_t>(std::min<uint32_t>(31U, kMaxPackedFieldBits - doc_bits))
+                                         : 0;
+    uint8_t best_val_bits = 0;
+    uint64_t best_total_bytes = std::numeric_limits<uint64_t>::max();
+    SplitEfDimOffsetsHeader best_hdr{};
+    SplitEfDimOffsetsLayout best_layout{};
+
+    auto evaluate_candidate = [&](uint8_t cand_val_bits) {
+        uint32_t nr_sing = zero_val_singleton_count;
         uint64_t fallback_bytes = 0;
-        for (const auto& vec : worker_nz_singletons) {
-            for (const auto& s : vec) {
-                if (s.needed_val_bits > payload_bits) {
-                    fallback_bytes += s.fallback_size;
-                }
+        for (size_t b = 1; b <= 64; ++b) {
+            if (b <= cand_val_bits) {
+                nr_sing += nz_count_by_bits[b];
+            } else {
+                fallback_bytes += nz_bytes_by_bits[b];
             }
         }
-        const uint64_t total_payload = non_singleton_bytes + fallback_bytes;
-        const uint8_t req_offset_bits =
-            total_payload <= 1 ? 1 : static_cast<uint8_t>(std::bit_width(total_payload - 1));
-        const uint8_t next_val_bits = std::max<uint8_t>(doc_bits, req_offset_bits);
-        if (next_val_bits <= cur_val_bits) {
-            break;
+        const uint32_t nr_off = static_cast<uint32_t>(this->nr_inner_dims_) - nr_sing;
+        const uint64_t payload_bytes = non_singleton_bytes + fallback_bytes;
+        const auto hdr = make_split_ef_dim_offsets_header(nr_sing, nr_off, payload_bytes, doc_bits, cand_val_bits);
+        const auto layout = SplitEfDimOffsetsLayout::Compute(hdr, this->nr_inner_dims_);
+        if (!layout.has_value()) {
+            return;
         }
-        cur_val_bits = next_val_bits;
+        const uint64_t total_bytes = static_cast<uint64_t>(layout->section_bytes) + payload_bytes;
+        if (total_bytes < best_total_bytes) {
+            best_total_bytes = total_bytes;
+            best_val_bits = cand_val_bits;
+            best_hdr = hdr;
+            best_layout = *layout;
+        }
+    };
+
+    evaluate_candidate(0);
+    for (uint8_t b = 1; b <= max_singleton_val_bits; ++b) {
+        if (nz_count_by_bits[b] > 0) {
+            evaluate_candidate(b);
+        }
     }
 
-    const uint8_t entry_bits = static_cast<uint8_t>(1U + cur_val_bits);
-    use_packed_dim_offsets_ = (entry_bits <= kMaxPackedDimOffsetBits);
-
-    if (use_packed_dim_offsets_) {
-        const uint8_t payload_bits = cur_val_bits - doc_bits;
-        for (const auto& vec : worker_nz_singletons) {
-            for (const auto& s : vec) {
-                if (s.needed_val_bits > payload_bits) {
-                    byte_offsets[s.dim_idx + 1] = s.fallback_size;
-                }
-            }
-        }
-    } else {
-        for (const auto& vec : worker_nz_singletons) {
-            for (const auto& s : vec) {
-                if (s.needed_val_bits > 31) {
-                    byte_offsets[s.dim_idx + 1] = s.fallback_size;
-                }
+    for (const auto& vec : worker_nz_singletons) {
+        for (const auto& s : vec) {
+            if (s.needed_val_bits > best_val_bits) {
+                byte_offsets[s.dim_idx + 1] = s.fallback_size;
             }
         }
     }
     worker_nz_singletons.clear();
     worker_nz_singletons.shrink_to_fit();
 
-    size_t inline_singleton_count = 0;
     for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
-        if (byte_offsets[i + 1] == 0) {
-            ++inline_singleton_count;
-        }
         byte_offsets[i + 1] += byte_offsets[i];
     }
+    assert(best_hdr.nr_offsets == 0 || byte_offsets.back() == best_hdr.ef_universe);
 
     // Trailing guard for StreamVByte/SIMD tail loads.
     constexpr size_t padding_size = 16;
-    size_t offsets_byte_size = 0;
-    if (use_packed_dim_offsets_) {
-        offsets_byte_size = packed_dim_offsets_section_bytes(this->nr_inner_dims_, entry_bits);
-    } else {
-        static_assert(sizeof(size_t) == sizeof(uint64_t), "64-bit dim offsets required for fallback inline singletons");
-        offsets_byte_size = (this->nr_inner_dims_ + 1) * sizeof(size_t);
-    }
+    const size_t offsets_byte_size = best_layout.section_bytes;
     index_container_->resize(offsets_byte_size + byte_offsets.back() + padding_size);
     index_container_->seal();
 
     auto* data_ptr = index_container_->data();
-    if (use_packed_dim_offsets_) {
-        PackedDimOffsetsHeader hdr{};
-        hdr.entry_bits = entry_bits;
-        hdr.doc_bits = doc_bits;
-        std::memcpy(data_ptr, &hdr, sizeof(hdr));
-        auto* packed_dst = data_ptr + sizeof(PackedDimOffsetsHeader);
-        std::memset(packed_dst, 0, offsets_byte_size - sizeof(PackedDimOffsetsHeader));
+    {
+        SplitEfDimOffsetsWriter writer(data_ptr, best_hdr, best_layout);
         for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
             if (byte_offsets[i + 1] == byte_offsets[i]) {
                 const auto raw_off = raw_index_offsets[i];
-                const uint64_t entry = pack_bitpacked_singleton<MetricType, QType>(
-                    raw_index_ids[raw_off], raw_index_vals[raw_off], entry_bits, doc_bits);
-                write_bitpacked_entry(packed_dst, i, entry_bits, entry);
+                const uint32_t val_payload = singleton_val_payload<MetricType, QType>(raw_index_vals[raw_off]);
+                writer.append_singleton(static_cast<uint32_t>(i), raw_index_ids[raw_off], val_payload);
             } else {
-                write_bitpacked_entry(packed_dst, i, entry_bits, static_cast<uint64_t>(byte_offsets[i]));
+                writer.append_offset(static_cast<uint32_t>(i), static_cast<uint64_t>(byte_offsets[i]));
             }
         }
-        packed_dim_offsets_ = BitPackedDimOffsetsView(packed_dst, this->nr_inner_dims_, entry_bits, doc_bits);
-        posting_blocks_dim_offsets_ = {};
-    } else {
-        auto* offsets_dst = reinterpret_cast<uint64_t*>(data_ptr);
-        for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
-            if (byte_offsets[i + 1] == byte_offsets[i]) {
-                const auto raw_off = raw_index_offsets[i];
-                auto inlined =
-                    try_pack_inline_singleton<MetricType, QType>(raw_index_ids[raw_off], raw_index_vals[raw_off]);
-                assert(inlined.has_value());
-                offsets_dst[i] = *inlined;
-            } else {
-                offsets_dst[i] = static_cast<uint64_t>(byte_offsets[i]);
-            }
-        }
-        offsets_dst[this->nr_inner_dims_] = static_cast<uint64_t>(byte_offsets[this->nr_inner_dims_]);
-        packed_dim_offsets_ = {};
-        posting_blocks_dim_offsets_ = std::span<size_t>(reinterpret_cast<size_t*>(data_ptr), this->nr_inner_dims_ + 1);
+        writer.finish();
     }
+    use_split_ef_dim_offsets_ = true;
+    split_ef_dim_offsets_ =
+        SplitEfDimOffsetsView(data_ptr + sizeof(SplitEfDimOffsetsHeader), this->nr_inner_dims_, best_hdr, best_layout);
+    posting_blocks_dim_offsets_ = {};
 
     // Pass 2: re-encode non-inlined posting lists directly into their final disjoint byte ranges.
     {
@@ -1478,11 +1471,12 @@ BlockInvertedIndex<DType, QType, MetricType>::build_block_index(std::span<uint32
         std::span<uint8_t>(data_ptr + offsets_byte_size, index_container_->size() - offsets_byte_size);
 
     LOG_KNOWHERE_INFO_ << "BlockInvertedIndex compact postings built: dims=" << this->nr_inner_dims_
-                       << ", inline_singletons=" << inline_singleton_count
-                       << ", packed_dim_offsets=" << use_packed_dim_offsets_
-                       << ", entry_bits=" << static_cast<uint32_t>(entry_bits)
-                       << ", doc_bits=" << static_cast<uint32_t>(doc_bits) << ", offsets_bytes=" << offsets_byte_size
-                       << ", merged_block_max=" << has_merged_block_max_ << ", payload_bytes=" << byte_offsets.back();
+                       << ", inline_singletons=" << best_hdr.nr_singletons << ", ef_offsets=" << best_hdr.nr_offsets
+                       << ", doc_bits=" << static_cast<uint32_t>(best_hdr.doc_bits)
+                       << ", singleton_val_bits=" << static_cast<uint32_t>(best_hdr.singleton_val_bits)
+                       << ", ef_lower_bits=" << static_cast<uint32_t>(best_hdr.ef_lower_bits)
+                       << ", offsets_bytes=" << offsets_byte_size << ", merged_block_max=" << has_merged_block_max_
+                       << ", payload_bytes=" << byte_offsets.back();
 }
 
 template <typename DType, typename QType, IndexScorerType MetricType>
@@ -1682,8 +1676,8 @@ BlockInvertedIndex<DType, QType, MetricType>::serialize(MemoryIOWriter& writer) 
     if (has_merged_block_max_) {
         header_flags |= kInvertedIndexHeaderFlagHasMergedBlockMax;
     }
-    if (use_packed_dim_offsets_) {
-        header_flags |= kInvertedIndexHeaderFlagPackedDimOffsets;
+    if (use_split_ef_dim_offsets_) {
+        header_flags |= kInvertedIndexHeaderFlagSplitEfDimOffsets;
     }
     if (single_block_no_max_id_) {
         header_flags |= kInvertedIndexHeaderFlagSingleBlockNoMaxId;
@@ -1827,7 +1821,7 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
         std::memcpy(&header_flags, reserved.data(), sizeof(header_flags));
         use_compact_posting_format_ = (header_flags & kInvertedIndexHeaderFlagCompactBlockPosting) != 0;
         has_merged_block_max_ = (header_flags & kInvertedIndexHeaderFlagHasMergedBlockMax) != 0;
-        use_packed_dim_offsets_ = (header_flags & kInvertedIndexHeaderFlagPackedDimOffsets) != 0;
+        use_split_ef_dim_offsets_ = (header_flags & kInvertedIndexHeaderFlagSplitEfDimOffsets) != 0;
         single_block_no_max_id_ = (header_flags & kInvertedIndexHeaderFlagSingleBlockNoMaxId) != 0;
         if (has_merged_block_max_) {
             this->meta_data_.flags_ |= InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES;
@@ -1873,36 +1867,38 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
                         this->block_codec_->get_name() != "block_adaptive") {
                         return Status::invalid_serialized_index_type;
                     }
-                    if (use_packed_dim_offsets_) {
-                        if (section_header.size < sizeof(uint32_t) + sizeof(PackedDimOffsetsHeader)) {
+                    if (use_split_ef_dim_offsets_) {
+                        if (section_header.size < sizeof(uint32_t) + sizeof(SplitEfDimOffsetsHeader)) {
                             return Status::invalid_serialized_index_type;
                         }
-                        PackedDimOffsetsHeader hdr{};
+                        SplitEfDimOffsetsHeader hdr{};
                         reader.read(&hdr, sizeof(hdr));
-                        if (hdr.entry_bits < kMinPackedDimOffsetBits || hdr.entry_bits > kMaxPackedDimOffsetBits ||
-                            hdr.doc_bits < 1 || hdr.doc_bits > 32 || hdr.doc_bits > hdr.entry_bits - 1U) {
-                            LOG_KNOWHERE_ERROR_ << "Invalid PackedDimOffsetsHeader: entry_bits="
-                                                << static_cast<uint32_t>(hdr.entry_bits)
-                                                << ", doc_bits=" << static_cast<uint32_t>(hdr.doc_bits);
+                        const auto layout = SplitEfDimOffsetsLayout::Compute(hdr, this->nr_inner_dims_);
+                        if (!layout.has_value() || section_header.size < sizeof(uint32_t) + layout->section_bytes) {
+                            LOG_KNOWHERE_ERROR_
+                                << "Invalid SplitEfDimOffsetsHeader: nr_singletons=" << hdr.nr_singletons
+                                << ", nr_offsets=" << hdr.nr_offsets << ", ef_universe=" << hdr.ef_universe
+                                << ", doc_bits=" << static_cast<uint32_t>(hdr.doc_bits)
+                                << ", singleton_val_bits=" << static_cast<uint32_t>(hdr.singleton_val_bits)
+                                << ", ef_lower_bits=" << static_cast<uint32_t>(hdr.ef_lower_bits);
                             return Status::invalid_serialized_index_type;
                         }
-                        const size_t offsets_section_bytes =
-                            packed_dim_offsets_section_bytes(this->nr_inner_dims_, hdr.entry_bits);
-                        if (section_header.size < sizeof(uint32_t) + offsets_section_bytes) {
-                            return Status::invalid_serialized_index_type;
-                        }
-                        const size_t packed_and_guard = offsets_section_bytes - sizeof(PackedDimOffsetsHeader);
-                        this->packed_dim_offsets_ = BitPackedDimOffsetsView(
-                            reader.data() + reader.tellg(), this->nr_inner_dims_, hdr.entry_bits, hdr.doc_bits);
-                        this->posting_blocks_dim_offsets_ = {};
-                        reader.advance(packed_and_guard);
                         const size_t posting_blocks_data_size =
-                            section_header.size - sizeof(uint32_t) - offsets_section_bytes;
+                            section_header.size - sizeof(uint32_t) - layout->section_bytes;
+                        if (hdr.nr_offsets > 0 && hdr.ef_universe > posting_blocks_data_size) {
+                            LOG_KNOWHERE_ERROR_ << "Invalid SplitEfDimOffsetsHeader: ef_universe=" << hdr.ef_universe
+                                                << " exceeds posting_blocks_data_size=" << posting_blocks_data_size;
+                            return Status::invalid_serialized_index_type;
+                        }
+                        this->split_ef_dim_offsets_ =
+                            SplitEfDimOffsetsView(reader.data() + reader.tellg(), this->nr_inner_dims_, hdr, *layout);
+                        this->posting_blocks_dim_offsets_ = {};
+                        reader.advance(layout->payload_bytes);
                         this->posting_blocks_data_ =
                             std::span<uint8_t>(reader.data() + reader.tellg(), posting_blocks_data_size);
                     } else {
                         // Legacy 64-bit posting blocks dim offsets
-                        this->packed_dim_offsets_ = {};
+                        this->split_ef_dim_offsets_ = {};
                         this->posting_blocks_dim_offsets_ = std::span<size_t>(
                             reinterpret_cast<size_t*>(reader.data() + reader.tellg()), this->nr_inner_dims_ + 1);
                         reader.advance(sizeof(size_t) * (this->nr_inner_dims_ + 1));
