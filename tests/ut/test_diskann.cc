@@ -3232,3 +3232,128 @@ TEST_CASE("DiskANN and AiSAQ delegate PQ metadata to navigation", "[diskann][nav
     // Preserve the existing flat PQ JSON field with the ratio-adjusted value.
     REQUIRE(params.at("pq_code_budget_gb") == double(rows * 2) / (1 << 30));
 }
+
+TEST_CASE("DiskANN search_list alias and Deserialize beamwidth inheritance", "[diskann]") {
+    PQNavigationTestDirectory directory("search_list_and_beamwidth");
+    constexpr size_t rows = 512, dim = 8;
+    auto base = GenDataSet(rows, dim, 123);
+    auto single_query = CopyDataSet(base, 1);
+    const auto source = (directory.path / "base.bin").string();
+    const auto prefix = (directory.path / "index").string();
+    diskann::save_bin<const float>(source, static_cast<const float*>(base->GetTensor()), rows, dim);
+
+    const knowhere::Json build = {{"metric_type", "L2"},
+                                  {"dim", dim},
+                                  {"data_path", source},
+                                  {"index_prefix", prefix},
+                                  {"max_degree", 16},
+                                  {"search_list_size", 64},
+                                  {"build_dram_budget_gb", 1.0},
+                                  {"disk_pq_dims", 0},
+                                  {"pq_code_budget_gb", double(rows) / (1 << 30)},
+                                  {"vec_field_size_gb", double(rows * dim * sizeof(float)) / (1 << 30)}};
+
+    auto manager = std::make_shared<milvus::LocalFileManager>();
+    auto pack = knowhere::Pack(std::shared_ptr<milvus::FileManager>(manager));
+    const auto version = GenTestVersionList();
+    {
+        auto index =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(kNativeDiskANNType, version, pack).value();
+        REQUIRE(index.Build(nullptr, build) == knowhere::Status::success);
+    }
+
+    // Out-of-range beamwidth in Deserialize is rejected.
+    for (const int invalid_bw : {0, 129}) {
+        auto index =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(kNativeDiskANNType, version, pack).value();
+        REQUIRE(index.Deserialize({}, {{"metric_type", "L2"}, {"index_prefix", prefix}, {"beamwidth", invalid_bw}}) ==
+                knowhere::Status::out_of_range_in_json);
+    }
+
+    // Deserialize with string-encoded beamwidth (matching Milvus load params).
+    {
+        auto index =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(kNativeDiskANNType, version, pack).value();
+        REQUIRE(index.Deserialize({}, {{"metric_type", "L2"},
+                                       {"index_prefix", prefix},
+                                       {"search_cache_budget_gb", 0.0},
+                                       {"beamwidth", "16"}}) == knowhere::Status::success);
+
+        // Search inherits load-time beamwidth and translates search_list -> search_list_size.
+        auto search_res = index.Search(
+            single_query, {{"metric_type", "L2"}, {"k", 5}, {"search_list", 32}, {"trace_visit", true}}, nullptr);
+        REQUIRE(search_res.has_value());
+        const auto traced = knowhere::Json::parse(search_res.value()->GetJsonInfo()).at("query_params_");
+        REQUIRE(traced.at("search_list_size") == 32);
+        REQUIRE(traced.at("beamwidth") == 16);
+
+        // Per-query beamwidth overrides the Deserialize default.
+        auto override_res = index.Search(
+            single_query,
+            {{"metric_type", "L2"}, {"k", 5}, {"search_list", 32}, {"beamwidth", 4}, {"trace_visit", true}}, nullptr);
+        REQUIRE(override_res.has_value());
+        const auto override_traced = knowhere::Json::parse(override_res.value()->GetJsonInfo()).at("query_params_");
+        REQUIRE(override_traced.at("search_list_size") == 32);
+        REQUIRE(override_traced.at("beamwidth") == 4);
+
+        // Search rejects search_list < k.
+        auto small_list_res =
+            index.Search(single_query, {{"metric_type", "L2"}, {"k", 5}, {"search_list", 4}}, nullptr);
+        REQUIRE_FALSE(small_list_res.has_value());
+        REQUIRE(small_list_res.error() == knowhere::Status::out_of_range_in_json);
+
+        // AnnIterator accepts search_list and inherits load-time beamwidth.
+        auto its = index.AnnIterator(single_query, {{"metric_type", "L2"}, {"search_list", 32}}, nullptr, false);
+        REQUIRE(its.has_value());
+        REQUIRE(its.value().size() == 1);
+        for (size_t i = 0; i < 5; ++i) {
+            REQUIRE(its.value()[0]->HasNext().value());
+            auto next = its.value()[0]->Next();
+            REQUIRE(next.has_value());
+            REQUIRE(next.value().first >= 0);
+            REQUIRE(next.value().first < static_cast<int64_t>(rows));
+        }
+
+        // AnnIterator validates search_list and beamwidth instead of silently ignoring them.
+        auto bad_iter_list =
+            index.AnnIterator(single_query, {{"metric_type", "L2"}, {"search_list", 0}}, nullptr, false);
+        REQUIRE_FALSE(bad_iter_list.has_value());
+        REQUIRE(bad_iter_list.error() == knowhere::Status::out_of_range_in_json);
+
+        auto bad_iter_bw = index.AnnIterator(single_query, {{"metric_type", "L2"}, {"beamwidth", 0}}, nullptr, false);
+        REQUIRE_FALSE(bad_iter_bw.has_value());
+        REQUIRE(bad_iter_bw.error() == knowhere::Status::out_of_range_in_json);
+
+        // RangeSearch accepts search_list and inherits load-time beamwidth.
+        auto range_res =
+            index.RangeSearch(single_query, {{"metric_type", "L2"}, {"radius", 5000.0f}, {"search_list", 32}}, nullptr);
+        REQUIRE(range_res.has_value());
+        REQUIRE(range_res.value()->GetLims()[1] > 0);
+
+        auto bad_range_list =
+            index.RangeSearch(single_query, {{"metric_type", "L2"}, {"radius", 5000.0f}, {"search_list", 0}}, nullptr);
+        REQUIRE_FALSE(bad_range_list.has_value());
+        REQUIRE(bad_range_list.error() == knowhere::Status::out_of_range_in_json);
+    }
+
+    // Deserialize without beamwidth falls back to DEFAULT_DISKANN_BEAMWIDTH.
+    {
+        auto index =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(kNativeDiskANNType, version, pack).value();
+        REQUIRE(
+            index.Deserialize({}, {{"metric_type", "L2"}, {"index_prefix", prefix}, {"search_cache_budget_gb", 0.0}}) ==
+            knowhere::Status::success);
+
+        auto search_res = index.Search(
+            single_query, {{"metric_type", "L2"}, {"k", 5}, {"search_list", 32}, {"trace_visit", true}}, nullptr);
+        REQUIRE(search_res.has_value());
+        const auto traced = knowhere::Json::parse(search_res.value()->GetJsonInfo()).at("query_params_");
+        REQUIRE(traced.at("search_list_size") == 32);
+        REQUIRE(traced.at("beamwidth") == diskann::defaults::DEFAULT_DISKANN_BEAMWIDTH);
+
+        auto its = index.AnnIterator(single_query, {{"metric_type", "L2"}, {"search_list", 32}}, nullptr, false);
+        REQUIRE(its.has_value());
+        REQUIRE(its.value().size() == 1);
+        REQUIRE(its.value()[0]->HasNext().value());
+    }
+}
