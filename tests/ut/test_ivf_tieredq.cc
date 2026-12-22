@@ -268,7 +268,7 @@ TEST_CASE("Test IndexIVFTieredQ merge_from", "[ivf_tieredq]") {
 
 TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
     using knowhere::ivf_tieredq::IndexIVFTieredQ;
-    // Steep spectra make inner-product models code top ranks wider than the fast-scan prefix, so they get fine tiers.
+    // Steep spectra make models code top ranks wider than the fast-scan prefix, so they get fine tiers.
     constexpr int64_t dim = 64;
     constexpr uint32_t bits_per_dim = 6;
     constexpr double decay = 0.9;
@@ -276,7 +276,9 @@ TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
     constexpr float score_tolerance = 2e-2f;
     constexpr float radius_margin = 1e-3f;
     constexpr float min_recall = 0.9f;
+    const auto metric = GENERATE(faiss::METRIC_INNER_PRODUCT, faiss::METRIC_L2);
     const auto manifolds = GENERATE(uint32_t(1), uint32_t(kMultiManifolds));
+    const uint32_t fine_bits_per_dim = metric == faiss::METRIC_L2 ? 8u : bits_per_dim;
     // Uniform values from the generator's raw output, identical on every standard library.
     std::mt19937 random(79);
     const auto steep_rows = [&](int64_t count) {
@@ -292,8 +294,8 @@ TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
     const auto x = steep_rows(kRows);
     const auto q = steep_rows(kQueries);
 
-    auto index = std::make_unique<IndexIVFTieredQ>(new faiss::IndexFlatIP(dim), dim, kNlist, bits_per_dim * dim,
-                                                   faiss::METRIC_INNER_PRODUCT);
+    auto index = std::make_unique<IndexIVFTieredQ>(new faiss::IndexFlat(dim, metric), dim, kNlist,
+                                                   fine_bits_per_dim * dim, metric);
     index->own_fields = true;
     index->manifolds = manifolds;
     index->train(kRows, x.data());
@@ -319,16 +321,21 @@ TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
         }
     }
 
-    // Recall against exact inner products over the raw rows.
+    // Recall against exact metric over the raw rows.
     size_t found = 0;
     for (int64_t i = 0; i < kQueries; ++i) {
         std::vector<std::pair<float, int64_t>> exact(kRows);
         for (int64_t r = 0; r < kRows; ++r) {
-            float dot = 0;
+            float value = 0;
             for (int64_t j = 0; j < dim; ++j) {
-                dot += q[i * dim + j] * x[r * dim + j];
+                if (metric == faiss::METRIC_L2) {
+                    const float diff = q[i * dim + j] - x[r * dim + j];
+                    value += diff * diff;
+                } else {
+                    value -= q[i * dim + j] * x[r * dim + j];
+                }
             }
-            exact[r] = {-dot, r};
+            exact[r] = {value, r};
         }
         std::partial_sort(exact.begin(), exact.begin() + kTopk, exact.end());
         for (int64_t j = 0; j < kTopk; ++j) {
@@ -364,12 +371,17 @@ TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
         REQUIRE(label < kept_rows);
     }
 
-    // Range search rescores every row: a radius just below the first query's k-th score returns at least its top-k.
+    // Range search rescores every row: a radius just outside the first query's k-th score returns at least its top-k.
     faiss::RangeSearchResult range(1);
-    const float radius = distances[kTopk - 1] - radius_margin;
+    const float radius =
+        metric == faiss::METRIC_L2 ? distances[kTopk - 1] + radius_margin : distances[kTopk - 1] - radius_margin;
     loaded->range_search(1, q.data(), radius, &range);
     REQUIRE(range.lims[1] >= size_t(kTopk));
     for (size_t i = 0; i < range.lims[1]; ++i) {
-        REQUIRE(range.distances[i] > radius);
+        if (metric == faiss::METRIC_L2) {
+            REQUIRE(range.distances[i] < radius);
+        } else {
+            REQUIRE(range.distances[i] > radius);
+        }
     }
 }

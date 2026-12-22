@@ -52,10 +52,10 @@ struct TieredQConfig {
   // persisted models record only the resulting tiers. 0 (automatic) is 6 for fast-target inner product and cosine, or
   // code_bits / dimensions rounded up when larger, and 8 otherwise.
   uint32_t max_scan_bits = 0;
-  // Training-only fine tiers (#26), for fast-target inner product and cosine with a scan cap of at least 6 bits: ranks
-  // may take up to max_tier_bits in total, and the fast scan reads only each code's top max_scan_bits (its prefix)
-  // before rescoring its candidates exactly, at the same stored bytes. Models get them whenever the allocation codes a
-  // rank wider than the prefix; other targets and metrics ignore the flag. The flat TieredQIndex,
+  // Training-only fine tiers (#26, #80), with a scan cap of at least 6 bits (additive prefix for fast IP/cosine,
+  // 8-bit Lloyd-Max prefix for full IP/cosine and L2): ranks may take up to max_tier_bits in total, and the fast scan
+  // reads only each code's top max_scan_bits (its prefix) before rescoring its candidates exactly, at the same stored
+  // bytes. Models get them whenever the allocation codes ranks wider than the prefix. The flat TieredQIndex,
   // TieredQIVFIndex and TieredQFastBlocks serve fine-tier models; other indexes reject them, so train their models with
   // fine_tiers off.
   bool fine_tiers = true;
@@ -283,9 +283,9 @@ class TieredQ {
   std::vector<std::vector<float>> levels_;
   // L2 lift: input scale and the lower Cholesky factor of the lifted query second moment (row-major; the base map).
   float lift_scale_ = 1;
-  std::vector<float> lift_base_map_;
+  tieredq_detail::SharedArray<float> lift_base_map_;
   // Derived (not serialized): inverse transpose of the base map, which whitens lifted queries (upper-triangular).
-  std::vector<float> lift_query_map_;
+  tieredq_detail::SharedArray<float> lift_query_map_;
   // Derived serving state (not serialized): float half norms supply query correction weights.
   std::vector<float> centroid_half_norms_;
   // Derived scan geometry (not serialized): window and shift per grouped FP32 lookup, built from tiers_.

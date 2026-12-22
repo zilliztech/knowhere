@@ -34,8 +34,6 @@ struct TieredQAccess {
     for (auto& l : c.levels_) l.shrink_to_fit();
     c.centroid_half_norms_.shrink_to_fit();
     c.scan_plan_.shrink_to_fit();
-    c.lift_base_map_.shrink_to_fit();
-    c.lift_query_map_.shrink_to_fit();
   }
   static void release_encoder(TieredQ& c);
 };

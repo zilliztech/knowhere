@@ -14,10 +14,10 @@ namespace tq::tieredq_detail {
 constexpr size_t scale_grid_f32_lanes = 16;
 
 // Monotone bucket index for O(1) exact quantization on 5-12 bit codebooks, plus a direct L1-resident
-// approximate level LUT for zero-branch SIMD scale-grid scoring on 5-6 bit tiers.
+// approximate level LUT for zero-branch SIMD scale-grid scoring on 5-8 bit tiers.
 struct QuantizeBucketTable {
   static constexpr size_t max_allowed_span = 16;
-  static constexpr int approx_size = 1024;
+  static constexpr int approx_size = 2048;
   bool valid = false;
   double d_min = 0.0;
   double d_max = 0.0;
@@ -75,7 +75,7 @@ struct QuantizeBucketTable {
       hi.clear();
       return;
     }
-    if (bits <= 6) {
+    if (bits <= widest_code_bits) {
       // Index 0 holds level_min (<= x_min), index approx_size-1 holds level_max (> x_max); interior indices cover [x_min, x_max].
       approx_inv_step = static_cast<float>(approx_size - 2) / span;
       approx_bias = 1.0f - x_min * approx_inv_step;
@@ -215,7 +215,7 @@ inline void scale_grid_f32_scalar(const std::vector<TieredQTier>& tiers, const s
       const auto& th = books.thresholds_f32[tier.bits];
       const auto& lv_book = levels[tier.bits];
       const auto& bucket = books.buckets[tier.bits];
-      if (bucket.valid && tier.bits >= 7) {
+      if (bucket.valid && tier.bits > widest_code_bits) {
         const float lmin = bucket.level_min, lmax = bucket.level_max;
         for (size_t j = 0; j < tier.dimensions; ++j) {
           const size_t r = tier.start + j;
@@ -325,9 +325,11 @@ __attribute__((target("avx2,fma"))) inline void scale_grid_wide_avx2(
     const TieredQTier& tier, const std::vector<float>& levels, const ScaleGridRowF32& row,
     __m256 grid, __m256& dot, __m256& norm) {
   const auto& bucket = row.books->buckets[tier.bits];
-  if (bucket.valid && tier.bits >= 7) {
-    // At >= 7 bits (128+ levels, distortion < 2e-4), interior quantization error is negligible for scale choice
-    // while clipping at [level_min, level_max] is captured exactly in 2 SIMD instructions with zero memory loads.
+  if (bucket.valid && tier.bits > widest_code_bits) {
+    // Fine tiers (> 8 bits, 512+ levels) always coexist with narrower tiers (total budget <= 8*d), so interior
+    // quantization error is captured by the narrower tiers while clipping is captured in 2 SIMD instructions.
+    // 7- and 8-bit tiers must stay quantized through approx_levels so all-wide 7-8 bit/dim allocations do not
+    // become scale-invariant below clipping and collapse to the smallest grid scale (#80).
     const __m256 v_lmin = _mm256_set1_ps(bucket.level_min);
     const __m256 v_lmax = _mm256_set1_ps(bucket.level_max);
     for (size_t j = 0; j < tier.dimensions; ++j) {
@@ -487,7 +489,7 @@ __attribute__((target("avx512f"))) inline void scale_grid_wide_avx512_f32(
     const TieredQTier& tier, const std::vector<float>& levels, const ScaleGridRowF32& row,
     __m512 grid, __m512& dot, __m512& norm) {
   const auto& bucket = row.books->buckets[tier.bits];
-  if (bucket.valid && tier.bits >= 7) {
+  if (bucket.valid && tier.bits > widest_code_bits) {
     const __m512 v_lmin = _mm512_set1_ps(bucket.level_min);
     const __m512 v_lmax = _mm512_set1_ps(bucket.level_max);
     for (size_t j = 0; j < tier.dimensions; ++j) {

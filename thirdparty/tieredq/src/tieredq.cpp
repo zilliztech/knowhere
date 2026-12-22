@@ -637,10 +637,10 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     config.max_scan_bits=fast_additive
         ? std::max(tieredq_detail::additive_wide_max_bits,(config.code_bits+uint32_t(d)-1)/uint32_t(d))
         : tieredq_detail::widest_code_bits;
-  // Fine tiers (#26, #31) refine the prefix book: additive for fast targets, which exist from the automatic cap's
-  // minimum width up, and Lloyd-Max for ip/cosine full targets (exact fast scores). L2 keeps codes at 8 bits.
-  const bool lloyd_max_fine=config.target_mode==TieredQIndexMode::full && additive_wide_tiers;
-  const bool fine_possible=(fast_additive || lloyd_max_fine) && config.max_scan_bits>=tieredq_detail::additive_wide_max_bits;
+  // Fine tiers (#26, #31, #80) refine the prefix book: additive for fast IP/cosine targets, and Lloyd-Max for full
+  // IP/cosine targets (exact fast scores) and L2 (whose wide tiers stay Lloyd-Max).
+  const bool lloyd_max_fine=!fast_additive;
+  const bool fine_possible=config.max_scan_bits>=tieredq_detail::additive_wide_max_bits;
   const bool fine_tiers=fine_possible && config.fine_tiers && config.max_tier_bits>config.max_scan_bits;
   tieredq_detail::AllocationModel allocation{std::vector<double>(d),std::vector<uint32_t>(d),std::vector(d,gaussian)};
   for (int j=0;j<d;++j) {
@@ -780,6 +780,7 @@ size_t TieredQ::model_dimensions() const { return config_.dimensions+(config_.me
 void TieredQ::prepare_lift() {
   if (config_.metric!=TieredQMetric::l2) return;
   const size_t lifted=model_dimensions();
+  if (lift_query_map_.size()==product(lifted,lifted)) return;
   lift_query_map_=tieredq_detail::l2_query_map(lift_base_map_,lifted);
 }
 void TieredQ::lift(const float* vectors,size_t count,bool queries,float* out) const {
@@ -1338,9 +1339,11 @@ TieredQ TieredQ::deserialize(const std::vector<uint8_t>& data) {
       const auto scale=r.floats(); const auto lower=r.floats();
       const size_t lifted=c.model_dimensions();
       if (scale.size()!=1 || lower.size()!=lifted*(lifted+1)/2) bad("invalid L2 lift");
-      c.lift_scale_=scale[0]; c.lift_base_map_.assign(lifted*lifted,0);
+      c.lift_scale_=scale[0];
+      std::vector<float> base_map(lifted*lifted,0);
       size_t at=0;
-      for (size_t i=0;i<lifted;++i) for (size_t j=0;j<=i;++j) c.lift_base_map_[i*lifted+j]=lower[at++];
+      for (size_t i=0;i<lifted;++i) for (size_t j=0;j<=i;++j) base_map[i*lifted+j]=lower[at++];
+      c.lift_base_map_=std::move(base_map);
     }
   }
   if (r.pos!=data.size() || pb!=c.bytes_per_vector()) bad("metadata length mismatch");
@@ -1498,7 +1501,7 @@ size_t TieredQ::memory_bytes() const {
   n+=levels_.capacity()*sizeof(std::vector<float>);
   for (const auto& v:levels_) n+=v.capacity()*sizeof(float);
   n+=centroid_half_norms_.capacity()*sizeof(float)+scan_plan_.capacity()*sizeof(tieredq_detail::ScanGroupPlan);
-  for (const auto* v:{&lift_base_map_,&lift_query_map_}) n+=v->capacity()*sizeof(float);
+  n+=lift_base_map_.bytes()+lift_query_map_.bytes();
   if (const auto cached=std::atomic_load(&gemm_basis_)) n+=cached->capacity()*sizeof(float);  // built on first use
   return n+encoder_->bytes();
 }
@@ -1507,6 +1510,8 @@ size_t TieredQ::memory_bytes_beyond(const TieredQ& owner) const {
   if (centroids_.shares(owner.centroids_)) shared+=centroids_.bytes();
   if (basis_.shares(owner.basis_)) shared+=basis_.bytes();
   if (basis_half_.shares(owner.basis_half_)) shared+=basis_half_.bytes();
+  if (lift_base_map_.shares(owner.lift_base_map_)) shared+=lift_base_map_.bytes();
+  if (lift_query_map_.shares(owner.lift_query_map_)) shared+=lift_query_map_.bytes();
   return memory_bytes()-shared;
 }
 uint32_t TieredQ::model_id() const {

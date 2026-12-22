@@ -75,7 +75,7 @@ inline void scale_grid_f32_neon(
       const auto& th = row.books->thresholds_f32[tier.bits];
       const auto& lv_book = levels[tier.bits];
       const auto& bucket = row.books->buckets[tier.bits];
-      if (bucket.valid && tier.bits >= 7) {
+      if (bucket.valid && tier.bits > widest_code_bits) {
         const float32x4_t minimum = vdupq_n_f32(bucket.level_min);
         const float32x4_t maximum = vdupq_n_f32(bucket.level_max);
         for (size_t j = 0; j < tier.dimensions; ++j) {

@@ -125,6 +125,9 @@ class ListScanner final : public faiss::InvertedListScanner {
             }
             return add_results(ids, handler);
         }
+        // Map raw model scores to the common metric scale (a no-op for IP/cosine; aligns local L2 lifts across
+        // manifolds).
+        blocks.model().map_scores(query_.data(), scores_.data(), list_size);
         select_fine_candidates(list_size, ids);
         rescore(blocks, codes, capacity);
         return add_results(ids, handler);

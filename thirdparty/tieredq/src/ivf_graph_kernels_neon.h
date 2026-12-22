@@ -75,6 +75,20 @@ inline void nav_scores_batch_neon(const int8_t* w, size_t blocks, const uint8_t*
   }
 }
 
+inline int32_t dot_u8_i16_neon(const int16_t* weights, const uint8_t* codes, size_t dims) {
+  int32x4_t acc = vdupq_n_s32(0);
+  size_t i = 0;
+  for (; i + 8 <= dims; i += 8) {
+    const int16x8_t c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(codes + i)));
+    const int16x8_t w = vld1q_s16(weights + i);
+    acc = vmlal_s16(acc, vget_low_s16(c), vget_low_s16(w));
+    acc = vmlal_s16(acc, vget_high_s16(c), vget_high_s16(w));
+  }
+  int32_t sum = vaddvq_s32(acc);
+  for (; i < dims; ++i) sum += int32_t(weights[i]) * int32_t(codes[i]);
+  return sum;
+}
+
 inline void sq8_scores_batch_neon(const int16_t* w, const uint8_t* base, size_t dims, const float* norm2,
                                   const uint32_t* index, size_t count, float query_norm2, float neg2_scale,
                                   float* out) {
@@ -94,20 +108,6 @@ inline void gemv_abt_neon(const float* a, size_t inner, const float* b, size_t o
     for (; k < inner; ++k) sum += a[k] * row[k];
     out[o] = sum;
   }
-}
-
-inline int32_t dot_u8_i16_neon(const int16_t* weights, const uint8_t* codes, size_t dims) {
-  int32x4_t acc = vdupq_n_s32(0);
-  size_t i = 0;
-  for (; i + 8 <= dims; i += 8) {
-    const int16x8_t c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(codes + i)));
-    const int16x8_t w = vld1q_s16(weights + i);
-    acc = vmlal_s16(acc, vget_low_s16(c), vget_low_s16(w));
-    acc = vmlal_s16(acc, vget_high_s16(c), vget_high_s16(w));
-  }
-  int32_t sum = vaddvq_s32(acc);
-  for (; i < dims; ++i) sum += int32_t(weights[i]) * int32_t(codes[i]);
-  return sum;
 }
 
 inline float l2_f32_neon(const float* query, const float* row, size_t dims) {
