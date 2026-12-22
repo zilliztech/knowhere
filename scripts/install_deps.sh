@@ -71,6 +71,64 @@ pip3_install() {
     pip3 install --break-system-packages "$@"
 }
 
+# Emit the CUDA toolkit version (e.g. 13.2) by probing nvcc on PATH and then the
+# install_cuda.sh roots (/usr/local/cuda, /usr/local/cuda-*). Emits nothing when
+# no CUDA toolkit is found.
+cuda_toolkit_version() {
+    local nvcc=""
+    if command -v nvcc >/dev/null 2>&1; then
+        nvcc="$(command -v nvcc)"
+    else
+        local root
+        for root in /usr/local/cuda /usr/local/cuda-*; do
+            if [[ -x "${root}/bin/nvcc" ]]; then
+                nvcc="${root}/bin/nvcc"
+                break
+            fi
+        done
+    fi
+    if [[ -z "${nvcc}" ]]; then
+        return 1
+    fi
+    # nvcc prints its version banner to stderr, not stdout.
+    "${nvcc}" --version 2>&1 | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n1
+}
+
+install_cutile() {
+    # cuVS (the Knowhere GPU backend) requires the cuTile kernel generator for
+    # CUDA 13.1+; its CMake probes the build python with `import cuda.tile` and
+    # fails configuration when that import fails. Install cuda-tile[tileiras]
+    # (pip) into the interpreter CMake will probe so GPU builds can configure.
+    # This step is best-effort: it runs under `set -euo pipefail`, so every
+    # failure path warns and continues instead of aborting a (possibly CPU-only)
+    # dependency install.
+    local cuda_version
+    cuda_version="$(cuda_toolkit_version || true)"
+    if [[ -z "${cuda_version}" ]]; then
+        echo "[install_deps] No CUDA toolkit detected; skipping cuTile (cuda-tile) install."
+        return 0
+    fi
+    if ! version_ge "${cuda_version}" "13.1"; then
+        echo "[install_deps] CUDA ${cuda_version} < 13.1: cuTile not required; skipping cuda-tile install."
+        return 0
+    fi
+    if python3 -c "import cuda.tile" >/dev/null 2>&1; then
+        echo "[install_deps] cuTile already importable by $(command -v python3); skipping cuda-tile install."
+        return 0
+    fi
+    echo "[install_deps] CUDA ${cuda_version} requires cuTile; installing cuda-tile[tileiras] for $(command -v python3)..."
+    if ! pip3_install "cuda-tile[tileiras]"; then
+        echo "[install_deps] WARNING: cuda-tile install failed; GPU (cuVS) builds will fail to configure until it is available." >&2
+        return 0
+    fi
+    if ! python3 -c "import cuda.tile" >/dev/null 2>&1; then
+        echo "[install_deps] WARNING: cuda-tile installed but 'import cuda.tile' still fails for $(command -v python3)." >&2
+        echo "[install_deps] Point the cuVS CMake probe at an interpreter with cuda-tile (e.g. -DPython_EXECUTABLE=...)." >&2
+        return 0
+    fi
+    echo "[install_deps] cuTile ready for $(command -v python3)."
+}
+
 python_user_bin() {
     local user_base
     user_base="$(python3 -m site --user-base 2>/dev/null || true)"
@@ -327,6 +385,7 @@ else
     exit 1
 fi
 
+install_cutile
 install_python_tools
 
 echo "[install_deps] Configuring conan profile and remote..."
