@@ -45,6 +45,7 @@
 namespace faiss {
 struct IOReader;
 struct IOWriter;
+struct MmappedFileMappingOwner;
 }  // namespace faiss
 
 namespace knowhere::ivf_tieredq {
@@ -63,12 +64,40 @@ struct TieredQInvertedLists : faiss::InvertedLists {
     // list_manifolds: each list's manifold (nlist entries).
     TieredQInvertedLists(size_t nlist, std::shared_ptr<const ManifoldBlocks> blocks,
                          const std::vector<uint8_t>& list_manifolds);
+    ~TieredQInvertedLists() override;
+
+    bool
+    is_mmap() const {
+        return mmap_owner_ != nullptr;
+    }
+    void
+    attach_mmap(std::shared_ptr<faiss::MmappedFileMappingOwner> owner, bool wide_ids);
+    const uint8_t*
+    block_data(size_t list_no) const {
+        return is_mmap() ? lists[list_no].mmap_block : lists[list_no].block.data();
+    }
+    size_t
+    block_nbytes(size_t list_no) const {
+        return is_mmap() ? lists[list_no].mmap_block_nbytes : lists[list_no].block.nbytes();
+    }
+    const uint8_t*
+    fine_data(size_t list_no) const {
+        return is_mmap() ? lists[list_no].mmap_fine : lists[list_no].fine.data();
+    }
+    const uint32_t*
+    narrow_ids_data(size_t list_no) const {
+        return is_mmap() ? lists[list_no].mmap_narrow_ids : lists[list_no].narrow_ids.data();
+    }
+    const idx_t*
+    wide_ids_data(size_t list_no) const {
+        return is_mmap() ? lists[list_no].mmap_wide_ids : lists[list_no].wide_ids.data();
+    }
 
     size_t
     list_size(size_t list_no) const override;
     const uint8_t*
     get_codes(size_t list_no) const override {
-        return lists[list_no].block.data();
+        return block_data(list_no);
     }
     // 32-bit ids: a widened copy, freed by release_ids.
     const idx_t*
@@ -134,12 +163,19 @@ struct TieredQInvertedLists : faiss::InvertedLists {
     allocated_bytes() const;
 
     struct List {
-        std::vector<uint32_t> narrow_ids;  // while !wide_ids()
+        std::vector<uint32_t> narrow_ids;  // while !wide_ids() && !is_mmap()
         std::vector<idx_t> wide_ids;
         // block_bytes(capacity) of the manifold's blocks, zeroed past the live rows.
         faiss::AlignedTableTightAlloc<uint8_t, tq::TieredQFastBlocks::alignment> block;
         // Fine tiers: capacity rows of the manifold's fine_bytes(), then fine_read_slack bytes; empty without them.
         std::vector<uint8_t> fine;
+        // Read-only mmap views populated when is_mmap() is true.
+        const uint8_t* mmap_block = nullptr;
+        size_t mmap_block_nbytes = 0;
+        const uint8_t* mmap_fine = nullptr;
+        const uint32_t* mmap_narrow_ids = nullptr;
+        const idx_t* mmap_wide_ids = nullptr;
+        size_t mmap_count = 0;
         size_t capacity = 0;
         uint8_t manifold = 0;
     };
@@ -147,6 +183,7 @@ struct TieredQInvertedLists : faiss::InvertedLists {
     std::vector<List> lists;
 
  private:
+    std::shared_ptr<faiss::MmappedFileMappingOwner> mmap_owner_;
     bool wide_ids_ = false;
 };
 

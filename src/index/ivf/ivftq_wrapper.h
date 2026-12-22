@@ -13,10 +13,14 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 
 #include "faiss/Index.h"
+#include "faiss/cppcontrib/knowhere/IVFIteratorWorkspace.h"
+#include "faiss/cppcontrib/knowhere/IndexRefine.h"
 #include "index/ivf/ivf_config.h"
 #include "knowhere/expected.h"
+#include "knowhere/operands.h"
 
 namespace faiss {
 struct IOReader;
@@ -29,24 +33,29 @@ namespace ivf_tieredq {
 struct IndexIVFTieredQ;
 }
 
-/// Wrapper for IVF_TIEREDQ: an ivf_tieredq::IndexIVFTieredQ (a faiss::IndexIVF over TieredQ blocks) with a flat
-/// coarse quantizer it owns.
+/// Wrapper for IVF_TIEREDQ: owns either
+///   * ivf_tieredq::IndexIVFTieredQ directly, or
+///   * faiss::cppcontrib::knowhere::IndexRefine wrapping ivf_tieredq::IndexIVFTieredQ.
 ///
-/// Faiss's index reader cannot know this type, so the wrapper serializes the index itself (serialize/deserialize),
-/// storing the quantizer inside with core faiss::write_index. Knowhere's Faiss fork stays untouched.
+/// Faiss's index reader cannot know IndexIVFTieredQ, so the wrapper serializes the base index itself
+/// (write_index_tieredq / read_index_tieredq) followed by an optional knowhere IndexRefine payload.
+/// Knowhere's Faiss fork stays untouched.
 struct IndexIVFTieredQWrapper : faiss::Index {
-    std::unique_ptr<ivf_tieredq::IndexIVFTieredQ> index;
+    std::unique_ptr<faiss::Index> index;
 
-    explicit IndexIVFTieredQWrapper(std::unique_ptr<ivf_tieredq::IndexIVFTieredQ>&& index_in);
+    explicit IndexIVFTieredQWrapper(std::unique_ptr<faiss::Index>&& index_in);
     ~IndexIVFTieredQWrapper() override;
 
     static expected<std::unique_ptr<IndexIVFTieredQWrapper>>
-    create(faiss::idx_t d, size_t nlist, const IvfTieredQConfig& cfg, faiss::MetricType metric);
+    create(faiss::idx_t d, size_t nlist, const IvfTieredQConfig& cfg, DataFormatEnum raw_data_format,
+           faiss::MetricType metric);
 
     void
     serialize(faiss::IOWriter* writer) const;
     static std::unique_ptr<IndexIVFTieredQWrapper>
-    deserialize(faiss::IOReader* reader);
+    deserialize(faiss::IOReader* reader, int io_flags = 0);
+    static std::unique_ptr<IndexIVFTieredQWrapper>
+    deserialize_from_file(const std::string& filename, bool enable_mmap);
 
     void
     train(faiss::idx_t n, const float* x) override;
@@ -60,21 +69,48 @@ struct IndexIVFTieredQWrapper : faiss::Index {
                  const faiss::SearchParameters* params) const override;
     void
     reset() override;
+    void
+    reconstruct(faiss::idx_t key, float* recons) const override;
+    void
+    merge_from(faiss::Index& otherIndex, faiss::idx_t add_id) override;
+    faiss::DistanceComputer*
+    get_distance_computer() const override;
 
-    /// The IVF index; its cp sets the coarse clustering before training.
+    /// The underlying IndexIVFTieredQ (unwrapping optional IndexRefine).
     ivf_tieredq::IndexIVFTieredQ*
-    get_ivf_index() {
-        return index.get();
-    }
+    get_ivf_index();
     const ivf_tieredq::IndexIVFTieredQ*
-    get_ivf_index() const {
-        return index.get();
-    }
+    get_ivf_index() const;
+
+    /// Optional IndexRefine wrapper, or nullptr when unrefined.
+    faiss::cppcontrib::knowhere::IndexRefine*
+    get_refine_index();
+    const faiss::cppcontrib::knowhere::IndexRefine*
+    get_refine_index() const;
+
+    /// True when a lossless flat (fp32) refine index is attached.
+    bool
+    has_flat_refine() const;
+
     size_t
     get_nlist() const;
-    /// Bytes held in memory: lists, codec and the coarse centroids.
+    /// Logical storage bytes: lists, codec, coarse centroids, and optional refine storage.
     size_t
     size() const;
+};
+
+/// Iterator workspace for IndexIVFTieredQWrapper.
+/// Delegates coarse probing and list scanning to IVFBaseIteratorWorkspace and optionally attaches a refine
+/// DistanceComputer when IndexRefine is present.
+struct IVFTieredQIteratorWorkspace : faiss::cppcontrib::knowhere::IVFIteratorWorkspace {
+    const IndexIVFTieredQWrapper* wrapper;
+    std::unique_ptr<faiss::cppcontrib::knowhere::IVFBaseIteratorWorkspace> inner;
+
+    IVFTieredQIteratorWorkspace(const IndexIVFTieredQWrapper* wrapper, const float* query_data,
+                                const faiss::cppcontrib::knowhere::IVFSearchParameters* params);
+
+    void
+    next_batch(size_t current_backup_count) override;
 };
 
 }  // namespace knowhere

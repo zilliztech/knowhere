@@ -25,7 +25,6 @@ struct QuantizeBucketTable {
   float x_max = 0.0f;
   float inv_step = 0.0f;
   float approx_inv_step = 0.0f;
-  float approx_bias = 0.0f;
   float level_min = 0.0f;
   float level_max = 0.0f;
   int num_buckets = 0;
@@ -76,9 +75,8 @@ struct QuantizeBucketTable {
       return;
     }
     if (bits <= widest_code_bits) {
-      // Index 0 holds level_min (<= x_min), index approx_size-1 holds level_max (> x_max); interior indices cover [x_min, x_max].
+      // Index 0 holds level_min (< x_min), index approx_size-1 holds level_max (>= x_max); interior indices cover [x_min, x_max).
       approx_inv_step = static_cast<float>(approx_size - 2) / span;
-      approx_bias = 1.0f - x_min * approx_inv_step;
       approx_levels.resize(static_cast<size_t>(approx_size));
       approx_levels[0] = level_min;
       approx_levels[static_cast<size_t>(approx_size - 1)] = level_max;
@@ -194,9 +192,16 @@ inline void factor_invariant_1bit(const std::vector<TieredQTier>& tiers, const s
   }
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 inline void scale_grid_f32_scalar(const std::vector<TieredQTier>& tiers, const std::vector<std::vector<float>>& levels,
                                   const ScaleGridRowF32& row, float* dots, float* norms,
                                   const float* scales, size_t points) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const auto& books = *row.books;
   for (size_t p = 0; p < points; ++p) {
     const float scale = scales[p];
@@ -224,12 +229,14 @@ inline void scale_grid_f32_scalar(const std::vector<TieredQTier>& tiers, const s
           norm += row.sigma_sq[r] * (lv * lv);
         }
       } else if (bucket.valid && !bucket.approx_levels.empty()) {
-        const float inv = bucket.approx_inv_step, bias = bucket.approx_bias;
+        const float x_min = bucket.x_min, inv = bucket.approx_inv_step;
+        constexpr float max_offset = static_cast<float>(QuantizeBucketTable::approx_size - 2);
         const float* lut = bucket.approx_levels.data();
         for (size_t j = 0; j < tier.dimensions; ++j) {
           const size_t r = tier.start + j;
-          const int idx = std::clamp(static_cast<int>(row.z[r] * scale * inv + bias),
-                                     0, QuantizeBucketTable::approx_size - 1);
+          const float raw = (row.z[r] * scale - x_min) * inv;
+          const float t = raw >= -1.0f ? (raw <= max_offset ? raw : max_offset) : -1.0f;
+          const int idx = 1 + static_cast<int>(std::floor(t));
           const float lv = lut[idx];
           dot += row.v_sigma[r] * lv;
           norm += row.sigma_sq[r] * (lv * lv);
@@ -248,6 +255,9 @@ inline void scale_grid_f32_scalar(const std::vector<TieredQTier>& tiers, const s
     norms[p] = norm;
   }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 #ifdef TIEREDQ_ENCODING_X86
 __attribute__((target("avx2,fma"))) inline void scale_grid_tier2_avx2(
@@ -321,9 +331,16 @@ __attribute__((target("avx2,fma"))) inline void scale_grid_tier4_avx2(
   }
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 __attribute__((target("avx2,fma"))) inline void scale_grid_wide_avx2(
     const TieredQTier& tier, const std::vector<float>& levels, const ScaleGridRowF32& row,
     __m256 grid, __m256& dot, __m256& norm) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const auto& bucket = row.books->buckets[tier.bits];
   if (bucket.valid && tier.bits > widest_code_bits) {
     // Fine tiers (> 8 bits, 512+ levels) always coexist with narrower tiers (total budget <= 8*d), so interior
@@ -342,16 +359,18 @@ __attribute__((target("avx2,fma"))) inline void scale_grid_wide_avx2(
     return;
   }
   if (bucket.valid && !bucket.approx_levels.empty()) {
+    const __m256 v_xmin = _mm256_set1_ps(bucket.x_min);
     const __m256 v_inv = _mm256_set1_ps(bucket.approx_inv_step);
-    const __m256 v_bias = _mm256_set1_ps(bucket.approx_bias);
-    const __m256i v_zero = _mm256_setzero_si256();
-    const __m256i v_maxb = _mm256_set1_epi32(QuantizeBucketTable::approx_size - 1);
+    const __m256 v_lo = _mm256_set1_ps(-1.0f);
+    const __m256 v_hi = _mm256_set1_ps(static_cast<float>(QuantizeBucketTable::approx_size - 2));
+    const __m256i v_one = _mm256_set1_epi32(1);
     const float* lut = bucket.approx_levels.data();
     for (size_t j = 0; j < tier.dimensions; ++j) {
       const size_t r = tier.start + j;
       const __m256 val = _mm256_mul_ps(_mm256_set1_ps(row.z[r]), grid);
-      const __m256 scaled = _mm256_fmadd_ps(val, v_inv, v_bias);
-      const __m256i idx = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(scaled), v_zero), v_maxb);
+      const __m256 raw = _mm256_mul_ps(_mm256_sub_ps(val, v_xmin), v_inv);
+      const __m256 t = _mm256_min_ps(_mm256_max_ps(raw, v_lo), v_hi);
+      const __m256i idx = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_floor_ps(t)), v_one);
       const __m256 level = _mm256_i32gather_ps(lut, idx, 4);
       dot = _mm256_fmadd_ps(level, _mm256_set1_ps(row.v_sigma[r]), dot);
       norm = _mm256_fmadd_ps(_mm256_mul_ps(level, level), _mm256_set1_ps(row.sigma_sq[r]), norm);
@@ -373,6 +392,9 @@ __attribute__((target("avx2,fma"))) inline void scale_grid_wide_avx2(
     norm = _mm256_fmadd_ps(_mm256_mul_ps(level, level), _mm256_set1_ps(row.sigma_sq[r]), norm);
   }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 __attribute__((target("avx2,fma"))) inline void scale_grid_f32_avx2(
     const std::vector<TieredQTier>& tiers, const std::vector<std::vector<float>>& levels,
@@ -485,9 +507,16 @@ __attribute__((target("avx512f"))) inline void scale_grid_tier4_avx512(
   }
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 __attribute__((target("avx512f"))) inline void scale_grid_wide_avx512_f32(
     const TieredQTier& tier, const std::vector<float>& levels, const ScaleGridRowF32& row,
     __m512 grid, __m512& dot, __m512& norm) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const auto& bucket = row.books->buckets[tier.bits];
   if (bucket.valid && tier.bits > widest_code_bits) {
     const __m512 v_lmin = _mm512_set1_ps(bucket.level_min);
@@ -502,16 +531,19 @@ __attribute__((target("avx512f"))) inline void scale_grid_wide_avx512_f32(
     return;
   }
   if (bucket.valid && !bucket.approx_levels.empty()) {
+    const __m512 v_xmin = _mm512_set1_ps(bucket.x_min);
     const __m512 v_inv = _mm512_set1_ps(bucket.approx_inv_step);
-    const __m512 v_bias = _mm512_set1_ps(bucket.approx_bias);
-    const __m512i v_zero = _mm512_setzero_si512();
-    const __m512i v_maxb = _mm512_set1_epi32(QuantizeBucketTable::approx_size - 1);
+    const __m512 v_lo = _mm512_set1_ps(-1.0f);
+    const __m512 v_hi = _mm512_set1_ps(static_cast<float>(QuantizeBucketTable::approx_size - 2));
+    const __m512i v_one = _mm512_set1_epi32(1);
     const float* lut = bucket.approx_levels.data();
     for (size_t j = 0; j < tier.dimensions; ++j) {
       const size_t r = tier.start + j;
       const __m512 val = _mm512_mul_ps(_mm512_set1_ps(row.z[r]), grid);
-      const __m512 scaled = _mm512_fmadd_ps(val, v_inv, v_bias);
-      const __m512i idx = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvttps_epi32(scaled), v_zero), v_maxb);
+      const __m512 raw = _mm512_mul_ps(_mm512_sub_ps(val, v_xmin), v_inv);
+      const __m512 t = _mm512_min_ps(_mm512_max_ps(raw, v_lo), v_hi);
+      const __m512i idx = _mm512_add_epi32(
+          _mm512_cvttps_epi32(_mm512_roundscale_ps(t, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC)), v_one);
       const __m512 level = _mm512_i32gather_ps(idx, lut, 4);
       dot = _mm512_fmadd_ps(level, _mm512_set1_ps(row.v_sigma[r]), dot);
       norm = _mm512_fmadd_ps(_mm512_mul_ps(level, level), _mm512_set1_ps(row.sigma_sq[r]), norm);
@@ -533,6 +565,9 @@ __attribute__((target("avx512f"))) inline void scale_grid_wide_avx512_f32(
     norm = _mm512_fmadd_ps(_mm512_mul_ps(level, level), _mm512_set1_ps(row.sigma_sq[r]), norm);
   }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 __attribute__((target("avx512f"))) inline void scale_grid_f32_avx512(
     const std::vector<TieredQTier>& tiers, const std::vector<std::vector<float>>& levels,

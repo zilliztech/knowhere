@@ -13,6 +13,7 @@
 #include "index/ivf/tieredq/index_ivf_tieredq.h"
 
 #include <faiss/impl/FaissAssert.h>
+#include <faiss/impl/mapped_io.h>
 #include <faiss/invlists/DirectMap.h>
 
 #include <algorithm>
@@ -65,6 +66,15 @@ TieredQInvertedLists::TieredQInvertedLists(size_t nlist_in, std::shared_ptr<cons
     }
 }
 
+TieredQInvertedLists::~TieredQInvertedLists() = default;
+
+void
+TieredQInvertedLists::attach_mmap(std::shared_ptr<faiss::MmappedFileMappingOwner> owner, bool wide_ids) {
+    FAISS_THROW_IF_NOT_MSG(owner != nullptr, "mmap owner must not be null");
+    mmap_owner_ = std::move(owner);
+    wide_ids_ = wide_ids;
+}
+
 std::vector<uint8_t>
 TieredQInvertedLists::manifolds() const {
     std::vector<uint8_t> out;
@@ -77,17 +87,23 @@ TieredQInvertedLists::manifolds() const {
 
 size_t
 TieredQInvertedLists::list_size(size_t list_no) const {
+    if (is_mmap()) {
+        return lists[list_no].mmap_count;
+    }
     return wide_ids_ ? lists[list_no].wide_ids.size() : lists[list_no].narrow_ids.size();
 }
 
 const idx_t*
 TieredQInvertedLists::get_ids(size_t list_no) const {
-    const auto& list = lists[list_no];
     if (wide_ids_) {
-        return list.wide_ids.data();
+        return wide_ids_data(list_no);
     }
-    auto* ids = new idx_t[list.narrow_ids.size()];
-    std::copy(list.narrow_ids.begin(), list.narrow_ids.end(), ids);
+    const size_t count = list_size(list_no);
+    auto* ids = new idx_t[count];
+    if (count > 0) {
+        const uint32_t* src = narrow_ids_data(list_no);
+        std::copy(src, src + count, ids);
+    }
     return ids;
 }
 
@@ -101,11 +117,12 @@ TieredQInvertedLists::release_ids(size_t, const idx_t* ids) const {
 idx_t
 TieredQInvertedLists::get_single_id(size_t list_no, size_t offset) const {
     FAISS_THROW_IF_NOT(offset < list_size(list_no));
-    return wide_ids_ ? lists[list_no].wide_ids[offset] : idx_t(lists[list_no].narrow_ids[offset]);
+    return wide_ids_ ? wide_ids_data(list_no)[offset] : idx_t(narrow_ids_data(list_no)[offset]);
 }
 
 void
 TieredQInvertedLists::admit_ids(const idx_t* ids, size_t n) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     const auto fits_narrow = [](idx_t id) { return id >= 0 && id <= idx_t(UINT32_MAX); };
     if (wide_ids_ || std::all_of(ids, ids + n, fits_narrow)) {
         return;
@@ -115,6 +132,7 @@ TieredQInvertedLists::admit_ids(const idx_t* ids, size_t n) {
 
 void
 TieredQInvertedLists::use_wide_ids() {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     if (wide_ids_) {
         return;
     }
@@ -127,12 +145,21 @@ TieredQInvertedLists::use_wide_ids() {
 
 std::vector<idx_t>
 TieredQInvertedLists::ids(size_t list_no) const {
-    const auto& list = lists[list_no];
-    return wide_ids_ ? list.wide_ids : std::vector<idx_t>(list.narrow_ids.begin(), list.narrow_ids.end());
+    const size_t count = list_size(list_no);
+    if (count == 0) {
+        return {};
+    }
+    if (wide_ids_) {
+        const idx_t* src = wide_ids_data(list_no);
+        return std::vector<idx_t>(src, src + count);
+    }
+    const uint32_t* src = narrow_ids_data(list_no);
+    return std::vector<idx_t>(src, src + count);
 }
 
 void
 TieredQInvertedLists::append_ids(size_t list_no, const idx_t* ids, size_t n) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     auto& list = lists[list_no];
     if (wide_ids_) {
         list.wide_ids.insert(list.wide_ids.end(), ids, ids + n);
@@ -145,6 +172,7 @@ TieredQInvertedLists::append_ids(size_t list_no, const idx_t* ids, size_t n) {
 
 void
 TieredQInvertedLists::set_ids(size_t list_no, size_t offset, const idx_t* ids, size_t n) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     auto& list = lists[list_no];
     if (wide_ids_) {
         std::copy_n(ids, n, list.wide_ids.begin() + offset);
@@ -157,6 +185,7 @@ TieredQInvertedLists::set_ids(size_t list_no, size_t offset, const idx_t* ids, s
 
 void
 TieredQInvertedLists::reserve_ids(size_t list_no, size_t n) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     if (wide_ids_) {
         lists[list_no].wide_ids.reserve(n);
     } else {
@@ -175,7 +204,7 @@ TieredQInvertedLists::get_single_code(size_t list_no, size_t offset) const {
 
 void
 TieredQInvertedLists::release_codes(size_t list_no, const uint8_t* codes) const {
-    if (codes != lists[list_no].block.data()) {
+    if (codes != block_data(list_no)) {
         delete[] codes;
     }
 }
@@ -195,6 +224,7 @@ TieredQInvertedLists::rows(size_t list_no) const {
 
 void
 TieredQInvertedLists::write_row(size_t list_no, size_t slot, const uint8_t* row) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     auto& list = lists[list_no];
     blocks->write_row(list.manifold, list.block.data(), list.fine.data(), list.capacity, slot, row);
 }
@@ -202,11 +232,12 @@ TieredQInvertedLists::write_row(size_t list_no, size_t slot, const uint8_t* row)
 void
 TieredQInvertedLists::read_rows(size_t list_no, const uint32_t* slots, size_t count, uint8_t* rows) const {
     const auto& list = lists[list_no];
-    blocks->read_rows(list.manifold, list.block.data(), list.fine.data(), list.capacity, slots, count, rows);
+    blocks->read_rows(list.manifold, block_data(list_no), fine_data(list_no), list.capacity, slots, count, rows);
 }
 
 void
 TieredQInvertedLists::set_capacity(size_t list_no, size_t rows_wanted) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     auto& list = lists[list_no];
     const size_t capacity = round_up(rows_wanted, capacity_granularity);
     const size_t size = list_size(list_no);
@@ -234,6 +265,7 @@ TieredQInvertedLists::set_capacity(size_t list_no, size_t rows_wanted) {
 // already stored, so admitting them never switches the width there.
 size_t
 TieredQInvertedLists::add_entries(size_t list_no, size_t n_entry, const idx_t* ids, const uint8_t* codes) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     admit_ids(ids, n_entry);
     auto& list = lists[list_no];
     const size_t offset = list_size(list_no);
@@ -250,6 +282,7 @@ TieredQInvertedLists::add_entries(size_t list_no, size_t n_entry, const idx_t* i
 void
 TieredQInvertedLists::update_entries(size_t list_no, size_t offset, size_t n_entry, const idx_t* ids,
                                      const uint8_t* codes) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     FAISS_THROW_IF_NOT(offset + n_entry <= list_size(list_no));
     admit_ids(ids, n_entry);
     set_ids(list_no, offset, ids, n_entry);
@@ -261,6 +294,7 @@ TieredQInvertedLists::update_entries(size_t list_no, size_t offset, size_t n_ent
 // Slots past the new size keep stale rows, which scans of the first list_size() slots skip.
 void
 TieredQInvertedLists::resize(size_t list_no, size_t new_size) {
+    FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
     auto& list = lists[list_no];
     if (new_size > list.capacity) {
         set_capacity(list_no, new_size);
@@ -278,6 +312,13 @@ TieredQInvertedLists::resize(size_t list_no, size_t new_size) {
 size_t
 TieredQInvertedLists::allocated_bytes() const {
     size_t bytes = 0;
+    if (is_mmap()) {
+        for (const auto& list : lists) {
+            bytes += list.mmap_block_nbytes + list.mmap_count * blocks->fine_bytes(list.manifold) +
+                     list.mmap_count * (wide_ids_ ? sizeof(idx_t) : sizeof(uint32_t));
+        }
+        return bytes;
+    }
     for (const auto& list : lists) {
         bytes += list.block.nbytes() + list.fine.capacity() + list.narrow_ids.capacity() * sizeof(uint32_t) +
                  list.wide_ids.capacity() * sizeof(idx_t);

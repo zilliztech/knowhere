@@ -53,9 +53,16 @@ inline void scale_grid_small_neon(const TieredQTier& tier, const ScaleGridRowF32
   }
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 inline void scale_grid_f32_neon(
     const std::vector<TieredQTier>& tiers, const std::vector<std::vector<float>>& levels,
     const ScaleGridRowF32& row, float* dots, float* norms, const float* scales, size_t points) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   constexpr size_t lanes = 4;
   for (size_t p = 0; p < points; p += lanes) {
     const float32x4_t grid = vld1q_f32(scales + p);
@@ -87,15 +94,20 @@ inline void scale_grid_f32_neon(
         continue;
       }
       if (bucket.valid && !bucket.approx_levels.empty()) {
+        const float32x4_t v_xmin = vdupq_n_f32(bucket.x_min);
+        const float32x4_t v_lo = vdupq_n_f32(-1.0f);
+        const float32x4_t v_hi = vdupq_n_f32(static_cast<float>(QuantizeBucketTable::approx_size - 2));
+        const int32x4_t v_one = vdupq_n_s32(1);
         for (size_t j = 0; j < tier.dimensions; ++j) {
           const size_t r = tier.start + j;
           const float32x4_t value = vmulq_f32(vdupq_n_f32(row.z[r]), grid);
-          const float32x4_t scaled = vaddq_f32(vmulq_n_f32(value, bucket.approx_inv_step), vdupq_n_f32(bucket.approx_bias));
+          const float32x4_t raw = vmulq_n_f32(vsubq_f32(value, v_xmin), bucket.approx_inv_step);
+          const float32x4_t t = vminnmq_f32(vmaxnmq_f32(raw, v_lo), v_hi);
           alignas(16) int32_t indices[4];
           alignas(16) float selected[4];
-          vst1q_s32(indices, vcvtq_s32_f32(scaled));
+          vst1q_s32(indices, vaddq_s32(vcvtmq_s32_f32(t), v_one));
           for (size_t lane = 0; lane < 4; ++lane)
-            selected[lane] = bucket.approx_levels[size_t(std::clamp(indices[lane], 0, QuantizeBucketTable::approx_size - 1))];
+            selected[lane] = bucket.approx_levels[static_cast<size_t>(indices[lane])];
           const float32x4_t level = vld1q_f32(selected);
           dot = vfmaq_f32(dot, level, vdupq_n_f32(row.v_sigma[r]));
           norm = vfmaq_f32(norm, vmulq_f32(level, level), vdupq_n_f32(row.sigma_sq[r]));
@@ -138,3 +150,6 @@ inline void scale_grid_f32_neon(
     vst1q_f32(norms + p, norm);
   }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

@@ -169,6 +169,7 @@ static std::set<std::string> legal_support_mmap_knowhere_index = {
     IndexEnum::INDEX_FAISS_IVFSQ_CC,
     IndexEnum::INDEX_FAISS_IVFRABITQ,
     IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN,
+    IndexEnum::INDEX_FAISS_IVFTIEREDQ,
 
     // hnsw
     IndexEnum::INDEX_HNSW,

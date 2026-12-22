@@ -20,6 +20,7 @@
 // rescored.
 #pragma once
 
+#include <faiss/cppcontrib/knowhere/IndexIVF.h>
 #include <faiss/impl/FaissAssert.h>
 #include <faiss/impl/IDSelector.h>
 #include <faiss/impl/ResultHandler.h>
@@ -34,12 +35,12 @@
 
 namespace knowhere::ivf_tieredq {
 
-class ListScanner final : public faiss::InvertedListScanner {
+class ListScanner final : public faiss::cppcontrib::knowhere::InvertedListScanner {
  public:
     // candidates: the fine-tier rescoring depth; 0 rescores every row.
     ListScanner(const IndexIVFTieredQ& index, std::shared_ptr<ScannerPool> pool, bool store_pairs_in,
                 const faiss::IDSelector* sel_in, size_t candidates)
-        : InvertedListScanner(store_pairs_in, sel_in),
+        : faiss::cppcontrib::knowhere::InvertedListScanner(store_pairs_in, sel_in),
           pool_(std::move(pool)),
           blocks_(pool_->blocks()),
           lists_(index.lists()),
@@ -133,6 +134,35 @@ class ListScanner final : public faiss::InvertedListScanner {
         return add_results(ids, handler);
     }
 
+    // Streams every unfiltered row's (id, distance) to `out` for knowhere's AnnIterator.
+    void
+    scan_codes_and_return(size_t list_size, const uint8_t* codes, const idx_t* ids,
+                          std::vector<::knowhere::DistId>& out) const override {
+        if (list_size == 0) {
+            return;
+        }
+        const auto& blocks = blocks_.blocks(manifold_);
+        const size_t capacity = lists_.capacity(size_t(list_no));
+        scores_.resize(list_size);
+        scanners_[manifold_]->score(codes, capacity, list_size, scores_.data());
+        slots_.clear();
+        if (blocks.fine_bytes() == 0) {
+            to_metric(blocks.model(), scores_.data(), list_size);
+            for (size_t j = 0; j < list_size; ++j) {
+                if (!sel || sel->is_member(ids[j])) {
+                    out.emplace_back(ids[j], scores_[j]);
+                }
+            }
+            return;
+        }
+        blocks.model().map_scores(query_.data(), scores_.data(), list_size);
+        select_fine_candidates(list_size, ids);
+        rescore(blocks, codes, capacity);
+        for (const uint32_t j : slots_) {
+            out.emplace_back(ids[j], scores_[j]);
+        }
+    }
+
  private:
     // TieredQ's metric scores of codec (negative squared distances for L2), negated into Faiss distances for L2.
     void
@@ -179,7 +209,7 @@ class ListScanner final : public faiss::InvertedListScanner {
         }
         const size_t stride = blocks.codec().bytes_per_vector();
         const size_t fine_bytes = blocks.fine_bytes();
-        const uint8_t* fine = lists_.lists[size_t(list_no)].fine.data();
+        const uint8_t* fine = lists_.fine_data(size_t(list_no));
         rows_.resize(count * stride + tq::TieredQFastBlocks::fine_read_slack);
         blocks.rows(codes, capacity, slots_.data(), count, rows_.data());
         row_of_.resize(count);
