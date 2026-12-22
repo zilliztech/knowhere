@@ -497,7 +497,7 @@ TEST_CASE("Deserialization forwards OpContext through index wrappers", "[load_co
     REQUIRE(index.Serialize(binary) == Status::success);
     Json config = {{meta::DIM, 4}, {meta::METRIC_TYPE, metric::L2}};
     milvus::OpContext context;
-    context.runtime_load_priority = 1;
+    context.runtime_load_priority = milvus::LoadSchedulingPriority::Low;
     REQUIRE(index.Deserialize(binary, config, {}, &context) == Status::success);
     REQUIRE(node->load_context == &context);
     REQUIRE(index.Deserialize(binary, config) == Status::success);
