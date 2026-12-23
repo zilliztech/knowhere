@@ -28,6 +28,8 @@ class IvfConfig : public BaseConfig {
     CFG_INT nprobe;
     CFG_BOOL use_elkan;
     CFG_BOOL use_super_kmeans;
+    CFG_INT kmeans_n_iters;
+    CFG_STRING kmeans_algo;
     CFG_BOOL ensure_topk_full;  // internal config, used for temp index
     CFG_INT max_empty_result_buckets;
     KNOWHERE_DECLARE_CONFIG(IvfConfig) {
@@ -64,6 +66,15 @@ class IvfConfig : public BaseConfig {
                 "lists")
             .for_range_search()
             .set_range(0, 65536);
+        KNOWHERE_CONFIG_DECLARE_FIELD(kmeans_n_iters)
+            .description("coarse quantizer iterations for kmeans and superkmeans, or full passes for emeans")
+            .allow_empty_without_default()
+            .for_train()
+            .set_range(1, std::numeric_limits<int>::max());
+        KNOWHERE_CONFIG_DECLARE_FIELD(kmeans_algo)
+            .description("CPU IVF coarse quantizer algorithm: kmeans, superkmeans, or emeans")
+            .allow_empty_without_default()
+            .for_train();
     }
 };
 
