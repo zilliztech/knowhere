@@ -56,6 +56,11 @@ TEST_CASE("BitsetView test filters ids outside the visible bitset", "[bitset]") 
     REQUIRE(bitset.test(4));
     REQUIRE(bitset.test(6));
     REQUIRE(bitset.test(-1));
+
+    bitset.set_vector_count(7);
+    REQUIRE(bitset.next_valid_index(3) == 3);
+    REQUIRE(bitset.next_valid_index(4) == bitset.size());
+    REQUIRE(bitset.previous_valid_index(7).value() == 3);
 }
 
 TEST_CASE("BitsetView test filters mapped ids outside out id view", "[bitset][id_map]") {
@@ -112,6 +117,9 @@ TEST_CASE("BitsetView helpers respect mapped out ids", "[bitset][id_map]") {
     REQUIRE(bitset.previous_valid_index(3).value() == 2);
     REQUIRE(bitset.previous_valid_index(4).value() == 3);
     REQUIRE(bitset.get_first_valid_index() == 2);
+    REQUIRE(bitset.next_valid_index(1) == 2);
+    REQUIRE(bitset.next_valid_index(3) == 3);
+    REQUIRE(bitset.next_valid_index(4) == bitset.size());
     REQUIRE(bitset.filter_ratio() == Catch::Approx(0.5F));
 }
 
@@ -133,6 +141,9 @@ TEST_CASE("BitsetView helpers respect append mapped out ids", "[bitset][id_map]"
     REQUIRE(bitset.previous_valid_index(3).value() == 2);
     REQUIRE(bitset.previous_valid_index(4).value() == 3);
     REQUIRE(bitset.get_first_valid_index() == 2);
+    REQUIRE(bitset.next_valid_index(1) == 2);
+    REQUIRE(bitset.next_valid_index(3) == 3);
+    REQUIRE(bitset.next_valid_index(4) == bitset.size());
     REQUIRE(bitset.filter_ratio() == Catch::Approx(0.5F));
 }
 
@@ -153,6 +164,8 @@ TEST_CASE("BitsetView helpers respect mapped out id windows", "[bitset][id_map]"
     REQUIRE_FALSE(bitset.range_all_filtered(0, 2));
     REQUIRE(bitset.previous_valid_index(2).value() == 1);
     REQUIRE(bitset.get_first_valid_index() == 1);
+    REQUIRE(bitset.next_valid_index(1) == 1);
+    REQUIRE(bitset.next_valid_index(2) == bitset.size());
 }
 
 TEST_CASE("BitsetView helpers respect contiguous id windows", "[bitset]") {
@@ -168,6 +181,43 @@ TEST_CASE("BitsetView helpers respect contiguous id windows", "[bitset]") {
     REQUIRE_FALSE(bitset.range_all_filtered(0, 2));
     REQUIRE(bitset.previous_valid_index(2).value() == 1);
     REQUIRE(bitset.get_first_valid_index() == 1);
+}
+
+TEST_CASE("BitsetView scans both directions across word and block boundaries", "[bitset]") {
+    constexpr size_t n = 2203;
+    for (size_t offset : {0, 3, 63, 64}) {
+        CAPTURE(offset);
+        // Use an unaligned buffer with unfiltered bits just outside the visible window.
+        std::vector<uint8_t> storage(1 + (offset + n + 1 + 7) / 8, 0xff);
+        auto* bits = storage.data() + 1;
+        auto unfilter = [&](size_t i) { bits[i / 8] &= ~(1U << (i % 8)); };
+        if (offset > 0) {
+            unfilter(offset - 1);
+        }
+        unfilter(offset + n);
+        knowhere::BitsetView bitset(bits, offset + n + 1);
+        bitset.set_id_offset(offset);
+        bitset.set_vector_count(n);
+        REQUIRE(bitset.get_first_valid_index() == n);
+        REQUIRE_FALSE(bitset.previous_valid_index(n).has_value());
+
+        const std::vector<size_t> valid{63, 64, 511, 512, 513, 1092, 2199};
+        for (auto id : valid) {
+            unfilter(offset + id);
+        }
+        REQUIRE(bitset.get_first_valid_index() == valid.front());
+        for (size_t i = 0; i <= n; ++i) {
+            CAPTURE(i);
+            auto it = std::lower_bound(valid.begin(), valid.end(), i);
+            REQUIRE(bitset.next_valid_index(i) == (it == valid.end() ? n : *it));
+            const auto prev = bitset.previous_valid_index(i);
+            REQUIRE(prev.has_value() == (it != valid.begin()));
+            if (prev) {
+                REQUIRE(*prev == *(it - 1));
+            }
+        }
+        REQUIRE(bitset.next_valid_index(n + 1) == n);
+    }
 }
 
 TEST_CASE("BitsetView counts filtered bits across bytes", "[bitset][count]") {

@@ -10,6 +10,7 @@
 #include "index/sparse/inverted_index_build.h"
 #include "index/sparse/inverted_index_format.h"
 #include "index/sparse/parallel_build.h"
+#include "index/sparse/posting_list_seek.h"
 #include "index/sparse/scorer.h"
 #include "knowhere/log.h"
 #include "knowhere/sparse_utils.h"
@@ -70,8 +71,7 @@ class FlattenInvertedIndexCursor {
 
     void
     next_geq_unfiltered(table_t vec_id) {
-        const auto begin = plist_ids_.begin() + std::min(pos_, plist_size_);
-        pos_ = static_cast<size_t>(std::lower_bound(begin, plist_ids_.end(), vec_id) - plist_ids_.begin());
+        pos_ = SeekUnfilteredPosting(plist_ids_, pos_, vec_id);
         update_cur_vec_id();
     }
 

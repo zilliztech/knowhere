@@ -88,12 +88,8 @@ template <typename IndexType>
 typename IndexType::posting_list_iterator
 GetFilteredPostingListCursor(const IndexType& index, uint32_t dim_id, const BitsetView& bitset,
                              const FilterBounds& bounds) {
-    if (!bitset.empty()) {
-        if constexpr (requires {
-                          index.get_dim_plist_cursor(dim_id, bitset, bounds.lower_bound, bounds.upper_bound);
-                      }) {
-            return index.get_dim_plist_cursor(dim_id, bitset, bounds.lower_bound, bounds.upper_bound);
-        }
+    if constexpr (requires { index.get_dim_plist_cursor(dim_id, bitset, bounds.lower_bound, bounds.upper_bound); }) {
+        return index.get_dim_plist_cursor(dim_id, bitset, bounds.lower_bound, bounds.upper_bound);
     }
     return index.get_dim_plist_cursor(dim_id, bitset);
 }

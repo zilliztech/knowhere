@@ -336,27 +336,46 @@ class BitsetView {
         const size_t low_word = low_bit >> 6;
         size_t word_index = (hi_bit - 1) >> 6;
         uint64_t valid = ~load_word(word_index) & lower_bits_mask(((hi_bit - 1) & 63) + 1);
-        while (true) {
-            if (word_index == low_word) {
-                valid &= ~lower_bits_mask(low_bit & 63);
-            }
-            if (valid != 0) {
-                return (word_index << 6) + 63 - __builtin_clzll(valid) - offset;
-            }
-            if (word_index == low_word) {
-                return std::nullopt;
-            }
+        // Check nearby words before reading a whole block. Only the initial word
+        // can extend past the end of the backing buffer.
+        for (size_t i = 0; i < 2 && valid == 0 && word_index > low_word; ++i) {
             --word_index;
-            valid = ~load_word(word_index);
+            valid = ~load_u64_unaligned_(bits_ + (word_index << 3));
         }
+        if (valid == 0 && word_index > low_word) {
+            // Leave the potentially partial low word for the offset mask below.
+            while (word_index - low_word > kScanWords && all_words_filtered(word_index - kScanWords)) {
+                word_index -= kScanWords;
+            }
+            do {
+                --word_index;
+                valid = ~load_u64_unaligned_(bits_ + (word_index << 3));
+            } while (valid == 0 && word_index > low_word);
+        }
+        if (word_index == low_word) {
+            valid &= ~lower_bits_mask(low_bit & 63);
+        }
+        if (valid == 0) {
+            return std::nullopt;
+        }
+        return (word_index << 6) + 63 - __builtin_clzll(valid) - offset;
     }
 
     // Return the first unfiltered backend id.
     size_t
     get_first_valid_index() const {
+        return next_valid_index(0);
+    }
+
+    // Return the first unfiltered backend ID >= from, or size() if none remains.
+    size_t
+    next_valid_index(size_t from) const {
         assert(is_bitmap());
+        if (from >= size()) {
+            return size();
+        }
         if (has_out_ids()) {
-            for (size_t i = 0; i < size(); i++) {
+            for (size_t i = from; i < size(); ++i) {
                 if (!test(i)) {
                     return i;
                 }
@@ -364,28 +383,32 @@ class BitsetView {
             return size();
         }
 
-        const size_t bit_begin = std::min(id_offset_, num_bits_);
-        const size_t bit_count = std::min(size(), num_bits_ - bit_begin);
-        if (bit_count == 0) {
+        const size_t offset = std::min(id_offset_, num_bits_);
+        const size_t count = std::min(size(), num_bits_ - offset);
+        if (from >= count) {
             return size();
         }
 
-        const size_t bit_end = bit_begin + bit_count;
-        const size_t last_word = (bit_end - 1) >> 6;
-        for (size_t word_index = bit_begin >> 6; word_index <= last_word; ++word_index) {
-            uint64_t value = ~load_word(word_index);
-            if (word_index == (bit_begin >> 6)) {
-                value &= ~lower_bits_mask(bit_begin & 63);
+        const size_t begin = offset + from;
+        const size_t end = offset + count;
+        const size_t last = (end - 1) >> 6;
+        size_t word = begin >> 6;
+        uint64_t valid = ~load_word(word) & ~lower_bits_mask(begin & 63);
+        if (valid == 0 && word < last) {
+            ++word;
+            // Leave the potentially partial last word to load_word.
+            while (last - word >= kScanWords && all_words_filtered(word)) {
+                word += kScanWords;
             }
-            if (word_index == last_word) {
-                value &= lower_bits_mask(((bit_end - 1) & 63) + 1);
+            while (word < last && load_u64_unaligned_(bits_ + (word << 3)) == ~uint64_t{0}) {
+                ++word;
             }
-            if (value != 0) {
-                return (word_index << 6) + __builtin_ctzll(value) - id_offset_;
-            }
+            valid = ~load_word(word);
         }
-
-        return size();
+        if (word == last) {
+            valid &= lower_bits_mask(((end - 1) & 63) + 1);
+        }
+        return valid == 0 ? size() : (word << 6) + __builtin_ctzll(valid) - offset;
     }
 
     std::string
@@ -498,6 +521,18 @@ class BitsetView {
         uint64_t value = 0;
         std::memcpy(&value, data, sizeof(value));
         return value;
+    }
+
+    static constexpr size_t kScanWords = 8;
+
+    // Only scan complete words inside the view. A zero bit is an unfiltered row.
+    bool
+    all_words_filtered(size_t first_word) const {
+        uint64_t all = ~uint64_t{0};
+        for (size_t i = 0; i < kScanWords; ++i) {
+            all &= load_u64_unaligned_(bits_ + ((first_word + i) << 3));
+        }
+        return all == ~uint64_t{0};
     }
 
     uint64_t

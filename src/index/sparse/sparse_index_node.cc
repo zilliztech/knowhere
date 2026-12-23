@@ -418,6 +418,25 @@ class SparseInvertedIndexNode : public IndexNode {
             search_params.sindi_request_validated = true;
         }
         search_params.sindi_use_h2 = has_h2 && index_->has_matching_h2_bounds(search_params.scorer_config);
+
+        // Count once per batch under the growing index's read lock. Preparing the count
+        // on the node would also truncate masks captured by lazy iterators before an append.
+        auto search_bitset = bitset;
+        if (bitset.num_bits() != 0) {
+            const auto rows = index_->nr_rows();
+            search_bitset.set_vector_count(rows);
+            const bool count_matches = bitset.has_known_count() && bitset.size() == rows && bitset.id_offset() == 0 &&
+                                       bitset.num_bits() == rows;
+            using sparse::inverted::InvertedIndexAlgo;
+            const auto algo = search_params.algo;
+            if (!count_matches &&
+                (algo == InvertedIndexAlgo::DAAT_MAXSCORE || algo == InvertedIndexAlgo::BLOCK_MAX_MAXSCORE ||
+                 algo == InvertedIndexAlgo::DAAT_WAND || algo == InvertedIndexAlgo::BLOCK_MAX_WAND) &&
+                sparse::inverted::CanUseSharedFilter(search_bitset, search_params.shared_filter_threshold)) {
+                CountUnmappedBitset(search_bitset, 0, rows);
+            }
+        }
+
         auto k = cfg.k.value();
         auto p_id = std::make_unique<sparse::label_t[]>(nq * k);
         auto p_dist = std::make_unique<float[]>(nq * k);
@@ -429,7 +448,7 @@ class SparseInvertedIndexNode : public IndexNode {
                 // Checked once per query, as the other indexes do, so that a
                 // cancelled request skips the queries that have not started.
                 knowhere::checkCancellation(op_context);
-                index_->search(queries[idx], k, p_dist + idx * k, p_id + idx * k, bitset, search_params);
+                index_->search(queries[idx], k, p_dist + idx * k, p_id + idx * k, search_bitset, search_params);
             }));
         }
         WaitAllSuccess(futs);
@@ -1123,23 +1142,13 @@ class SparseInvertedIndexNode : public IndexNode {
     PrepareSearchParams(const SparseInvertedIndexConfig& config) const {
         sparse::inverted::InvertedIndexSearchParams search_params = {
             .bulk_query_nnz_threshold = static_cast<size_t>(config.bulk_query_nnz_threshold.value()),
+            .shared_filter_threshold =
+                config.shared_filter_threshold.value_or(sparse::inverted::kDefaultSharedFilterThreshold),
             .approx =
                 {
                     .drop_ratio_search = config.drop_ratio_search.value_or(0.0f),
                     .dim_max_score_ratio = config.dim_max_score_ratio.value_or(1.05f),
                 },
-        };
-
-        auto algo_need_max_scores_per_dim = [&]() {
-            return search_params.algo == sparse::inverted::InvertedIndexAlgo::DAAT_WAND ||
-                   search_params.algo == sparse::inverted::InvertedIndexAlgo::DAAT_MAXSCORE ||
-                   search_params.algo == sparse::inverted::InvertedIndexAlgo::BLOCK_MAX_MAXSCORE ||
-                   search_params.algo == sparse::inverted::InvertedIndexAlgo::BLOCK_MAX_WAND;
-        };
-
-        auto algo_need_block_max_data = [&]() {
-            return search_params.algo == sparse::inverted::InvertedIndexAlgo::BLOCK_MAX_MAXSCORE ||
-                   search_params.algo == sparse::inverted::InvertedIndexAlgo::BLOCK_MAX_WAND;
         };
 
         // prepare and check search algo
@@ -1171,11 +1180,17 @@ class SparseInvertedIndexNode : public IndexNode {
             return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
                 Status::invalid_args, "SINDI index can only use SINDI search algorithm");
         }
-        if (index_->has_max_scores_per_dim() == false && algo_need_max_scores_per_dim()) {
+        using sparse::inverted::InvertedIndexAlgo;
+        const auto algo = search_params.algo;
+        const bool need_block_max =
+            algo == InvertedIndexAlgo::BLOCK_MAX_MAXSCORE || algo == InvertedIndexAlgo::BLOCK_MAX_WAND;
+        const bool need_max_scores =
+            need_block_max || algo == InvertedIndexAlgo::DAAT_MAXSCORE || algo == InvertedIndexAlgo::DAAT_WAND;
+        if (need_max_scores && !index_->has_max_scores_per_dim()) {
             return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
                 Status::invalid_value_in_json, "search algorithm requires max_score_per_dim");
         }
-        if (index_->has_block_max_scores() == false && algo_need_block_max_data()) {
+        if (need_block_max && !index_->has_block_max_scores()) {
             return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
                 Status::invalid_value_in_json, "search algorithm requires block_max_data");
         }
@@ -1212,10 +1227,7 @@ class SparseInvertedIndexNode : public IndexNode {
                 }
             }
 
-            if (search_params.algo == sparse::inverted::InvertedIndexAlgo::DAAT_WAND ||
-                search_params.algo == sparse::inverted::InvertedIndexAlgo::DAAT_MAXSCORE ||
-                search_params.algo == sparse::inverted::InvertedIndexAlgo::BLOCK_MAX_WAND ||
-                search_params.algo == sparse::inverted::InvertedIndexAlgo::BLOCK_MAX_MAXSCORE) {
+            if (need_max_scores) {
                 if (search_params.scorer_config.scorer_params.bm25.k1 !=
                         index_->get_scorer_config().scorer_params.bm25.k1 ||
                     search_params.scorer_config.scorer_params.bm25.b !=

@@ -55,7 +55,7 @@ class TaatNaiveSearcher : public RankedSearcher {
           filter_bounds_(GetFilterBounds(bitset, max_vec_id)),
           cursors_(make_cursors(index, query, search_scorer, bitset, filter_bounds_)),
           max_vec_id_(filter_bounds_.upper_bound),
-          filter_mode_(GetPostingFilterMode(bitset, max_vec_id_)) {
+          filter_mode_(GetPostingFilterMode(bitset, max_vec_id)) {
     }
 
     void
