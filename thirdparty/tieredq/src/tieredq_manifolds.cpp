@@ -1,10 +1,12 @@
 // Multi-manifold TieredQ VQ codec and multi-manifold TieredQIVFIndex build/search/serialization.
-// Partitions vectors into M local manifolds (automatic via RAM amortization + spectral rate-distortion gates,
-// or explicit M in [2, 16]) with K_local = min(64, 256 / M) so (m, local_cid) packs into the existing 1-byte
-// centroid slot with zero extra metadata bytes per vector.
+// Partitions vectors into M local manifolds (automatic via held-out rate-distortion inversion against exact
+// serving RAM overhead, or explicit M in [2, 16]) with K_local = min(config.num_centroids, 256 / M) so
+// (m, local_cid) packs into the existing 1-byte centroid slot with zero extra metadata bytes per vector.
 #include "tieredq/tieredq.h"
 #include "ivf_graph_state.h"
+#include "tieredq_basis_panels.h"
 #include "tieredq_blas_threads.h"
+#include "tieredq_decode.h"
 #include "tieredq_fast_fine.h"
 #include "tieredq_fast_scan.h"
 #include "tieredq_heap.h"
@@ -16,9 +18,12 @@
 #include "tieredq_layout.h"
 #include "tieredq_metric.h"
 #include "tieredq_search.h"
+#include "tieredq_train_codebook.h"
+#include "tieredq_train_codebook_data.h"
 #include "tieredq_train_linalg.h"
 #include "training_rng.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -26,6 +31,7 @@
 #include <mutex>
 #include <numeric>
 #include <omp.h>
+#include <queue>
 #include <stdexcept>
 #include <utility>
 
@@ -45,11 +51,14 @@ constexpr uint32_t padding_id = UINT32_MAX;
 constexpr size_t min_auto_rows = 32768;
 constexpr size_t min_rows_per_auto_manifold = 1024;
 constexpr size_t min_rows_per_manifold = 4;
-constexpr size_t max_gate_sample = 2048;
+constexpr size_t max_gate_centroid_sample = 2048;
+constexpr size_t gate_held_out_divisor = 4;
+constexpr size_t gate_block_rows = 1024;
+constexpr size_t gate_peak_workspace_bytes = size_t(128) << 20;
 constexpr size_t max_coarse_sample = 32768;
 constexpr size_t scan_chunk_docs = 1024;
-constexpr double auto_ram_budget_bytes_per_vec = 2.5;
-constexpr double auto_distortion_ratio_threshold = 0.88;
+constexpr double auto_min_net_bytes_per_row = 0.25;
+constexpr double isotropic_stop_saved_bytes = 0.15;
 constexpr uint64_t coarse_sample_salt = 0x517cc1b727220a95ULL;
 constexpr uint64_t gate_sample_salt = 0x9e3779b97f4a7c15ULL;
 
@@ -76,149 +85,391 @@ void compute_half_norms(const std::vector<float>& centroids, size_t count, size_
   }
 }
 
-// Fast FP32 eigenvalues-only spectral rate-distortion D(lambda, code_bits) = sum_j lambda_j * 2^{-2 b_j}
-// using exact greedy bit allocation up to 8 bits per dimension.
-double spectral_distortion(const float* rows, size_t n, size_t d, uint32_t code_bits) {
-  if (n < 2 || !d) return 0.0;
-  std::vector<double> mean(d, 0.0);
-  for (size_t i = 0; i < n; ++i) {
-    const float* x = rows + i * d;
-    for (size_t j = 0; j < d; ++j) mean[j] += x[j];
+// Exact Gaussian Lloyd-Max distortion table E[(Z - Q_b(Z))^2] for b = 0..8 matching TieredQ::train_model.
+const std::array<double, 9>& gate_distortion_table() {
+  static const std::array<double, 9> table = [] {
+    std::array<double, 9> t{};
+    t[0] = 1.0;
+    const auto& books = tieredq_detail::gaussian_codebooks();
+    for (unsigned b = 1; b <= 8; ++b) t[b] = tieredq_detail::distortion(books[b]);
+    return t;
+  }();
+  return table;
+}
+
+// Per-rank bit cap matching TieredQ::train_model, with headroom so global distortion inversion never saturates.
+unsigned gate_max_bits(const TieredQConfig& config) {
+  const uint32_t d = config.dimensions;
+  const bool fast_additive = config.target_mode == TieredQIndexMode::fast && config.metric != TieredQMetric::l2;
+  const uint32_t ceil_rate = (config.code_bits + d - 1) / d;
+  unsigned cap = config.max_scan_bits
+      ? std::min<unsigned>(config.max_scan_bits, 8u)
+      : (fast_additive ? std::clamp<unsigned>(ceil_rate, 4u, 8u) : 8u);
+  if (uint64_t(config.code_bits) > uint64_t(cap - 1) * d) cap = std::min<unsigned>(8u, cap + 1);
+  return cap;
+}
+
+// Greedy MSE bit allocation on fitted eigenvalues, evaluated on held-out projected energies.
+// Returns {total_held_out_distortion, coded_dimensions}.
+std::pair<double, size_t> local_held_out_distortion(const std::vector<double>& evals,
+                                                    const std::vector<double>& held_energy,
+                                                    const std::array<double, 9>& err,
+                                                    uint32_t code_bits, unsigned max_bits) {
+  const size_t d = evals.size();
+  std::vector<unsigned> bits(d, 0);
+  std::priority_queue<std::pair<double, size_t>> gains;
+  for (size_t j = 0; j < d; ++j) {
+    if (evals[j] > 0.0) gains.push({evals[j] * (err[0] - err[1]), j});
   }
-  const double inv_n = 1.0 / double(n);
-  for (double& v : mean) v *= inv_n;
-
-  std::vector<float> centered(product(n, d));
-  for (size_t i = 0; i < n; ++i) {
-    const float* x = rows + i * d;
-    float* out = centered.data() + i * d;
-    for (size_t j = 0; j < d; ++j) out[j] = float(x[j] - mean[j]);
+  for (uint32_t used = 0; used < code_bits && !gains.empty(); ++used) {
+    const size_t j = gains.top().second;
+    gains.pop();
+    const unsigned b = ++bits[j];
+    if (b < max_bits) gains.push({evals[j] * (err[b] - err[b + 1]), j});
   }
+  double dist = 0.0;
+  size_t coded = 0;
+  for (size_t j = 0; j < d; ++j) {
+    dist += held_energy[j] * err[bits[j]];
+    if (bits[j] > 0) ++coded;
+  }
+  return {dist, coded};
+}
 
-  const auto& linalg = tieredq_detail::TrainingLinalg::get();
-  std::vector<float> cov(product(d, d), 0.0f);
-  const char lower = 'L', normal = 'N';
-  const int dim = int(d), cnt = int(n);
-  const float alpha = 1.0f / float(n - 1), beta = 0.0f;
-  linalg.syrk_f32(&lower, &normal, &dim, &cnt, &alpha, centered.data(), &dim, &beta, cov.data(), &dim);
+// Monotonically non-increasing global held-out distortion curve D_global(B) for B = 0..d*max_bits.
+struct GlobalDistortionCurve {
+  std::vector<double> dist;
+  size_t coded_at_budget = 0;
 
-  std::vector<float> eigs(d, 0.0f);
-  const char jobz = 'N';
-  int lwork = -1, liwork = -1, info = 0;
-  float work_q = 0.0f;
-  int iwork_q = 0;
-  linalg.eigen_f32(&jobz, &lower, &dim, cov.data(), &dim, eigs.data(), &work_q, &lwork, &iwork_q, &liwork, &info);
-  lwork = std::max(1, int(work_q));
-  liwork = std::max(1, iwork_q);
-  std::vector<float> work(static_cast<size_t>(lwork));
-  std::vector<int> iwork(static_cast<size_t>(liwork));
-  linalg.eigen_f32(&jobz, &lower, &dim, cov.data(), &dim, eigs.data(), work.data(), &lwork, iwork.data(), &liwork, &info);
-  if (info != 0) return 0.0;
-
-  std::vector<double> lam(d);
-  for (size_t j = 0; j < d; ++j) lam[j] = std::max(0.0, double(eigs[d - 1 - j]));
-
-  // Marginal distortion gain of adding 1 bit to coordinate j is 0.75 * lam[j] * 4^{-b_j}.
-  std::vector<uint8_t> bits(d, 0);
-  std::vector<double> err(lam);
-  for (uint32_t b = 0; b < code_bits; ++b) {
-    size_t best = d;
-    double best_gain = 0.0;
+  static GlobalDistortionCurve build(const std::vector<double>& evals, const std::vector<double>& held_energy,
+                                     const std::array<double, 9>& err, uint32_t code_bits, unsigned max_bits) {
+    const size_t d = evals.size();
+    struct Step {
+      double gain;
+      uint32_t dim;
+      uint8_t from_bits;
+    };
+    std::vector<Step> steps;
+    steps.reserve(d * max_bits);
     for (size_t j = 0; j < d; ++j) {
-      if (bits[j] >= 8) continue;
-      if (err[j] > best_gain) { best_gain = err[j]; best = j; }
+      const double v = std::max(0.0, evals[j]);
+      for (unsigned b = 0; b < max_bits; ++b) {
+        steps.push_back({v * (err[b] - err[b + 1]), uint32_t(j), uint8_t(b)});
+      }
     }
-    if (best == d) break;
-    ++bits[best];
-    err[best] *= 0.25;
+    std::sort(steps.begin(), steps.end(), [](const Step& a, const Step& b) {
+      return a.gain != b.gain ? a.gain > b.gain : (a.dim != b.dim ? a.dim < b.dim : a.from_bits < b.from_bits);
+    });
+    GlobalDistortionCurve curve;
+    curve.dist.resize(steps.size() + 1);
+    double total = 0.0;
+    for (double e : held_energy) total += e;
+    curve.dist[0] = total;
+    std::vector<uint8_t> used(d, 0);
+    for (size_t i = 0; i < steps.size(); ++i) {
+      const auto& s = steps[i];
+      total = std::max(0.0, total - held_energy[s.dim] * (err[s.from_bits] - err[s.from_bits + 1]));
+      curve.dist[i + 1] = total;
+      if (i < code_bits && !used[s.dim]) { used[s.dim] = 1; ++curve.coded_at_budget; }
+    }
+    return curve;
   }
-  double total = 0.0;
-  for (double e : err) total += e;
-  return total;
+
+  // Exact non-parametric inverse: continuous B_eq where D_global(B_eq) == target_dist.
+  double equivalent_bits(double target_dist) const {
+    if (dist.empty() || target_dist >= dist.front()) return 0.0;
+    if (target_dist <= dist.back()) return double(dist.size() - 1);
+    const auto it = std::lower_bound(dist.begin(), dist.end(), target_dist, std::greater<double>());
+    if (it == dist.begin()) return 0.0;
+    if (it == dist.end()) return double(dist.size() - 1);
+    const size_t pos = size_t(it - dist.begin());
+    const double prev = dist[pos - 1], curr = dist[pos];
+    if (!(prev > curr)) return double(pos);
+    return double(pos - 1) + (prev - target_dist) / (prev - curr);
+  }
+};
+
+// Uncentered second moments of a row group: lower triangle of sum x x^T, sum x, and row count.
+struct GroupMoments {
+  std::vector<float> scatter;
+  std::vector<double> sum;
+  size_t rows = 0;
+  explicit GroupMoments(size_t d) : scatter(product(d, d), 0.0f), sum(d, 0.0) {}
+};
+
+struct GateBasisResult {
+  std::vector<double> evals;
+  std::vector<double> held_energy;
+  bool ok = false;
+};
+
+// Streams residuals x - centroid in fixed-size blocks so no full gate_rows x d copy is allocated.
+struct GateRows {
+  const float* sample;
+  size_t d;
+  bool normalize;
+  const std::vector<float>& centroids;
+  const std::vector<uint32_t>& centroid_of;
+  const std::vector<uint32_t>& sample_row;
+
+  template<class Visit> void for_each_block(const std::vector<uint32_t>& ids, Visit visit) const {
+    if (ids.empty()) return;
+    std::vector<float> block(product(std::min(ids.size(), gate_block_rows), d));
+    for (size_t first = 0; first < ids.size(); first += gate_block_rows) {
+      const size_t count = std::min(gate_block_rows, ids.size() - first);
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t id = ids[first + i];
+        const float* x = sample + size_t(sample_row[id]) * d;
+        const float* c = centroids.data() + size_t(centroid_of[id]) * d;
+        float* out = block.data() + i * d;
+        if (normalize) tieredq_detail::normalize_row(x, d, out);
+        else std::copy_n(x, d, out);
+        for (size_t j = 0; j < d; ++j) out[j] -= c[j];
+      }
+      visit(block.data(), count);
+    }
+  }
+
+  GroupMoments moments(const std::vector<uint32_t>& ids) const {
+    GroupMoments result(d);
+    const char lower = 'L', normal = 'N';
+    const int dim = int(d);
+    const float one = 1.0f;
+    const auto& linalg = tieredq_detail::TrainingLinalg::get();
+    for_each_block(ids, [&](const float* block, size_t count) {
+      const int n = int(count);
+      linalg.syrk_f32(&lower, &normal, &dim, &n, &one, block, &dim, &one, result.scatter.data(), &dim);
+      for (size_t i = 0; i < count; ++i)
+        for (size_t j = 0; j < d; ++j) result.sum[j] += block[i * d + j];
+    });
+    result.rows = ids.size();
+    return result;
+  }
+
+  // Fits PCA basis to `fitted` and returns {eigenvalues, held-out projected energies}.
+  GateBasisResult fit_and_score(GroupMoments fitted, const std::vector<uint32_t>& held_out) const {
+    GateBasisResult out;
+    if (fitted.rows < 2 || held_out.empty()) return out;
+    const auto& linalg = tieredq_detail::TrainingLinalg::get();
+    const int dim = int(d);
+    std::vector<float> mean(d);
+    for (size_t j = 0; j < d; ++j) mean[j] = float(fitted.sum[j] / double(fitted.rows));
+    const float scale = 1.0f / float(fitted.rows);
+    for (size_t col = 0; col < d; ++col) {
+      for (size_t row = col; row < d; ++row) {
+        float& v = fitted.scatter[col * d + row];
+        v = v * scale - mean[col] * mean[row];
+      }
+    }
+    const char vectors = 'V', lower = 'L', transposed = 'T', normal = 'N';
+    std::vector<float> eigenvalues(d);
+    {
+      int lwork = -1, liwork = -1, info = 0, iwork_size = 0;
+      float work_size = 0.0f;
+      linalg.eigen_f32(&vectors, &lower, &dim, fitted.scatter.data(), &dim, eigenvalues.data(),
+                       &work_size, &lwork, &iwork_size, &liwork, &info);
+      lwork = std::max(int(work_size), 1 + 6 * dim + 2 * dim * dim);
+      liwork = std::max(iwork_size, 3 + 5 * dim);
+      std::vector<float> work(static_cast<size_t>(lwork));
+      std::vector<int> iwork(static_cast<size_t>(liwork));
+      linalg.eigen_f32(&vectors, &lower, &dim, fitted.scatter.data(), &dim, eigenvalues.data(),
+                       work.data(), &lwork, iwork.data(), &liwork, &info);
+      if (info != 0) return out;
+    }
+    std::vector<float> projected(product(std::min(held_out.size(), gate_block_rows), d));
+    std::vector<double> energy(d, 0.0);
+    std::vector<float> offset(d, 0.0f);
+    for (size_t j = 0; j < d; ++j)
+      offset[j] = tieredq_detail::fast_query_dot(mean.data(), fitted.scatter.data() + j * d, d);
+    for_each_block(held_out, [&](const float* block, size_t count) {
+      const int n = int(count);
+      const float one = 1.0f, zero = 0.0f;
+      linalg.gemm(&transposed, &normal, &dim, &n, &dim, &one, fitted.scatter.data(), &dim, block, &dim,
+                  &zero, projected.data(), &dim);
+      for (size_t i = 0; i < count; ++i)
+        for (size_t j = 0; j < d; ++j) {
+          const float v = projected[i * d + j] - offset[j];
+          energy[j] += double(v) * v;
+        }
+    });
+    out.evals.resize(d);
+    for (size_t j = 0; j < d; ++j) out.evals[j] = std::max(0.0, double(eigenvalues[j]));
+    out.held_energy = std::move(energy);
+    out.ok = true;
+    return out;
+  }
+};
+
+// Exact serving RAM delta (bytes/row) of M manifolds over M = 1: FP16 rank panels, L2 lift maps,
+// centroid delta, manifold centroids, and flat-index Elias-Fano ID overhead.
+double extra_serving_ram_bytes_per_row(const TieredQConfig& config, uint64_t n_est, uint32_t M,
+                                       size_t coded_global, const std::vector<size_t>& coded_locals) {
+  const size_t d = config.dimensions;
+  const bool is_l2 = config.metric == TieredQMetric::l2;
+  const size_t md = d + (is_l2 ? 1 : 0);
+  const size_t lift_bytes = is_l2 ? 8 * (d + 1) * (d + 1) : 0;
+  const size_t k_1 = std::max<size_t>(1, config.num_centroids);
+  const size_t k_local = std::min<size_t>(256u / M, k_1);
+  const size_t model_1 = tieredq_detail::basis_panel_size(md, coded_global) * sizeof(uint16_t) +
+                         lift_bytes + 4 * k_1 * md;
+  size_t model_m = 4 * M * k_local * md + 4 * M * d;
+  for (size_t c : coded_locals)
+    model_m += tieredq_detail::basis_panel_size(md, c) * sizeof(uint16_t) + lift_bytes;
+  const double delta_model = (double(model_m) - double(model_1)) / double(n_est);
+  const double ef_ids = (std::log2(double(M)) + 2.5) / 8.0;
+  return delta_model + ef_ids;
 }
 
-uint32_t choose_candidate_manifolds(const TieredQConfig& config, size_t sample_rows) {
-  const uint64_t n_est = config.expected_rows ? config.expected_rows : uint64_t(sample_rows);
-  if (n_est < min_auto_rows || sample_rows < 2 * min_rows_per_auto_manifold) return 1;
-  const size_t d = config.dimensions;
-  const size_t est_coded = std::min<size_t>(d, std::max<size_t>(1, config.code_bits));
-  const size_t lift_bytes = config.metric == TieredQMetric::l2 ? 8 * (d + 1) * (d + 1) : 0;
-  // Account for both FP16 serving basis and FastQueryProjection (FP32) per manifold.
-  const size_t est_model_bytes = 4 * d * est_coded + lift_bytes;
-  const double max_extra = auto_ram_budget_bytes_per_vec * double(n_est);
-  for (uint32_t m : {8u, 4u, 2u}) {
-    if (sample_rows >= size_t(m) * min_rows_per_auto_manifold &&
-        double(m - 1) * double(est_model_bytes) <= max_extra) {
-      return m;
-    }
-  }
-  return 1;
-}
+// Pareto-optimal automatic manifold count selector (M in {1, 2, 4, 8}):
+// Shares one 75/25 held-out split, one K=32 shared-centroid residualization, and one global PCA across all
+// candidates, then directly inverts the global held-out distortion curve to measure exact equivalent code bytes
+// saved per row vs exact extra serving RAM per row.
+uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQConfig& config, uint64_t seed) {
+  const uint64_t n_est = config.expected_rows ? config.expected_rows : uint64_t(rows);
+  if (n_est < min_auto_rows || rows < 2 * min_rows_per_auto_manifold) return 1;
 
-// Pure residual spectral gate: subtracts the SAME K=32 centroids from both global and M-manifold groups so
-// D_local / D_global measures pure local-PCA subspace gain (rejecting isotropic data like GloVe cleanly).
-bool passes_spectral_gate(const float* sample, size_t rows, const TieredQConfig& config, uint32_t M, uint64_t seed) {
   const size_t d = config.dimensions;
-  const size_t sn = std::min<size_t>(rows, max_gate_sample);
-  std::vector<float> sub(product(sn, d));
-  if (sn == rows) {
-    std::copy_n(sample, product(sn, d), sub.data());
+  const size_t gate_rows = std::min<size_t>(rows, max_coarse_sample);
+  const bool normalize = config.metric == TieredQMetric::cosine;
+  tieredq_detail::TrainingRng rng(seed ^ gate_sample_salt);
+  std::vector<uint32_t> sample_row(gate_rows);
+  if (gate_rows == rows) {
+    std::iota(sample_row.begin(), sample_row.end(), 0u);
   } else {
-    tieredq_detail::TrainingRng rng(seed ^ gate_sample_salt);
-    const auto picked = rng.choice(rows, sn);
-    for (size_t i = 0; i < sn; ++i) std::copy_n(sample + size_t(picked[i]) * d, d, sub.data() + i * d);
+    const auto picked = rng.choice(rows, gate_rows);
+    for (size_t i = 0; i < gate_rows; ++i) sample_row[i] = uint32_t(picked[i]);
   }
-  if (config.metric == TieredQMetric::cosine) {
-    for (size_t i = 0; i < sn; ++i) tieredq_detail::normalize_row(sub.data() + i * d, d, sub.data() + i * d);
-  }
+  std::vector<uint8_t> is_held_out(gate_rows, 0);
+  for (const auto id : rng.choice(gate_rows, gate_rows / gate_held_out_divisor)) is_held_out[size_t(id)] = 1;
 
-  // Fit shared fine centroids (K_shared = 32) and group those centroids into M manifolds.
-  const size_t k_shared = std::min<size_t>(32, std::max<size_t>(M, sn / 16));
-  const auto fine_q = tieredq_detail::train_coarse(sub.data(), sn, d, k_shared, seed ^ gate_sample_salt, 10);
-  std::vector<uint32_t> fine_cid(sn);
-  fine_q.assign(sub.data(), sn, fine_cid.data());
-  const auto fine_cents = fine_q.centroids();
+  std::vector<uint32_t> all_fit, all_held;
+  all_fit.reserve(gate_rows);
+  all_held.reserve(gate_rows / gate_held_out_divisor + 1);
+  for (size_t i = 0; i < gate_rows; ++i)
+    (is_held_out[i] ? all_held : all_fit).push_back(uint32_t(i));
+  if (all_fit.size() < 2 || all_held.empty()) return 1;
 
-  const auto m_q = tieredq_detail::train_coarse(fine_cents.data(), k_shared, d, M, seed ^ (gate_sample_salt + 1), 15);
-  std::vector<uint32_t> cent_m(k_shared);
-  m_q.assign(fine_cents.data(), k_shared, cent_m.data());
+  const auto copy_row = [&](size_t id, float* out) {
+    const float* x = sample + size_t(sample_row[id]) * d;
+    if (normalize) tieredq_detail::normalize_row(x, d, out);
+    else std::copy_n(x, d, out);
+  };
 
-  // Compute residuals relative to the SAME shared centroids, then compare global vs manifold-local PCA distortion.
-  std::vector<float> resid(product(sn, d));
-  std::vector<std::vector<uint32_t>> groups(M);
-  for (size_t i = 0; i < sn; ++i) {
-    const uint32_t c = fine_cid[i];
-    groups[cent_m[c]].push_back(uint32_t(i));
-    const float* x = sub.data() + i * d;
-    const float* cen = fine_cents.data() + size_t(c) * d;
-    float* r = resid.data() + i * d;
-    for (size_t j = 0; j < d; ++j) r[j] = x[j] - cen[j];
-  }
-
-  const tieredq_detail::BlasThreads single_blas(1);
-  double global_dist = 0.0;
-  double local_dist = 0.0;
-  size_t counted = 0;
+  // Fit shared K=32 centroids once on a bounded subset of fitting rows, then assign all gate rows.
+  const size_t centroid_rows = std::min<size_t>(all_fit.size(), max_gate_centroid_sample);
+  const size_t k_shared = std::min<size_t>(32, std::max<size_t>(8, centroid_rows / 16));
+  std::vector<uint32_t> centroid_of(gate_rows);
+  std::vector<float> centroids;
   {
-    const tieredq_detail::BlasThreadCap cap(1);
-    global_dist = spectral_distortion(resid.data(), sn, d, config.code_bits);
+    std::vector<float> subset(product(centroid_rows, d));
+    const auto picked = rng.choice(all_fit.size(), centroid_rows);
+    for (size_t i = 0; i < centroid_rows; ++i) copy_row(all_fit[size_t(picked[i])], subset.data() + i * d);
+    const auto quantizer = tieredq_detail::train_coarse(subset.data(), centroid_rows, d, k_shared, seed ^ gate_sample_salt, 10);
+    centroids = quantizer.centroids();
+    for (size_t first = 0; first < gate_rows; first += centroid_rows) {
+      const size_t count = std::min(centroid_rows, gate_rows - first);
+      for (size_t i = 0; i < count; ++i) copy_row(first + i, subset.data() + i * d);
+      quantizer.assign(subset.data(), count, centroid_of.data() + first);
+    }
   }
-  if (!(global_dist > 0.0)) return false;
 
-#pragma omp parallel for schedule(dynamic) reduction(+:local_dist,counted) if(!omp_in_parallel())
-  for (int mi = 0; mi < int(M); ++mi) {
+  const GateRows gate{sample, d, normalize, centroids, centroid_of, sample_row};
+  const auto& err = gate_distortion_table();
+  const unsigned max_bits = gate_max_bits(config);
+
+  // Global PCA & distortion curve computed once and shared across all candidate M.
+  GateBasisResult global_res;
+  {
+    const tieredq_detail::BlasThreads single_blas(1);
     const tieredq_detail::BlasThreadCap cap(1);
-    const auto& g = groups[size_t(mi)];
-    if (g.size() < 2) continue;
-    std::vector<float> gbuf(product(g.size(), d));
-    for (size_t i = 0; i < g.size(); ++i) std::copy_n(resid.data() + size_t(g[i]) * d, d, gbuf.data() + i * d);
-    const double dm = spectral_distortion(gbuf.data(), g.size(), d, config.code_bits);
-    local_dist += dm * double(g.size());
-    counted += g.size();
+    global_res = gate.fit_and_score(gate.moments(all_fit), all_held);
   }
-  if (!counted) return false;
-  const double ratio = (local_dist / double(counted)) / global_dist;
-  return ratio <= auto_distortion_ratio_threshold;
+  if (!global_res.ok) return 1;
+  const auto global_curve = GlobalDistortionCurve::build(global_res.evals, global_res.held_energy, err,
+                                                         config.code_bits, max_bits);
+  if (global_curve.dist.empty() || !(global_curve.dist.front() > 0.0)) return 1;
+
+  // Bound peak concurrent ssyevd workspace RAM (~12 * d^2 bytes per worker) for high dimensions (d >= 1536).
+  const size_t bytes_per_worker = std::max<size_t>(1, product(size_t(12), product(d, d)));
+  const size_t ram_cap_workers = std::max<size_t>(1, gate_peak_workspace_bytes / bytes_per_worker);
+
+  uint32_t best_m = 1;
+  double best_net = auto_min_net_bytes_per_row;
+  bool has_prev = false;
+  double prev_saved = 0.0, prev_net = 0.0;
+  size_t prev_avg_coded = global_curve.coded_at_budget;
+
+  for (uint32_t M : {2u, 4u, 8u}) {
+    if (rows < size_t(M) * min_rows_per_auto_manifold || k_shared < M) break;
+    if (has_prev) {
+      // Locally isotropic data (like GloVe) shows near-zero subspace gain at M = 2; skip larger M.
+      if (prev_saved <= isotropic_stop_saved_bytes) break;
+      // High-d / small-N regime (like DBpedia): when M = 2 already loses RAM and M's model cost alone far exceeds
+      // any plausible submodular gain, avoid running M extra eigendecompositions.
+      const std::vector<size_t> est_coded(M, prev_avg_coded);
+      const double est_dram = extra_serving_ram_bytes_per_row(config, n_est, M, global_curve.coded_at_budget, est_coded);
+      if (prev_net < 0.0 && est_dram > 4.0 * std::max(0.0, prev_saved) + 1.0) break;
+    }
+
+    const auto grouping = tieredq_detail::train_coarse(centroids.data(), k_shared, d, M,
+                                                       seed ^ (gate_sample_salt + M), 15);
+    std::vector<uint32_t> manifold_of(k_shared);
+    grouping.assign(centroids.data(), k_shared, manifold_of.data());
+
+    std::vector<std::vector<uint32_t>> fit_ids(M), held_ids(M);
+    for (uint32_t id : all_fit) fit_ids[manifold_of[centroid_of[id]]].push_back(id);
+    for (uint32_t id : all_held) held_ids[manifold_of[centroid_of[id]]].push_back(id);
+
+    double local_dist = 0.0;
+    size_t scored_held = 0;
+    std::vector<size_t> coded_locals(M, global_curve.coded_at_budget);
+    bool failed = false;
+
+    const size_t workers = std::max<size_t>(1, std::min<size_t>({size_t(M), size_t(omp_get_max_threads()), ram_cap_workers}));
+    {
+      const tieredq_detail::BlasThreads single_blas(1);
+#pragma omp parallel for schedule(dynamic) num_threads(workers) if(workers > 1 && !omp_in_parallel())
+      for (int mi = 0; mi < int(M); ++mi) {
+        const tieredq_detail::BlasThreadCap cap(1);
+        const auto& fit = fit_ids[size_t(mi)];
+        const auto& held = held_ids[size_t(mi)];
+        if (fit.size() < 2 || held.empty()) continue;
+        const auto res = gate.fit_and_score(gate.moments(fit), held);
+        if (!res.ok) {
+#pragma omp critical(tieredq_manifold_gate)
+          failed = true;
+          continue;
+        }
+        const auto [dist_m, coded_m] = local_held_out_distortion(res.evals, res.held_energy, err,
+                                                                 config.code_bits, max_bits);
+#pragma omp critical(tieredq_manifold_gate)
+        {
+          local_dist += dist_m;
+          scored_held += held.size();
+          coded_locals[size_t(mi)] = coded_m;
+        }
+      }
+    }
+    if (failed || !scored_held) continue;
+    if (scored_held < all_held.size()) local_dist *= double(all_held.size()) / double(scored_held);
+
+    const double eq_bits = global_curve.equivalent_bits(local_dist);
+    const double saved = (eq_bits - double(config.code_bits)) / 8.0;
+    const double dram = extra_serving_ram_bytes_per_row(config, n_est, M, global_curve.coded_at_budget, coded_locals);
+    const double net = saved - dram;
+    if (net > best_net) {
+      best_net = net;
+      best_m = M;
+    }
+
+    size_t coded_sum = 0;
+    for (size_t c : coded_locals) coded_sum += c;
+    prev_avg_coded = coded_sum / M;
+    prev_saved = saved;
+    prev_net = net;
+    has_prev = true;
+  }
+  return best_m;
 }
 
 // Tracks top-k global hits across probed manifolds without allocating full global ID arrays during the scan.
@@ -404,10 +655,7 @@ TieredQ TieredQ::train_multi_manifold(TieredQConfig config, const float* sample,
     if (!std::isfinite(sample[i])) bad("nonfinite vector data");
 
   uint32_t target_m = config.manifolds;
-  if (target_m == 0) {
-    target_m = choose_candidate_manifolds(config, rows);
-    if (target_m > 1 && !passes_spectral_gate(sample, rows, config, target_m, seed)) target_m = 1;
-  }
+  if (target_m == 0) target_m = select_auto_manifolds(sample, rows, config, seed);
   if (target_m <= 1) {
     TieredQConfig single = config;
     single.manifolds = 1;
@@ -601,34 +849,24 @@ void TieredQ::encode_multi_manifold(const float* rows, size_t count, uint8_t* ou
   }
 }
 
-void TieredQ::decode_multi_manifold(const uint8_t* payload, size_t count, float* rows) const {
-  if (!count) return;
+// Groups a bounded window of rows by manifold; each sub-codec decodes its rows from and to their places.
+void TieredQ::decode_multi_manifold(const uint8_t* payload, size_t count, float* rows, TieredQReconstruction mode,
+                                    float* offsets) const {
+  constexpr size_t window_rows = size_t(1) << 16;
   const size_t d = config_.dimensions, active = manifolds_.size();
   const size_t cb = code_bytes(), stride = bytes_per_vector();
   std::vector<std::vector<uint32_t>> groups(active);
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t gcid = payload[i * stride + cb];
-    const uint32_t m = manifold_of_centroid(gcid);
-    if (m >= active || local_centroid(gcid) >= manifolds_[m].config().num_centroids) bad("invalid multi-manifold centroid id");
-    groups[m].push_back(uint32_t(i));
-  }
-  for (size_t m = 0; m < active; ++m) {
-    const auto& ids = groups[m];
-    if (ids.empty()) continue;
-    const TieredQ& sub = manifolds_[m];
-    const size_t sub_cb = sub.code_bytes(), sub_stride = sub.bytes_per_vector();
-    std::vector<uint8_t> sub_rows(product(ids.size(), sub_stride));
-    for (size_t i = 0; i < ids.size(); ++i) {
-      const uint8_t* src = payload + size_t(ids[i]) * stride;
-      uint8_t* dst = sub_rows.data() + i * sub_stride;
-      std::memcpy(dst, src, sub_cb);
-      dst[sub_cb] = local_centroid(src[cb]);
-      std::memcpy(dst + sub_cb + 1, src + cb + 1, 4);
+  for (size_t first = 0; first < count; first += window_rows) {
+    const uint8_t* window = payload + first * stride;
+    for (auto& ids : groups) ids.clear();
+    for (size_t i = 0; i < std::min(window_rows, count - first); ++i) {
+      const uint32_t m = manifold_of_centroid(window[i * stride + cb]);
+      if (m >= active) bad("invalid multi-manifold centroid id");
+      groups[m].push_back(uint32_t(i));
     }
-    std::vector<float> dec(product(ids.size(), d));
-    sub.decode(sub_rows.data(), ids.size(), dec.data());
-    for (size_t i = 0; i < ids.size(); ++i)
-      std::copy_n(dec.data() + i * d, d, rows + size_t(ids[i]) * d);
+    for (size_t m = 0; m < active; ++m)
+      manifolds_[m].decode_rows({window, stride, cb, uint32_t(m * local_centroids_stride_), groups[m].data(), groups[m].size(),
+                                 rows + first * d, offsets ? offsets + first : nullptr}, mode);
   }
 }
 
@@ -843,9 +1081,10 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count) 
           size_t m_total = 0;
           for (uint32_t l : m_lists[m]) m_total += list_ids[l].size();
           if (m_total) {
-            std::vector<uint8_t> encoded(product(m_total, stride));
             size_t cursor = 0;
+            bool reserved = false;
             std::vector<float> buf;
+            std::vector<uint8_t> enc_chunk;
             for (uint32_t l : m_lists[m]) {
               list_begin_[l] = uint32_t(cursor);
               const auto& ids = list_ids[l];
@@ -857,14 +1096,19 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count) 
                   std::lock_guard lock(loader_mutex);
                   rows(ids.data() + off, n, buf.data());
                 }
-                sub.encode(buf.data(), n, encoded.data() + cursor * stride);
+                enc_chunk.resize(product(n, stride));
+                sub.encode(buf.data(), n, enc_chunk.data());
+                docs->add_encoded(enc_chunk.data(), n);
+                if (!reserved) {
+                  if (m_total > n) docs->reserve_rows(m_total);
+                  reserved = true;
+                }
                 cursor += n;
               }
             }
-            docs->add_encoded(encoded.data(), m_total);
           }
         } else {
-          // lists == 0: encode manifold's rows, group by local_cid, pack back-to-back with implicit centroid (-3 B/v)!
+          // lists == 0: encode manifold's rows, group by local_cid, stream ordered chunks with implicit centroid!
           const auto& gids = m_row_ids[m];
           const size_t n_m = gids.size();
           const uint32_t km = sub.config().num_centroids;
@@ -881,23 +1125,38 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count) 
               }
               sub.encode(buf.data(), n, raw_enc.data() + off * stride);
             }
+            std::vector<float>().swap(buf);
             std::vector<std::vector<uint32_t>> local_pos(km);
             for (size_t i = 0; i < n_m; ++i) local_pos[raw_enc[i * stride + cb]].push_back(uint32_t(i));
 
-            std::vector<uint8_t> ordered(product(n_m, stride));
+            std::vector<uint8_t> chunk_ord;
+            chunk_ord.reserve(product(std::min(n_m, chunk_rows), stride));
             size_t cursor = 0;
+            bool reserved = false;
+            auto flush_chunk = [&]() {
+              if (chunk_ord.empty()) return;
+              const size_t n_flush = chunk_ord.size() / stride;
+              docs->add_encoded(chunk_ord.data(), n_flush);
+              if (!reserved) {
+                if (n_m > n_flush) docs->reserve_rows(n_m);
+                reserved = true;
+              }
+              chunk_ord.clear();
+            };
             for (uint32_t c = 0; c < km; ++c) {
               const uint32_t l = m_lists[m][c];
               list_begin_[l] = uint32_t(cursor);
               list_rows_[l] = uint32_t(local_pos[c].size());
               list_ids[l].reserve(local_pos[c].size());
               for (uint32_t pos : local_pos[c]) {
-                std::memcpy(ordered.data() + cursor * stride, raw_enc.data() + size_t(pos) * stride, stride);
+                const uint8_t* src = raw_enc.data() + size_t(pos) * stride;
+                chunk_ord.insert(chunk_ord.end(), src, src + stride);
                 list_ids[l].push_back(gids[pos]);
                 ++cursor;
+                if (chunk_ord.size() >= product(chunk_rows, stride)) flush_chunk();
               }
             }
-            docs->add_encoded(ordered.data(), n_m);
+            flush_chunk();
             if (docs->fast_) docs->fast_->centroid = {};
           }
         }
@@ -1233,7 +1492,8 @@ void TieredQIVFIndex::write_multi_manifold(tieredq_detail::Writer& writer) const
   }
 }
 
-TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, tieredq_detail::Reader& reader) {
+template<class Reader>
+TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& reader) {
   const uint32_t coarse_lists = reader.u32();
   const uint32_t input_space = reader.u32();
   if (input_space > 1) bad("invalid multi-manifold coarse space flag");
@@ -1298,9 +1558,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, tieredq_deta
     if (m_rows) {
       const uint64_t plen = reader.u64();
       if (plen > reader.remaining()) bad("truncated multi-manifold fast payload");
-      std::vector<uint8_t> bytes(static_cast<size_t>(plen));
-      reader.bytes(bytes.data(), bytes.size());
-      tieredq_detail::Reader pr{bytes};
+      tieredq_detail::BoundedReader pr{reader, static_cast<size_t>(plen)};
       docs.read_fast_payload(pr, size_t(m_rows), /*allow_implicit_centroid=*/coarse_lists == 0);
       if (pr.remaining()) bad("trailing multi-manifold fast payload");
     }
@@ -1309,5 +1567,8 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, tieredq_deta
   if (reader.remaining()) bad("trailing multi-manifold IVF bytes");
   return index;
 }
+
+template TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ, tieredq_detail::Reader&);
+template TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ, tieredq_detail::StreamReader&);
 
 }  // namespace tq

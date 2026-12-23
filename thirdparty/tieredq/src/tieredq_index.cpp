@@ -1,5 +1,6 @@
 // Index ownership, append transactions and exhaustive exact/fast query execution.
 #include "tieredq/tieredq.h"
+#include "tieredq_heap.h"
 #include "tieredq_io.h"
 #include "tieredq_layout.h"
 #include "tieredq_search.h"
@@ -89,31 +90,46 @@ void TieredQIndex::add(const float* rows,size_t count) {
     if (!count) return;
     if (!rows) bad("null vector data");
     const size_t d=codec_.config().dimensions, active=manifold_buckets_.size();
-    std::vector<uint32_t> assign(count);
-    codec_.assign_manifolds(rows,count,assign.data());
-    std::vector<std::vector<uint32_t>> groups(active);
-    for (size_t i=0;i<count;++i) groups[assign[i]].push_back(uint32_t(i));
-    // Reconstruct flat list_of[global_id] = manifold_id and compact back into EliasFanoLists.
-    std::vector<uint32_t> list_of(count_+count,0);
-    for (size_t m=0;m<active;++m) {
-      const uint32_t prev=manifold_sizes_[m];
-      if (!prev) continue;
-      std::vector<uint32_t> ms(prev,uint32_t(m)), ps(prev), gids(prev);
-      std::iota(ps.begin(),ps.end(),0u);
-      manifold_ids_.ids(ms.data(),ps.data(),prev,gids.data());
-      for (uint32_t gid:gids) list_of[gid]=uint32_t(m);
+    {
+      std::vector<uint32_t> assign(count);
+      codec_.assign_manifolds(rows,count,assign.data());
+      std::vector<std::vector<uint32_t>> groups(active);
+      for (size_t i=0;i<count;++i) groups[assign[i]].push_back(uint32_t(i));
+      // Reconstruct flat list_of[global_id] = manifold_id and compact back into EliasFanoLists.
+      std::vector<uint32_t> list_of(count_+count,0);
+      for (size_t m=0;m<active;++m) {
+        const uint32_t prev=manifold_sizes_[m];
+        if (!prev) continue;
+        std::vector<uint32_t> ms(prev,uint32_t(m)), ps(prev), gids(prev);
+        std::iota(ps.begin(),ps.end(),0u);
+        manifold_ids_.ids(ms.data(),ps.data(),prev,gids.data());
+        for (uint32_t gid:gids) list_of[gid]=uint32_t(m);
+      }
+      for (size_t i=0;i<count;++i) list_of[count_+i]=assign[i];
+      std::vector<uint32_t>().swap(assign);
+      // Stream each manifold's gathered rows in bounded chunks and reserve final bucket capacity up front
+      // so neither gathering nor geometric vector growth multiplies peak RAM.
+      std::vector<float> buf;
+      for (size_t m=0;m<active;++m) {
+        const auto& g=groups[m];
+        if (g.empty()) continue;
+        auto& bucket=manifold_buckets_[m];
+        const bool empty_fast=bucket.fast_mode_ && !bucket.size();
+        const size_t chunk_cap=std::min(g.size(),add_chunk_rows);
+        buf.resize(product(chunk_cap,d));
+        for (size_t first=0;first<g.size();first+=add_chunk_rows) {
+          const size_t n=std::min(add_chunk_rows,g.size()-first);
+          for (size_t i=0;i<n;++i) std::copy_n(rows+size_t(g[first+i])*d,d,buf.data()+i*d);
+          const auto encoded=bucket.codec_.encode(buf.data(),n);
+          bucket.add_encoded(encoded.data(),n);
+          if (empty_fast && !first && g.size()>add_chunk_rows) bucket.reserve_rows(g.size());
+        }
+        manifold_sizes_[m]+=uint32_t(g.size());
+      }
+      manifold_ids_=tieredq_detail::EliasFanoLists::encode(list_of,active);
     }
-    for (size_t i=0;i<count;++i) list_of[count_+i]=assign[i];
-    for (size_t m=0;m<active;++m) {
-      const auto& g=groups[m];
-      if (g.empty()) continue;
-      std::vector<float> buf(product(g.size(),d));
-      for (size_t i=0;i<g.size();++i) std::copy_n(rows+size_t(g[i])*d,d,buf.data()+i*d);
-      manifold_buckets_[m].add(buf.data(),g.size());
-      manifold_sizes_[m]+=uint32_t(g.size());
-    }
-    manifold_ids_=tieredq_detail::EliasFanoLists::encode(list_of,active);
     count_+=count;
+    if (count>=add_chunk_rows) tieredq_detail::release_freed_heap();
     return;
   }
   if (!fast_mode_ || size() || count<=add_chunk_rows) {

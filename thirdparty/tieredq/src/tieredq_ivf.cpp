@@ -643,12 +643,8 @@ std::vector<uint8_t> TieredQIVFIndex::serialize() const {
 template<class Reader>
 TieredQIVFIndex TieredQIVFIndex::read_lists(TieredQ model,Reader& reader) {
   const uint32_t version=reader.u32();
-  if (version==multi_manifold_payload_version) {
-    std::vector<uint8_t> rest(reader.remaining());
-    reader.bytes(rest.data(),rest.size());
-    tieredq_detail::Reader buf{rest};
-    return read_multi_manifold(std::move(model),buf);
-  }
+  if (version==multi_manifold_payload_version)
+    return read_multi_manifold(std::move(model),reader);
   if (version<raw_ids_payload_version || version>packed_payload_version) bad("unsupported IVF payload version");
   const uint32_t lists=reader.u32(),coarse=reader.u32();
   if (coarse>1 || (!coarse && lists!=model.config().num_centroids) || !lists) bad("invalid IVF list count");
@@ -750,23 +746,27 @@ void TieredQIVFIndex::save(const std::string& path) const {
 }
 
 TieredQIVFIndex TieredQIVFIndex::load(const std::string& path) {
-  auto file=tieredq_detail::open_file(path,tieredq_detail::ivf_index_file_kind);
-  tieredq_detail::StreamReader reader(file.in,size_t(file.header.payload_length));
-  auto parse=[&] {
-    auto model=TieredQ::deserialize(file.model);
-    file.model=std::vector<uint8_t>();
-    auto index=read_lists(std::move(model),reader);
-    const size_t expected_rows=index.codec().manifolds()>1 ? index.size() : index.stored_documents();
-    if (expected_rows!=file.header.rows) bad("IVF row count mismatch");
-    return index;
-  };
-  try {
-    auto index=parse();
-    if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
-    return index;
-  } catch (...) {
-    if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
-    throw;
-  }
+  auto loaded = [&] {
+    auto file=tieredq_detail::open_file(path,tieredq_detail::ivf_index_file_kind);
+    tieredq_detail::StreamReader reader(file.in,size_t(file.header.payload_length));
+    auto parse=[&] {
+      auto model=TieredQ::deserialize(file.model);
+      file.model=std::vector<uint8_t>();
+      auto index=read_lists(std::move(model),reader);
+      const size_t expected_rows=index.codec().manifolds()>1 ? index.size() : index.stored_documents();
+      if (expected_rows!=file.header.rows) bad("IVF row count mismatch");
+      return index;
+    };
+    try {
+      auto index=parse();
+      if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
+      return index;
+    } catch (...) {
+      if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
+      throw;
+    }
+  }();
+  tieredq_detail::release_freed_heap();
+  return loaded;
 }
 } // namespace tq

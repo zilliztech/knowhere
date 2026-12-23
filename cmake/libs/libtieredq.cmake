@@ -5,6 +5,7 @@ set(TIEREDQ_DIR ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/tieredq)
 
 set(TIEREDQ_SOURCES
     ${TIEREDQ_DIR}/src/tieredq.cpp
+    ${TIEREDQ_DIR}/src/tieredq_decode.cpp
     ${TIEREDQ_DIR}/src/tieredq_index.cpp
     ${TIEREDQ_DIR}/src/tieredq_index_io.cpp
     ${TIEREDQ_DIR}/src/tieredq_ivf.cpp

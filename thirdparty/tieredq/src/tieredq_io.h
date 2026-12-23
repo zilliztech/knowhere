@@ -142,6 +142,14 @@ struct StreamReader {
     return uint32_t(b[0])|uint32_t(b[1])<<8|uint32_t(b[2])<<16|uint32_t(b[3])<<24;
   }
   uint64_t u64() { uint64_t lo=u32(); return lo|(uint64_t(u32())<<32); }
+  float f32() { float x=std::bit_cast<float>(u32()); if (!std::isfinite(x)) bad("nonfinite model"); return x; }
+  std::vector<float> floats() {
+    const uint64_t n=u64();
+    if (n>remaining()/sizeof(float)) bad("invalid array length");
+    std::vector<float> x(static_cast<size_t>(n));
+    if (n) read_f32_array(*this,x.data(),x.size());
+    return x;
+  }
   // Consumes any unread bytes so corruption reports as a checksum failure before parse errors.
   bool verify(uint64_t expected) {
     pos=end;
@@ -155,6 +163,32 @@ struct StreamReader {
     hash=checksum_update(hash,target,n); left-=n;
   }
   void refill() { const size_t n=std::min(left,buffer.size()); pull(buffer.data(),n); pos=0; end=n; }
+};
+// Byte-limited view over a Reader or StreamReader so length-prefixed sub-payloads stream straight into their
+// final storage without allocating an intermediate copy.
+template<class R> struct BoundedReader {
+  R& base; size_t left;
+  BoundedReader(R& reader,size_t length) : base(reader),left(length) {
+    if (length>reader.remaining()) bad("truncated metadata");
+  }
+  size_t remaining() const { return left; }
+  void bytes(void* out,size_t n) {
+    if (n>left) bad("truncated metadata");
+    base.bytes(out,n); left-=n;
+  }
+  uint32_t u32() {
+    if (left<4) bad("truncated metadata");
+    left-=4; return base.u32();
+  }
+  uint64_t u64() { uint64_t lo=u32(); return lo|(uint64_t(u32())<<32); }
+  float f32() { float x=std::bit_cast<float>(u32()); if (!std::isfinite(x)) bad("nonfinite model"); return x; }
+  std::vector<float> floats() {
+    const uint64_t n=u64();
+    if (n>left/sizeof(float)) bad("invalid array length");
+    std::vector<float> x(static_cast<size_t>(n));
+    if (n) read_f32_array(*this,x.data(),x.size());
+    return x;
+  }
 };
 struct File { std::vector<uint8_t> model,payload; uint64_t rows; uint32_t kind; };
 inline File load_file(const std::string& path, uint32_t kind) {

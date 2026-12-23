@@ -554,6 +554,40 @@ TEST_CASE("Test IndexIVFTieredQ merge_from", "[ivf_tieredq]") {
     REQUIRE_THROWS(full->encode_vectors(1, x, nullptr, codes.data(), true));
 }
 
+TEST_CASE("Test ManifoldBlocks chunked encode", "[ivf_tieredq]") {
+    using knowhere::ivf_tieredq::ManifoldBlocks;
+    constexpr int64_t dim = 16;
+    constexpr uint32_t manifolds = 2;
+    // Each manifold's rows span a full chunk and a partial one.
+    constexpr size_t rows = manifolds * (ManifoldBlocks::encode_chunk_rows + 100);
+    constexpr size_t batch_rows = 1000;
+    static_assert(batch_rows < ManifoldBlocks::encode_chunk_rows);
+    const auto data = GenDataSet(rows, dim);
+    const auto* x = static_cast<const float*>(data->GetTensor());
+
+    auto config = tq::TieredQConfig::target_code_bits(uint32_t(dim), uint32_t(kBitsPerDim * dim));
+    config.metric = tq::TieredQMetric::l2;
+    config.manifolds = manifolds;
+    config.num_centroids = kNlist;
+    const ManifoldBlocks blocks(tq::TieredQ::train(config, x, kRows, 0));
+    REQUIRE(blocks.manifolds() == manifolds);
+
+    std::vector<uint8_t> row_manifolds(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        row_manifolds[i] = uint8_t(i % manifolds);
+    }
+    const size_t stride = blocks.codec().bytes_per_vector();
+    std::vector<uint8_t> chunked(rows * stride);
+    std::vector<uint8_t> batched(rows * stride);
+    blocks.encode(x, rows, row_manifolds.data(), chunked.data());
+    // Batches below the chunk size never split a manifold's rows.
+    for (size_t first = 0; first < rows; first += batch_rows) {
+        blocks.encode(x + first * dim, std::min(batch_rows, rows - first), row_manifolds.data() + first,
+                      batched.data() + first * stride);
+    }
+    REQUIRE(chunked == batched);
+}
+
 TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
     using knowhere::ivf_tieredq::IndexIVFTieredQ;
     // Steep spectra make models code top ranks wider than the fast-scan prefix, so they get fine tiers.

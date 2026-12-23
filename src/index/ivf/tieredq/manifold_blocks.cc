@@ -16,6 +16,7 @@
 
 #include <faiss/impl/FaissAssert.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -115,14 +116,19 @@ ManifoldBlocks::encode(const float* x, size_t count, const uint8_t* manifolds, u
         }
         const auto& sub = codec_.manifold(m);
         const size_t sub_stride = sub.bytes_per_vector();
-        std::vector<float> gathered(members.size() * d);
-        for (size_t i = 0; i < members.size(); ++i) {
-            std::memcpy(gathered.data() + i * d, x + members[i] * d, d * sizeof(float));
-        }
-        std::vector<uint8_t> local(members.size() * sub_stride);
-        sub.encode(gathered.data(), members.size(), local.data());
-        for (size_t i = 0; i < members.size(); ++i) {
-            to_global(m, local.data() + i * sub_stride, rows + members[i] * stride);
+        const size_t chunk_capacity = std::min(members.size(), encode_chunk_rows);
+        std::vector<float> gathered(chunk_capacity * d);
+        std::vector<uint8_t> local(chunk_capacity * sub_stride);
+        for (size_t first = 0; first < members.size(); first += encode_chunk_rows) {
+            const size_t chunk_rows = std::min(encode_chunk_rows, members.size() - first);
+            const size_t* chunk = members.data() + first;
+            for (size_t i = 0; i < chunk_rows; ++i) {
+                std::memcpy(gathered.data() + i * d, x + chunk[i] * d, d * sizeof(float));
+            }
+            sub.encode(gathered.data(), chunk_rows, local.data());
+            for (size_t i = 0; i < chunk_rows; ++i) {
+                to_global(m, local.data() + i * sub_stride, rows + chunk[i] * stride);
+            }
         }
     }
 }

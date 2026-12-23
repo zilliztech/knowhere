@@ -1454,36 +1454,6 @@ void TieredQ::unpack(const uint8_t* planes,size_t count,uint8_t* rows) const {
   for (size_t i=0;i<count;++i) for (size_t b=0;b<stride;++b)
     rows[i*stride+b]=planes[(i/16)*16*stride+b*16+i%16];
 }
-void TieredQ::decode(const uint8_t* payload,size_t count,float* rows) const {
-  if (!manifolds_.empty()) { decode_multi_manifold(payload,count,rows); return; }
-  const Layout layout{code_bytes()};
-  if (count && (!payload || !rows)) bad("null decoding buffer");
-  const size_t d=model_dimensions(),m=coded_dimensions(),stride=bytes_per_vector();
-  const bool lifted=config_.metric==TieredQMetric::l2;
-  std::vector<double> precise(m);
-  std::vector<float> model_row(lifted ? d : 0);
-  for (size_t i=0;i<count;++i) {
-    const uint8_t* code=payload+i*stride; const unsigned cid=code[code_bytes()];
-    if (cid>=config_.num_centroids) bad("invalid centroid id");
-    const double factor=layout.factor(code);
-    for (const auto& t:tiers_) for (uint32_t j=0;j<t.dimensions;++j) {
-      const size_t r=t.start+j; const float level=levels_[t.bits][tieredq_detail::read_wide_code(code,t.bit_offset+j*t.bits,t.bits)];
-      precise[r]=mean_[r]+factor*(double(sigma_[r])*level);
-    }
-    float* row=lifted ? model_row.data() : rows+i*d;
-    for (size_t j=0;j<d;++j) {
-      double residual=0; for (size_t r=0;r<m;++r) residual+=basis_value(j*m+r)*precise[r];
-      row[j]=float(centroids_[size_t(cid)*d+j]+residual);
-    }
-    if (!lifted) continue;
-    // Invert the lift: [x/s, .] = row * base_map^-1, and base_map^-1 is the transposed query map.
-    const size_t inputs=config_.dimensions;
-    for (size_t j=0;j<inputs;++j) {
-      double sum=0; for (size_t k=0;k<d;++k) sum+=double(row[k])*lift_query_map_[j*d+k];
-      rows[i*inputs+j]=float(sum*lift_scale_);
-    }
-  }
-}
 float TieredQ::basis_value(size_t index) const {
   if (basis_half_.empty()) return basis_[index];
   const size_t m=coded_dimensions();

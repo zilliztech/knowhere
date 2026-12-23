@@ -10,7 +10,7 @@
 //   buffers; caches built lazily on first use (encoder state, the query_weights_gemm basis) are built once under
 //   synchronization. Mutations (add, build_fast_scan, assignment, set_query_decoder / clear_query_decoder, destruction)
 //   need external synchronization against all other calls on the same object.
-// - Parallelism: training, encode and batch searches use OpenMP and follow the caller's OpenMP settings
+// - Parallelism: training, encode, decode and batch searches use OpenMP and follow the caller's OpenMP settings
 //   (OMP_NUM_THREADS / omp_set_num_threads). Do not change process-wide BLAS, OpenMP or kernel settings during calls.
 // - Encoded rows (encode, score, decode): code_bytes() packed code bytes, then metadata_bytes: the centroid id (one
 //   byte), the scale and the centroid correction (little-endian binary16 each). bytes_per_vector() is their sum.
@@ -34,7 +34,7 @@
 #include "tieredq/detail/tieredq_shared_array.h"
 
 namespace tq {
-namespace tieredq_detail { struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct EncoderData; class LazyEncoder;
+namespace tieredq_detail { struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct DecodeRows; struct DecodeScratch; struct EncoderData; class LazyEncoder;
                            struct TrainingRows;
                            struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct TieredQAccess; }
 enum class TieredQIndexMode { fast, full };
@@ -43,6 +43,10 @@ enum class TieredQKernel { automatic, scalar, avx2, avx512, neon };
 // and queries into one more dimension (whitened for the query distribution, as calibrated on the training sample),
 // where inner products rank by distance; index scores are estimates of -|q - x|^2.
 enum class TieredQMetric { inner_product, cosine, l2 };
+// What decode() reconstructs. codes: the vector the code bits and scale describe; the stored centroid correction is left
+// to the scorer. score_equivalent: adds that correction along the row's centroid c, c * (e / |c|^2), so an exact inner
+// product with the row reproduces the score of its code.
+enum class TieredQReconstruction { codes, score_equivalent };
 struct TieredQConfig {
   uint32_t dimensions = 512;
   uint32_t code_bits = 512;
@@ -161,7 +165,14 @@ class TieredQ {
   // Resident model memory: serving state, plus encoder state once encode() has built it.
   size_t memory_bytes() const;
   uint32_t model_id() const;
-  void decode(const uint8_t* payload, size_t count, float* rows) const;
+  // Reconstructs count encoded rows into count * config().dimensions floats: approximate input vectors (normalized for
+  // cosine). Parallel over row blocks outside OpenMP regions with bounded scratch per thread; a row decodes to the same
+  // values in any batch. With score_equivalent rows, up to float rounding and without a learned query decoder:
+  //   inner product: score = <q, row>;  cosine: score = <q / |q|, row>;
+  //   L2: score mapped to negative squared distance (map_scores) = 2 * (<q, row> + offset) - |q|^2.
+  // offsets (optional, count floats) receives that per-row L2 term, the code's estimate of -|x|^2 / 2; 0 otherwise.
+  void decode(const uint8_t* payload, size_t count, float* rows,
+              TieredQReconstruction mode = TieredQReconstruction::codes, float* offsets = nullptr) const;
   // Plane buffers contain ceil(count/16) complete blocks of 16 lanes.
   // Automatic packed scoring selects NEON on AArch64; explicit NEON row scoring uses scalar.
   void pack(const uint8_t* rows, size_t count, uint8_t* planes) const;
@@ -258,7 +269,13 @@ class TieredQ {
   std::vector<uint8_t> serialize_multi_manifold() const;
   static TieredQ deserialize_multi_manifold(tieredq_detail::Reader& r, TieredQConfig cfg);
   void encode_multi_manifold(const float* rows, size_t count, uint8_t* out, float* corrections) const;
-  void decode_multi_manifold(const uint8_t* payload, size_t count, float* rows) const;
+  void decode_multi_manifold(const uint8_t* payload, size_t count, float* rows, TieredQReconstruction mode,
+                             float* offsets) const;
+  void decode_rows(const tieredq_detail::DecodeRows& in, TieredQReconstruction mode) const;
+  void decode_block(const tieredq_detail::DecodeRows& in, size_t first, size_t count, TieredQReconstruction mode,
+                    tieredq_detail::DecodeScratch& scratch) const;
+  // Code levels scaled to projected-residual coordinates (coded_dimensions() floats).
+  void unpack_projected(const uint8_t* code, double factor, float* projected) const;
   TieredQQuery query_multi_manifold(const float* vector) const;
   void score_multi_manifold(const uint8_t* payload, size_t count, const TieredQQuery& query,
                             float* scores, TieredQKernel kernel) const;
@@ -608,7 +625,7 @@ class TieredQIVFIndex {
                                   float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing) const;
   std::vector<uint32_t> probe_lists_multi_manifold(const float* query, size_t nprobe, TieredQRouting routing) const;
   void write_multi_manifold(tieredq_detail::Writer& writer) const;
-  static TieredQIVFIndex read_multi_manifold(TieredQ model, tieredq_detail::Reader& reader);
+  template<class Reader> static TieredQIVFIndex read_multi_manifold(TieredQ model, Reader& reader);
   std::vector<TieredQHit> search_hits(const float* query, const TieredQQuery* weights, size_t k, size_t nprobe,
                                       TieredQPruning pruning, TieredQRouting routing) const;
   void search_rows(const float* queries, const TieredQQuery* weights, size_t rows, size_t k, size_t nprobe,

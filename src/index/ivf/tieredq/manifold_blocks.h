@@ -31,6 +31,9 @@ namespace knowhere::ivf_tieredq {
 
 class ManifoldBlocks {
  public:
+    // Rows of one manifold gathered per encode() step, bounding its scratch copies of the input.
+    static constexpr size_t encode_chunk_rows = size_t(1) << 14;
+
     // formats: persisted block formats, one per manifold; empty for this CPU's.
     explicit ManifoldBlocks(const tq::TieredQ& codec, const std::vector<uint32_t>& formats = {});
 
