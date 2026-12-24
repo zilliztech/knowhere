@@ -419,6 +419,17 @@ class InvertedIndex {
     set_external_id_mapped(bool /*mapped*/) noexcept {
     }
 
+    // Enables v11+ compact wire formats (SplitEfDimOffsets, compact postings, fp16 upper bounds, compressed row_sums).
+    void
+    set_compact_format_enabled(bool enabled) noexcept {
+        compact_format_enabled_ = enabled;
+    }
+
+    [[nodiscard]] bool
+    compact_format_enabled() const noexcept {
+        return compact_format_enabled_;
+    }
+
     // Derived caches may bind search to the scorer used during their construction.
     virtual bool
     has_matching_h2_bounds(const IndexScorerConfig&) const noexcept {
@@ -604,6 +615,9 @@ class InvertedIndex {
 
     // Statistics for the build process, which will be used to generate the prometheus metrics
     InvertedIndexBuildStats build_stats_;
+
+    // Enables v11+ compact wire formats when building/serializing; deserialize always reads both legacy and compact.
+    bool compact_format_enabled_{true};
 
     std::int64_t index_id_{0};
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)

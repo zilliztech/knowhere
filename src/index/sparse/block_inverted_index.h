@@ -1180,7 +1180,9 @@ BlockInvertedIndex<DType, QType, MetricType>::build_raw_index(MemoryIOReader& re
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
         }
-        this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        if (this->compact_format_enabled_) {
+            this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        }
     }
 }
 
@@ -1266,6 +1268,65 @@ BlockInvertedIndex<DType, QType, MetricType>::build_block_index(std::span<uint32
         index_container_ = std::make_unique<FileBinaryContainer>(backed_filename + ".block_index");
     } else {
         index_container_ = std::make_unique<MemBinaryContainer>();
+    }
+
+    if (!this->compact_format_enabled_) {
+        use_compact_posting_format_ = false;
+        has_merged_block_max_ = false;
+        split_ef_dim_offsets_ = {};
+
+        const size_t concurrency = GetParallelBuildConcurrency(this->nr_inner_dims_);
+        std::vector<PostingEncodeWorkspace> workspaces(concurrency);
+        std::vector<size_t> posting_offsets(this->nr_inner_dims_ + 1, 0);
+
+        constexpr size_t posting_encode_batch_size = 8192;
+        auto encode_all_posting_lists = [&](auto&& consume_encoded) {
+            std::atomic<size_t> next_dim{0};
+            parallel_for_workers(concurrency, [&](size_t worker_id) {
+                auto& workspace = workspaces[worker_id];
+                for (;;) {
+                    const size_t begin = next_dim.fetch_add(posting_encode_batch_size, std::memory_order_relaxed);
+                    if (begin >= this->nr_inner_dims_) {
+                        break;
+                    }
+                    const size_t end = begin + std::min(posting_encode_batch_size, this->nr_inner_dims_ - begin);
+                    for (size_t i = begin; i < end; ++i) {
+                        const auto offset = raw_index_offsets[i];
+                        const size_t count = raw_index_offsets[i + 1] - offset;
+                        EncodePostingList<MetricType, QType>(block_codec_, raw_index_ids.subspan(offset, count),
+                                                             raw_index_vals.subspan(offset, count), workspace);
+                        consume_encoded(i, workspace.encoded);
+                    }
+                }
+            });
+        };
+
+        encode_all_posting_lists(
+            [&](size_t i, const std::vector<uint8_t>& encoded) { posting_offsets[i + 1] = encoded.size(); });
+
+        for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
+            posting_offsets[i + 1] += posting_offsets[i];
+        }
+
+        constexpr size_t padding_size = 16;
+        const auto offsets_byte_size = posting_offsets.size() * sizeof(size_t);
+        index_container_->resize(offsets_byte_size + posting_offsets.back() + padding_size);
+        index_container_->seal();
+
+        auto* data_ptr = index_container_->data();
+        std::memcpy(data_ptr, posting_offsets.data(), offsets_byte_size);
+
+        encode_all_posting_lists([&](size_t i, const std::vector<uint8_t>& encoded) {
+            const size_t encoded_size = posting_offsets[i + 1] - posting_offsets[i];
+            assert(encoded.size() == encoded_size);
+            std::memcpy(data_ptr + offsets_byte_size + posting_offsets[i], encoded.data(), encoded_size);
+        });
+        std::memset(data_ptr + offsets_byte_size + posting_offsets.back(), 0, padding_size);
+
+        posting_blocks_dim_offsets_ = std::span<size_t>(reinterpret_cast<size_t*>(data_ptr), this->nr_inner_dims_ + 1);
+        posting_blocks_data_ =
+            std::span<uint8_t>(data_ptr + offsets_byte_size, index_container_->size() - offsets_byte_size);
+        return;
     }
 
     use_compact_posting_format_ = true;
@@ -1569,29 +1630,31 @@ BlockInvertedIndex<DType, QType, MetricType>::add(const SparseRow<DType>* data, 
             }
             this->meta_data_.max_score_per_dim_[i] = max_score;
         });
-        const bool fp16_max_scores = this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        const bool fp16_max_scores =
+            this->compact_format_enabled_ && this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
         LOG_KNOWHERE_INFO_ << "BlockInvertedIndex max scores per dimension built: count=" << this->nr_inner_dims_
                            << ", fp16=" << fp16_max_scores
                            << ", bytes=" << this->meta_data_.max_score_per_dim_byte_size();
     }
 
-    // Build compact block index. Merge rounded-up fp16 block-max into multi-block postings only when all
-    // upper bounds fit safely in finite fp16 (<= 65504); otherwise fall back to separate float32 BLOCK_MAX_SCORES
-    // to prevent +inf -> NaN cancellation in BlockMaxWandSearcher.
+    // Build compact block index when enabled (v11+). Merge rounded-up fp16 block-max into multi-block postings only
+    // when all upper bounds fit safely in finite fp16 (<= 65504); otherwise fall back to separate float32
+    // BLOCK_MAX_SCORES to prevent +inf -> NaN cancellation in BlockMaxWandSearcher.
     bool merge_block_max = false;
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
-        merge_block_max = (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) != 0 &&
+        merge_block_max = this->compact_format_enabled_ &&
+                          (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) != 0 &&
                           this->meta_data_.can_encode_finite_fp16_upper_bounds();
         if (!merge_block_max) {
             build_block_max_data(raw_index_ids, raw_index_vals, raw_index_offsets, false, "");
-            LOG_KNOWHERE_INFO_ << "BlockInvertedIndex falling back to separate float32 block max data: blocks="
+            LOG_KNOWHERE_INFO_ << "BlockInvertedIndex building separate float32 block max data: blocks="
                                << this->meta_data_.block_max_data_.block_max_ids_.size()
                                << ", bytes=" << this->meta_data_.block_max_data_.container_->size();
         }
     }
     build_block_index(raw_index_ids, raw_index_vals, raw_index_offsets, false, "", merge_block_max);
 
-    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
         this->meta_data_.row_sums_.compress_in_place();
         LOG_KNOWHERE_INFO_ << "BlockInvertedIndex row_sums compressed: mode="
                            << static_cast<int>(this->meta_data_.row_sums_.mode())
@@ -1635,10 +1698,12 @@ BlockInvertedIndex<DType, QType, MetricType>::build_from_raw_data(MemoryIOReader
     build_raw_index(reader, raw_index_container, raw_index_ids, raw_index_vals, raw_index_offsets, enable_mmap,
                     backed_filename);
 
-    LOG_KNOWHERE_INFO_ << "Building compact block compressed index";
+    LOG_KNOWHERE_INFO_ << (this->compact_format_enabled_ ? "Building compact block compressed index"
+                                                         : "Building legacy block compressed index");
     bool merge_block_max = false;
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
-        merge_block_max = (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) != 0 &&
+        merge_block_max = this->compact_format_enabled_ &&
+                          (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) != 0 &&
                           this->meta_data_.can_encode_finite_fp16_upper_bounds();
         if (!merge_block_max) {
             build_block_max_data(raw_index_ids, raw_index_vals, raw_index_offsets, enable_mmap, backed_filename);
@@ -1646,7 +1711,7 @@ BlockInvertedIndex<DType, QType, MetricType>::build_from_raw_data(MemoryIOReader
     }
     build_block_index(raw_index_ids, raw_index_vals, raw_index_offsets, enable_mmap, backed_filename, merge_block_max);
 
-    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
         this->meta_data_.row_sums_.compress_in_place();
     }
 

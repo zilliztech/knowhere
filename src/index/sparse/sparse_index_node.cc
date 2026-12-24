@@ -849,6 +849,7 @@ class SparseInvertedIndexNode : public IndexNode {
                     }
                 }
             }
+            index->set_compact_format_enabled(index_version_ >= kCompactSparseFormatMinVersion);
             if (inverted_index_algo == "BLOCK_MAX_MAXSCORE" || inverted_index_algo == "BLOCK_MAX_WAND") {
                 index->set_build_algo(inverted_index_algo, cfg.block_max_block_size.value_or(128));
             } else {
@@ -1131,6 +1132,7 @@ class SparseInvertedIndexNode : public IndexNode {
     static constexpr int32_t kBm25AutoU8MinVersion = 11;
     static constexpr int32_t kBlockAdaptiveDefaultMinVersion = 11;
     static constexpr int32_t kSindiMphfSectionMinVersion = 11;
+    static constexpr int32_t kCompactSparseFormatMinVersion = 11;
 
     /**
      * @brief Prepare search parameters
