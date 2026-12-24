@@ -82,6 +82,40 @@ TEST_CASE("Sealed build tensors transfer once and borrowed tensors remain availa
     CHECK(borrowed->GetTensor() == data);
 }
 
+TEST_CASE("Converted tensors own the converted rows and preserve metadata", "[dataset]") {
+    const float rows[] = {3.0f, 4.0f, 0.0f, 2.0f};
+    auto input = knowhere::GenDataSet(2, 2, rows, 7);
+    auto [normalized, norms] = knowhere::CopyAndNormalizeDataset<knowhere::fp32>(input);
+    REQUIRE(norms == std::vector<float>{5.0f, 2.0f});
+    REQUIRE(normalized->GetTensor() != input->GetTensor());
+    REQUIRE(static_cast<const float*>(normalized->GetTensor())[0] == Catch::Approx(0.6f));
+    REQUIRE(rows[0] == 3.0f);
+
+    auto dense = knowhere::data_type_conversion<float, float>(*input, 1, 1, 3);
+    const auto* values = static_cast<const float*>(dense->GetTensor());
+    REQUIRE(dense->GetTensorBeginId() == 8);
+    REQUIRE(dense->GetDim() == 3);
+    REQUIRE(values[1] == 2.0f);
+    REQUIRE(values[2] == 0.0f);
+
+    const float* chunks[] = {rows, rows + 2};
+    auto chunked = knowhere::GenDataSet(2, 2, chunks);
+    chunked->SetIsChunk(true);
+    chunked->SetNumChunk(2);
+    REQUIRE_THROWS_AS((knowhere::data_type_conversion<float, float>(*chunked)), std::runtime_error);
+    const size_t offsets[] = {0, 1, 2};
+    chunked->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(offsets));
+    auto converted = knowhere::data_type_conversion<float, float>(*chunked);
+    REQUIRE(converted->GetIsChunk());
+    REQUIRE(converted->GetNumChunk() == 2);
+    const auto* table = static_cast<float* const*>(converted->GetTensor());
+    REQUIRE(table[0][0] == 3.0f);
+    REQUIRE(table[1][1] == 2.0f);
+    const auto* copied = converted->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+    REQUIRE(copied != offsets);
+    REQUIRE(copied[2] == 2);
+}
+
 TEST_CASE("Test Vector Normalization", "[normalize]") {
     using Catch::Approx;
 

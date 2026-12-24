@@ -26,9 +26,9 @@ class KmeansConfig : public BaseConfig {
             .allow_empty_without_default()
             .for_cluster();
         KNOWHERE_CONFIG_DECLARE_FIELD(num_build_thread)
-            .description("number of build threads for clustering")
+            .description("number of build threads for clustering (0 uses the default)")
             .allow_empty_without_default()
-            .set_range(1, 2048)
+            .set_range(0, 2048)
             .for_cluster();
         KNOWHERE_CONFIG_DECLARE_FIELD(num_clusters)
             .description("the number of clusters")

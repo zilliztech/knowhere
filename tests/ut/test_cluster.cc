@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <future>
 #include <limits>
 #include <optional>
 #include <thread>
@@ -20,6 +21,7 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "cluster/kmeans/compaction.h"
 #include "faiss/Clustering.h"
 #include "faiss/IndexFlat.h"
 #include "faiss/SuperKMeans.h"
@@ -377,6 +379,17 @@ TEST_CASE("Owned centroid tensors release arrays with their element type", "[clu
         result.reset();
         REQUIRE(destructions == 4);
     }
+    SECTION("restoring ownership after a same-address raw reset keeps the original deleter") {
+        auto result = GenResultDataSet(2, 2, make_tensor(4));
+        const auto* original = result->GetTensor();
+        result->SetIsOwner(false);
+        result->SetTensor(original);
+        REQUIRE(result->GetTensor() == original);
+        REQUIRE(destructions == 0);
+        result->SetIsOwner(true);
+        result.reset();
+        REQUIRE(destructions == 4);
+    }
     SECTION("new chunk metadata does not change destruction of the previous dense array") {
         auto dense = std::make_unique<float[]>(2);
         dense[0] = dense[1] = 1.0f;
@@ -530,6 +543,17 @@ RunFaissKmeansExtensionSuite(const std::string& metric_name) {
         {"compaction_max_rows", 28},
         {"compaction_min_rows_ratio", 0.5f},
     };
+    auto wrong_cfg = plan_cfg;
+    wrong_cfg["metric_type"] = wrong_metric;
+    REQUIRE(cluster.BuildCompactionPlan(counts, wrong_cfg).error() == Status::invalid_args);
+    wrong_cfg["metric_type"] = "invalid";
+    REQUIRE(cluster.BuildCompactionPlan(counts, wrong_cfg).error() == Status::invalid_metric_type);
+    REQUIRE(cluster.BuildCompactionPlan({1, 2}, plan_cfg).error() == Status::invalid_args);
+    REQUIRE(cluster.BuildCompactionPlan({std::numeric_limits<uint64_t>::max(), 1, 0, 0}, plan_cfg).error() ==
+            Status::arithmetic_overflow);
+    auto full = cluster.BuildCompactionPlan({std::numeric_limits<uint64_t>::max() - 1, 1, 0, 0}, plan_cfg);
+    REQUIRE(full.has_value());
+    REQUIRE(full.value().row_count == std::numeric_limits<uint64_t>::max());
     auto plan_res = cluster.BuildCompactionPlan(counts, plan_cfg);
     REQUIRE(plan_res.has_value());
     REQUIRE(plan_res.value().row_count == expected_total);
@@ -638,19 +662,40 @@ TEST_CASE(
     std::vector<float> s1(32 * 4, 10.0f);
     auto ds0 = GenDataSet(32, 4, s0.data());
     auto ds1 = GenDataSet(32, 4, s1.data());
-    Json stream_cfg = {{"num_clusters", 1}, {"num_iter", 2}, {"metric_type", metric::L2}};
+    Json stream_cfg = {{"num_clusters", 1}, {"num_iter", 2}, {"num_build_thread", 0}, {"metric_type", metric::L2}};
     REQUIRE(stream_cluster.Train(*ds0, stream_cfg).has_value());
 
-    std::thread t1([&] { REQUIRE(stream_cluster.Train(*ds0, stream_cfg).has_value()); });
-    std::thread t2([&] { REQUIRE(stream_cluster.Train(*ds1, stream_cfg).has_value()); });
-    std::thread t3([&] {
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    auto train = [&](const DataSetPtr& batch) {
+        ready.wait();
+        return stream_cluster.Train(*batch, stream_cfg).has_value();
+    };
+    auto first = std::async(std::launch::async, train, ds0);
+    auto second = std::async(std::launch::async, train, ds1);
+    auto reader = std::async(std::launch::async, [&] {
+        ready.wait();
         for (int i = 0; i < 10; ++i) {
-            REQUIRE(stream_cluster.Assign(*ds0).has_value());
+            auto ids = stream_cluster.Assign(*ds0);
+            auto centers = stream_cluster.GetCentroids();
+            auto plan = stream_cluster.BuildCompactionPlan({32}, {{"compaction_max_rows", 64}});
+            if (!ids.has_value() || !centers.has_value() || !plan.has_value() || centers.value()->GetRows() != 1 ||
+                centers.value()->GetDim() != 4 || plan.value().centroid_groups.size() != 1 ||
+                plan.value().centroid_groups.front().rows != 32) {
+                return false;
+            }
+            const auto* center = static_cast<const float*>(centers.value()->GetTensor());
+            if (!std::all_of(center, center + 4, [&](float v) { return v == center[0]; }) ||
+                !(center[0] >= 0.0f && center[0] <= 5.0f)) {
+                return false;
+            }
         }
+        return true;
     });
-    t1.join();
-    t2.join();
-    t3.join();
+    start.set_value();
+    REQUIRE(first.get());
+    REQUIRE(second.get());
+    REQUIRE(reader.get());
     auto merged_c = stream_cluster.GetCentroids();
     REQUIRE(merged_c.has_value());
     const float c0 = static_cast<const float*>(merged_c.value()->GetTensor())[0];
@@ -679,4 +724,23 @@ TEST_CASE(
     auto cos_assigned = cos_cluster.Assign(*GenDataSet(1, 2, pos_query.data()));
     REQUIRE(cos_assigned.has_value());
     REQUIRE(static_cast<const uint32_t*>(cos_assigned.value()->GetTensor())[0] == unit_cid);
+}
+
+TEST_CASE("Compaction absorbs a tail into the nearest group with capacity", "[cluster][cluster_api]") {
+    using knowhere::kmeans_detail::GroupBin;
+    // The closest group (anchor 1) is full. Anchor 3 is nearer than 8.
+    std::vector<GroupBin> bins = {{6, 8, {8}}, {9, 1, {1}}, {7, 3, {3}}, {3, 0, {0}}};
+    auto distance = [](uint32_t lhs, uint32_t rhs) { return std::abs(double(lhs) - double(rhs)); };
+    knowhere::kmeans_detail::AbsorbUnderfilledBins(bins, 5, 10, distance);
+    REQUIRE(bins.size() == 3);
+    REQUIRE(bins[0].rows == 6);
+    REQUIRE(bins[1].rows == 9);
+    REQUIRE(bins[2].rows == 10);
+    REQUIRE(bins[2].members == std::vector<uint32_t>{3, 0});
+
+    bins = {{8, 1, {1}}, {3, 2, {2}}};
+    knowhere::kmeans_detail::AbsorbUnderfilledBins(bins, 5, 10, distance);
+    REQUIRE(bins.size() == 2);
+    REQUIRE(bins[1].members == std::vector<uint32_t>{2});
+    REQUIRE(bins[1].rows == 3);
 }
