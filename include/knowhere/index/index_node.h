@@ -709,6 +709,18 @@ class IndexNode : public Object {
         return count;
     }
 
+    // A backend row outside the public bitmap is excluded, just as in BitsetView::test().
+    static void
+    CountUnmappedBitset(BitsetView& bitset, size_t offset, size_t rows) {
+        const auto start = std::min(bitset.id_offset(), bitset.num_bits());
+        bitset.count_filtered_bits(start + std::min(offset, bitset.num_bits() - start), rows);
+        if (bitset.size() < rows) {
+            const auto missing = rows - bitset.size();
+            bitset.set_vector_count(rows);
+            bitset.set_filter_count(bitset.count() + missing);
+        }
+    }
+
     void
     CalcBitsetCount(BitsetView& bitset, const IdMap& id_map, size_t offset = 0,
                     size_t bitset_count = std::numeric_limits<size_t>::max()) const {
@@ -819,29 +831,33 @@ class IndexNode : public Object {
         const auto scoped_count = count_to_check(total, offset, bitset_count);
         // Vector indexes intersect the public filter with public validity.
         if (valid_bitmap.empty()) {
-            bitset.count_filtered_bits(offset, scoped_count);
-        } else {
-            bitset.count_filtered_bits(offset, scoped_count, valid_bitmap);
-        }
-        if (offset != 0 || bitset_count != std::numeric_limits<size_t>::max()) {
-            return;
-        }
-        if (!valid_bitmap.empty()) {
-            if (valid_bitmap.size() <= bitset.num_bits()) {
+            // Caller-supplied maps may repeat or omit public IDs.
+            if (bitset.has_out_ids() && id_map.InToOutIds().empty()) {
+                size_t filtered = 0;
+                for (size_t i = 0; i < scoped_count; ++i) {
+                    filtered += bitset.test(offset + i);
+                }
+                bitset.set_vector_count(scoped_count);
+                bitset.set_filter_count(filtered);
                 return;
             }
-            auto filter_count = bitset.count();
-            filter_count += CountBitmapBits(valid_bitmap, bitset.num_bits(), valid_bitmap.size() - bitset.num_bits());
-            bitset.set_vector_count(count > 0 ? static_cast<size_t>(count) : bitset.size());
-            bitset.set_filter_count(std::min(filter_count, bitset.size()));
+            if (count > 0) {
+                CountUnmappedBitset(bitset, offset, scoped_count);
+            } else {
+                bitset.count_filtered_bits(bitset.id_offset() + offset, scoped_count);
+            }
             return;
         }
-        if (count > 0 && static_cast<size_t>(count) > bitset.num_bits()) {
-            auto filter_count = bitset.count();
-            bitset.set_vector_count(static_cast<size_t>(count));
-            bitset.set_filter_count(
-                std::min(filter_count + static_cast<size_t>(count) - bitset.num_bits(), bitset.size()));
+
+        bitset.count_filtered_bits(offset, scoped_count, valid_bitmap);
+        if (offset != 0 || bitset_count != std::numeric_limits<size_t>::max() ||
+            valid_bitmap.size() <= bitset.num_bits()) {
+            return;
         }
+        auto filter_count = bitset.count();
+        filter_count += CountBitmapBits(valid_bitmap, bitset.num_bits(), valid_bitmap.size() - bitset.num_bits());
+        bitset.set_vector_count(count > 0 ? static_cast<size_t>(count) : bitset.size());
+        bitset.set_filter_count(std::min(filter_count, bitset.size()));
     }
 
     // Base ANN result id map. Base-vector EmbList stages keep compact ids until

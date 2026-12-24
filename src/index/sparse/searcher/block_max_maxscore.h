@@ -10,6 +10,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cassert>
 #include <utility>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "index/sparse/block_max_data.h"
 #include "index/sparse/scorer.h"
 #include "index/sparse/searcher/bulk_simd.h"
+#include "index/sparse/searcher/maxscore_filter.h"
 #include "index/sparse/searcher/searcher.h"
 #include "knowhere/bitsetview.h"
 
@@ -79,13 +82,13 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     explicit BlockMaxMaxScoreSearcher(const IndexType& index, std::vector<std::pair<uint32_t, float>>& query,
                                       const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
                                       const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio,
-                                      size_t bulk_query_nnz_threshold)
+                                      size_t bulk_query_nnz_threshold,
+                                      float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
-          filter_bounds_(GetFilterBounds(bitset, max_vec_id)),
+          filter_(bitset, max_vec_id, shared_filter_threshold),
           bm25_context_(index.get_row_sums(), *search_scorer),
           cursors_([&]() {
-              auto cursors =
-                  make_cursors(index, query, search_scorer, bm25_context_, bitset, dim_max_score_ratio, filter_bounds_);
+              auto cursors = make_cursors(index, query, search_scorer, bm25_context_, filter_, dim_max_score_ratio);
               // Prefer cheaper high-impact lists as essential, just as in DAAT MaxScore.
               std::vector<size_t> order(cursors.size());
               for (size_t i = 0; i < order.size(); ++i) {
@@ -105,10 +108,10 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
               }
               return sorted;
           }()),
-          max_vec_id_(filter_bounds_.upper_bound),
+          max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
           bulk_query_nnz_threshold_(bulk_query_nnz_threshold),
-          filter_mode_(GetPostingFilterMode(bitset, max_vec_id_)) {
+          filter_mode_(GetPostingFilterMode(bitset, max_vec_id)) {
     }
 
     void
@@ -136,7 +139,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         return upper_bounds;
     }
 
-    template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
+    template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted_linear() {
         auto upper_bounds = calc_upper_bounds();
@@ -149,59 +152,68 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
                                     })).vec_id();
 
         while (ne_start_cursor_id > 0 && curr_cand_vec_id < max_vec_id_) {
+            if constexpr (SharedFilter) {
+                curr_cand_vec_id = filter_.advance(curr_cand_vec_id);
+                if (curr_cand_vec_id >= max_vec_id_) {
+                    return;
+                }
+            }
             float score = 0;
             uint32_t next_cand_vec_id = max_vec_id_;
             float doc_norm = 0.0F;
-            if constexpr (ScorerType == IndexScorerType::BM25) {
+            if constexpr (ScorerType == IndexScorerType::BM25 && !SharedFilter) {
                 doc_norm = bm25_context_.doc_norm(curr_cand_vec_id);
             }
 
-            auto score_term = [&](Cursor& cursor) -> float {
+            auto score_term = [&](Cursor& cursor, float norm) -> float {
                 if constexpr (ScorerType == IndexScorerType::BM25) {
                     const float tf = static_cast<float>(cursor.index_cursor.val());
-                    return bm25_context_.score(cursor.qval_p1, tf, doc_norm);
+                    return bm25_context_.score(cursor.qval_p1, tf, norm);
                 } else {
                     return cursor.score();
                 }
             };
 
-            // score essential list and find next
-            for (size_t i = 0; i < ne_start_cursor_id; ++i) {
-                if (cursors_[i].vec_id() == curr_cand_vec_id) {
-                    score += score_term(cursors_[i]);
-                    cursors_[i].template next<FilterMode>();
+            if constexpr (SharedFilter) {
+                if (!filter_.score_one<ScorerType>(cursors_.data(), ne_start_cursor_id, curr_cand_vec_id,
+                                                   next_cand_vec_id, score, doc_norm, bm25_context_, score_term)) {
+                    curr_cand_vec_id = next_cand_vec_id;
+                    continue;
                 }
-                if (cursors_[i].vec_id() < next_cand_vec_id) {
-                    next_cand_vec_id = cursors_[i].vec_id();
+            } else {
+                // score essential list and find next
+                for (size_t i = 0; i < ne_start_cursor_id; ++i) {
+                    if (cursors_[i].vec_id() == curr_cand_vec_id) {
+                        score += score_term(cursors_[i], doc_norm);
+                        cursors_[i].template next<FilterMode>();
+                    }
+                    if (cursors_[i].vec_id() < next_cand_vec_id) {
+                        next_cand_vec_id = cursors_[i].vec_id();
+                    }
                 }
             }
 
-            auto new_score = score + upper_bounds[ne_start_cursor_id];
-            if (new_score > threshold) {
-                // update block index for non-essential list and check block upper bound
+            if (score + upper_bounds[ne_start_cursor_id] > threshold) {
+                // Bounds are scaled for pruning. Never add them into the actual posting score.
+                float remaining_block_bound = 0.0F;
                 for (size_t i = ne_start_cursor_id; i < cursors_.size(); ++i) {
-                    if (cursors_[i].block_max_vec_id() < curr_cand_vec_id) {
-                        cursors_[i].block_max_next_geq(curr_cand_vec_id);
+                    auto& cursor = cursors_[i];
+                    if (cursor.block_max_vec_id() < curr_cand_vec_id) {
+                        cursor.block_max_next_geq(curr_cand_vec_id);
                     }
-                    new_score -= cursors_[i].max_score - cursors_[i].block_max_score();
-                    if (new_score <= threshold) {
+                    remaining_block_bound += cursor.block_max_score();
+                    if (score + remaining_block_bound + upper_bounds[i + 1] <= threshold) {
                         break;
                     }
                 }
-                if (new_score > threshold) {
-                    // try to complete evaluation with non-essential lists
-                    for (size_t i = ne_start_cursor_id; i < cursors_.size(); ++i) {
-                        cursors_[i].template next_geq<FilterMode>(curr_cand_vec_id);
-                        if (cursors_[i].vec_id() == curr_cand_vec_id) {
-                            new_score += score_term(cursors_[i]);
-                        }
-                        new_score -= cursors_[i].block_max_score();
-
-                        if (new_score <= threshold) {
-                            break;
-                        }
+                for (size_t i = ne_start_cursor_id; i < cursors_.size() && score + remaining_block_bound > threshold;
+                     ++i) {
+                    auto& cursor = cursors_[i];
+                    cursor.template next_geq<FilterMode>(curr_cand_vec_id);
+                    if (cursor.vec_id() == curr_cand_vec_id) {
+                        score += score_term(cursor, doc_norm);
                     }
-                    score = new_score;
+                    remaining_block_bound -= cursor.block_max_score();
                 }
                 if (score > threshold) {
                     topk_.Push(score, curr_cand_vec_id);
@@ -216,7 +228,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         }
     }
 
-    template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
+    template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted_bulk() {
         // Batch essential postings in a fixed-size inner window. Non-essential block maxima are cached over their
@@ -307,6 +319,12 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
             }
             topk_.Push(score, vec_id);
         };
+
+        if constexpr (SharedFilter) {
+            filter_.score_bulk<ScorerType>(cursors_.data(), essential_count, bm25_context_, score_term,
+                                           complete_candidate, update_non_essential_lists);
+            return;
+        }
 
         // Keep these buffers uninitialized for queries that reduce to a single essential posting list.
         std::array<float, kBulkWindowSize> window_scores;
@@ -407,19 +425,23 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         }
     }
 
-    template <IndexScorerType ScorerType, PostingFilterMode FilterMode>
+    template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted() {
         if (cursors_.size() >= bulk_query_nnz_threshold_) {
-            run_sorted_bulk<ScorerType, FilterMode>();
+            run_sorted_bulk<ScorerType, FilterMode, SharedFilter>();
         } else {
-            run_sorted_linear<ScorerType, FilterMode>();
+            run_sorted_linear<ScorerType, FilterMode, SharedFilter>();
         }
     }
 
     template <IndexScorerType ScorerType>
     void
     run_sorted_dispatch() {
+        if (filter_.shared) {
+            run_sorted<ScorerType, PostingFilterMode::None, true>();
+            return;
+        }
         // TODO: Check whether template-based handling of filter_mode_ is really needed, or whether passing
         // filter_mode_ directly as a field to the hot path performs equally well.
         switch (filter_mode_) {
@@ -438,19 +460,22 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     static std::vector<Cursor>
     make_cursors(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                  const std::shared_ptr<IndexScorer>& index_scorer, const BM25ScoringContext& bm25_context,
-                 const BitsetView& bitset, float dim_max_score_ratio, const FilterBounds& filter_bounds) {
+                 const MaxScoreFilter& filter, float dim_max_score_ratio) {
+        if (filter.bounds.lower_bound >= filter.bounds.upper_bound) {
+            return {};
+        }
         std::vector<Cursor> cursors;
         cursors.reserve(query.size());
         for (const auto& [dim_id, dim_val] : query) {
-            cursors.push_back(Cursor{
-                GetFilteredPostingListCursor(index, dim_id, bitset, filter_bounds), index_scorer->dim_scorer(dim_val),
-                dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val), index.get_block_max_data_cursor(dim_id),
-                dim_val, bm25_context.query_component(dim_val)});
+            cursors.push_back(Cursor{filter.posting_cursor(index, dim_id), index_scorer->dim_scorer(dim_val),
+                                     dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val),
+                                     index.get_block_max_data_cursor(dim_id), dim_val * dim_max_score_ratio,
+                                     bm25_context.query_component(dim_val)});
         }
         return cursors;
     }
 
-    FilterBounds filter_bounds_;
+    MaxScoreFilter filter_;
     BM25ScoringContext bm25_context_;
     std::vector<Cursor> cursors_;
     uint32_t max_vec_id_;

@@ -253,6 +253,58 @@ TEST_CASE("Nullable Index retains the caller's query boundary", "[nullable][api]
     REQUIRE(prepared.value().bitset.test(2));
 }
 
+TEST_CASE("Exact bitset counts exclude missing rows in a shifted window", "[nullable][bitset][api]") {
+    NullableFakeIndexNode node;
+    node.exact_filter_count = true;
+    node.payload_count = 6;
+    const uint8_t bits[] = {0x41};  // Public IDs 0 and 6 are excluded.
+    BitsetView input(bits, 8);
+    input.set_id_offset(4);
+    auto prepared = node.PrepareBitset(input);
+    REQUIRE(prepared.has_value());
+    const auto& view = prepared.value().bitset;
+    REQUIRE(view.size() == 6);
+    REQUIRE(view.count() == 3);  // Public ID 6 and two rows past the bitmap.
+
+    auto partial = input;
+    node.CountFilterRange(partial, 2, 4);
+    REQUIRE(partial.size() == 4);
+    REQUIRE(partial.count() == 3);
+
+    auto past_end = input;
+    node.CountFilterRange(past_end, 4, 4);
+    REQUIRE(past_end.size() == 2);  // Clipped by the backend row count.
+    REQUIRE(past_end.count() == 2);
+}
+
+TEST_CASE("Exact bitset counts preserve caller mappings and respect backend ranges", "[nullable][bitset][api]") {
+    const auto storage = GENERATE(IdArray::Type::ARRAY, IdArray::Type::APPEND_ARRAY);
+    NullableFakeIndexNode node;
+    node.exact_filter_count = true;
+    node.payload_count = 12;
+    const std::vector<int32_t> ids{7, 1, -1, 8, 0, 1, 2, 9, 4, 8};
+    IdArray map;
+    map.SetType(storage);
+    if (map.is_array()) {
+        map.Set(ids.data(), ids.size());
+    } else {
+        map.Append(ids.data(), ids.size());
+    }
+
+    const uint8_t bits[] = {0xfd, 0xfe};  // Only public IDs 1 and 8 are visible.
+    BitsetView input(bits, 9, 7);
+    input.set_out_ids(map, ids.size());
+    input.set_id_offset(1);
+    auto prepared = node.PrepareBitset(input);
+    REQUIRE(prepared.has_value());
+    auto& view = prepared.value().bitset;
+    REQUIRE(view.has_out_ids());
+    REQUIRE(view.size() == 12);
+    REQUIRE(view.count() == 8);  // Backend IDs 0, 2, 4 and 8 are visible.
+    node.CountFilterRange(view, 2, 5);
+    REQUIRE(view.count() == 3);
+}
+
 TEST_CASE("Nullable Index short validity preserves query counts and NULL tails", "[nullable][api]") {
     for (const size_t extent : {1, 7, 8, 9, 63, 64, 65}) {
         const size_t rows = extent + 129;

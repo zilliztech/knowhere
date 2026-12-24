@@ -240,13 +240,11 @@ class BlockInvertedIndexCursor {
         skip_filtered_ids();
     }
 
-    // No-filter MaxScore queries can omit both the upper-bound check and the
-    // filter-state branch from every posting advance. The cursor is created
-    // without filter bounds for this path, so the index universe is its bound.
+    // The shared filter enforces the upper bound within a block. Block decoding
+    // still skips blocks that start beyond the last candidate.
     void
     next_unfiltered() {
         assert(bitset_.empty());
-        assert(valid_upper_bound_ == universe_);
         ++pos_in_block_;
         if (pos_in_block_ == cur_block_size_) [[unlikely]] {
             if (cur_block_ + 1 == nr_blocks_) {
@@ -300,7 +298,6 @@ class BlockInvertedIndexCursor {
     void
     next_geq_unfiltered(uint32_t lower_bound) {
         assert(bitset_.empty());
-        assert(valid_upper_bound_ == universe_);
         if (lower_bound <= cur_vec_id_) {
             return;
         }
@@ -309,7 +306,10 @@ class BlockInvertedIndexCursor {
                 cur_vec_id_ = universe_;
                 return;
             }
-            decode_vecids_block(lower_bound_block(cur_block_ + 1, lower_bound));
+            // Adjacent filter hits often only cross one block. Avoid a binary
+            // search of the whole remaining posting list for these short seeks.
+            const auto next = cur_block_ + 1;
+            decode_vecids_block(block_maxid(next) >= lower_bound ? next : lower_bound_block(next + 1, lower_bound));
         }
         advance_to(lower_bound);
     }

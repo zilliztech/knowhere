@@ -4,6 +4,7 @@
 
 #include "index/sparse/block_max_data.h"
 #include "index/sparse/inverted_index.h"
+#include "index/sparse/posting_list_seek.h"
 #include "index/sparse/scorer.h"
 #include "knowhere/bitsetview.h"
 
@@ -62,8 +63,7 @@ class GrowableInvertedIndexCursor {
 
     void
     next_geq_unfiltered(uint32_t vec_id) {
-        const auto begin = plist_ids_.begin() + std::min(pos_, plist_size_);
-        pos_ = static_cast<size_t>(std::lower_bound(begin, plist_ids_.end(), vec_id) - plist_ids_.begin());
+        pos_ = SeekUnfilteredPosting(plist_ids_, pos_, vec_id);
         update_cur_vec_id();
     }
 

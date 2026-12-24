@@ -14,6 +14,7 @@
 
 #include "index/sparse/scorer.h"
 #include "index/sparse/searcher/searcher.h"
+#include "index/sparse/searcher/wand_filter.h"
 #include "knowhere/bitsetview.h"
 
 namespace knowhere::sparse::inverted {
@@ -57,15 +58,15 @@ class DaatWandSearcher : public RankedSearcher {
 
     explicit DaatWandSearcher(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                               const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
-                              const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio)
+                              const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio,
+                              float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
-          filter_bounds_(GetFilterBounds(bitset, max_vec_id)),
+          filter_(bitset, max_vec_id, shared_filter_threshold),
           bm25_context_(index.get_row_sums(), *search_scorer),
-          cursors_(
-              make_cursors(index, query, search_scorer, bm25_context_, bitset, dim_max_score_ratio, filter_bounds_)),
-          max_vec_id_(filter_bounds_.upper_bound),
+          cursors_(make_cursors(index, query, search_scorer, bm25_context_, filter_, dim_max_score_ratio)),
+          max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
-          filter_mode_(GetPostingFilterMode(bitset, max_vec_id_)) {
+          filter_mode_(GetPostingFilterMode(bitset, max_vec_id)) {
     }
 
     void
@@ -162,6 +163,10 @@ class DaatWandSearcher : public RankedSearcher {
     template <IndexScorerType ScorerType>
     void
     run_dispatch() {
+        if (filter_.shared) {
+            RunSharedWand<ScorerType, false>(filter_, cursors_, bm25_context_, topk_);
+            return;
+        }
         switch (filter_mode_) {
             case PostingFilterMode::None:
                 run<ScorerType, PostingFilterMode::None>();
@@ -178,18 +183,21 @@ class DaatWandSearcher : public RankedSearcher {
     static std::vector<Cursor>
     make_cursors(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                  const std::shared_ptr<IndexScorer>& index_scorer, const BM25ScoringContext& bm25_context,
-                 const BitsetView& bitset, float dim_max_score_ratio, const FilterBounds& filter_bounds) {
+                 const SharedFilter& filter, float dim_max_score_ratio) {
+        if (filter.bounds.lower_bound >= filter.bounds.upper_bound) {
+            return {};
+        }
         std::vector<Cursor> cursors;
         cursors.reserve(query.size());
         for (const auto& [dim_id, dim_val] : query) {
-            cursors.push_back(Cursor{
-                GetFilteredPostingListCursor(index, dim_id, bitset, filter_bounds), index_scorer->dim_scorer(dim_val),
-                dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val), bm25_context.query_component(dim_val)});
+            cursors.push_back(Cursor{filter.posting_cursor(index, dim_id), index_scorer->dim_scorer(dim_val),
+                                     dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val),
+                                     bm25_context.query_component(dim_val)});
         }
         return cursors;
     }
 
-    FilterBounds filter_bounds_;
+    SharedFilter filter_;
     BM25ScoringContext bm25_context_;
     std::vector<Cursor> cursors_;
     uint32_t max_vec_id_;
