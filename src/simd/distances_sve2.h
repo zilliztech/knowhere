@@ -19,6 +19,13 @@
 // SVE2 L2 distance kernels. Built with -march=armv9-a+sve2 and only selected at
 // run time when the CPU reports HWCAP2_SVE2 (see hook.cc). They override the
 // matching SVE kernels; everything else stays on the SVE path.
+//
+// The declarations are only visible where the definitions exist:
+// - __ARM_FEATURE_SVE2: distances_sve2.cc itself, built with +sve2;
+// - KNOWHERE_USE_SVE2: hook.cc (built without +sve2). CMake only defines it when
+//   distances_sve2.cc is built with +sve2.
+// Using these kernels anywhere else is a compile error instead of a link error.
+#if defined(__ARM_FEATURE_SVE2) || defined(KNOWHERE_USE_SVE2)
 
 namespace faiss {
 namespace cppcontrib {
@@ -38,3 +45,5 @@ fp16_vec_L2sqr_batch_4_sve2(const ::knowhere::fp16* x, const ::knowhere::fp16* y
 }  // namespace knowhere
 }  // namespace cppcontrib
 }  // namespace faiss
+
+#endif  // defined(__ARM_FEATURE_SVE2) || defined(KNOWHERE_USE_SVE2)
