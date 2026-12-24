@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "cluster/kmeans/compaction.h"
 #include "cluster/kmeans/kmeans_config.h"
 #include "common/metric.h"
 #include "faiss/Clustering.h"
@@ -194,7 +195,7 @@ class FaissKmeansClusterNode : public ClusterNode {
             LOG_KNOWHERE_ERROR_ << "Kmeans not prepared";
             return expected<DataSetPtr>::Err(Status::empty_index, "kmeans not loaded");
         }
-        const std::string metric_name = ResolveAssignMetric(kmeans_conf, *state);
+        const std::string metric_name = ResolveMetric(kmeans_conf, *state);
         return AssignBatch(dataset, state, metric_name);
     }
 
@@ -243,13 +244,13 @@ class FaissKmeansClusterNode : public ClusterNode {
     }
 
     static std::string
-    ResolveAssignMetric(const KmeansConfig& cfg, const State& state) {
+    ResolveMetric(const KmeansConfig& cfg, const State& state) {
         const std::string m = cfg.metric_type.has_value() ? cfg.metric_type.value() : state.metric;
         if (!CheckMetric(m)) {
             throw StatusException(Status::invalid_metric_type, "FaissKmeans does not support metric " + m);
         }
         if (cfg.metric_type.has_value() && m != state.metric) {
-            throw StatusException(Status::invalid_args, "assignment metric differs from training metric");
+            throw StatusException(Status::invalid_args, "requested metric differs from training metric");
         }
         return m;
     }
@@ -533,6 +534,7 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
         return expected<CompactionResult>::Err(Status::empty_index, "kmeans not loaded");
     }
     const auto& kmeans_conf = static_cast<const KmeansConfig&>(cfg);
+    ResolveMetric(kmeans_conf, *state);
     if (centroid_counts.size() != state->k || state->k > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
         kmeans_conf.compaction_max_rows.value() <= 0) {
         return expected<CompactionResult>::Err(Status::invalid_args, "invalid compaction counts or max rows");
@@ -560,11 +562,7 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
         }
     }
 
-    struct GroupBin {
-        uint64_t rows = 0;
-        uint32_t anchor = 0;
-        std::vector<uint32_t> members;
-    };
+    using kmeans_detail::GroupBin;
     std::vector<GroupBin> bins;
 
     if (!packable.empty()) {
@@ -649,43 +647,11 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
             bins.push_back(std::move(bin));
         }
 
-        // Absorb underfilled tail bins into their nearest compatible neighbor bin when possible.
-        if (min_rows > 0 && bins.size() > 1) {
-            bool merged_any = true;
-            while (merged_any && bins.size() > 1) {
-                merged_any = false;
-                for (size_t i = 0; i < bins.size(); ++i) {
-                    if (bins[i].rows == 0 || bins[i].rows >= min_rows) {
-                        continue;
-                    }
-                    size_t best_target = bins.size();
-                    double best_dist = std::numeric_limits<double>::infinity();
-                    for (size_t j = 0; j < bins.size(); ++j) {
-                        if (i == j || bins[j].rows == 0 || bins[j].rows + bins[i].rows > max_rows) {
-                            continue;
-                        }
-                        const double d = CentroidDissimilarity(
-                            state->float_centroids.data() + static_cast<size_t>(bins[i].anchor) * state->dim,
-                            state->float_centroids.data() + static_cast<size_t>(bins[j].anchor) * state->dim,
-                            state->dim, state->metric);
-                        if (d < best_dist) {
-                            best_dist = d;
-                            best_target = j;
-                        }
-                    }
-                    if (best_target < bins.size()) {
-                        bins[best_target].rows += bins[i].rows;
-                        bins[best_target].members.insert(bins[best_target].members.end(), bins[i].members.begin(),
-                                                         bins[i].members.end());
-                        bins[i].rows = 0;
-                        bins[i].members.clear();
-                        merged_any = true;
-                    }
-                }
-                bins.erase(std::remove_if(bins.begin(), bins.end(), [](const GroupBin& b) { return b.rows == 0; }),
-                           bins.end());
-            }
-        }
+        kmeans_detail::AbsorbUnderfilledBins(bins, min_rows, max_rows, [&](uint32_t a, uint32_t b) {
+            return CentroidDissimilarity(state->float_centroids.data() + static_cast<size_t>(a) * state->dim,
+                                         state->float_centroids.data() + static_cast<size_t>(b) * state->dim,
+                                         state->dim, state->metric);
+        });
     }
 
     for (uint32_t c : oversized) {

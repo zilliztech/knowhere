@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <memory>
 #include <vector>
 
 #include "knowhere/binaryset.h"
@@ -153,37 +154,33 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
         }
         auto* src_data = (const InType**)src.GetTensor();
         auto num_chunk = src.GetNumChunk();
-        auto* des_data = new OutType*[num_chunk];
         auto chunk_lims = src.Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
         if (chunk_lims == nullptr) {
             throw std::runtime_error("chunk dataset should have offset array.");
         }
+        auto des_data = std::make_unique<OutType*[]>(num_chunk);
+        std::vector<std::unique_ptr<OutType[]>> chunks(num_chunk);
         for (auto i = 0; i < num_chunk; i++) {
             auto num_vectors = chunk_lims[i + 1] - chunk_lims[i];
-            des_data[i] = new OutType[num_vectors * out_dim];
+            chunks[i] = std::make_unique_for_overwrite<OutType[]>(num_vectors * out_dim);
+            des_data[i] = chunks[i].get();
             for (auto j = 0; j < num_vectors; j++) {
                 for (auto d = 0; d < out_dim; d++) {
                     des_data[i][j * out_dim + d] = (OutType)src_data[i][j * in_dim + d];
                 }
             }
         }
-        des->SetTensor(des_data);
         des->SetIsChunk(true);
-        des->SetIsOwner(true);
-        des->SetRows(rows);
         des->SetNumChunk(num_chunk);
+        des->SetTensor(std::move(des_data));
+        for (auto& chunk : chunks) {
+            chunk.release();
+        }
+        des->SetRows(rows);
         des->SetDim(out_dim);
         des->SetTensorBeginId(src.GetTensorBeginId());
     } else {
-        // map
-        auto* des_data = new OutType[out_dim * count_rows];
-
-        // only do memset() for intrinsic data types, such as float;
-        // for fp16/bf16, they will be initialized by the constructor
-        if constexpr (std::is_arithmetic_v<OutType>) {
-            std::memset(des_data, 0, sizeof(OutType) * out_dim * count_rows);
-        }
-
+        auto des_data = std::make_unique<OutType[]>(out_dim * count_rows);
         auto* src_data = (const InType*)src.GetTensor();
         for (auto i = 0; i < count_rows; i++) {
             for (auto d = 0; d < in_dim; d++) {
@@ -193,8 +190,7 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
 
         des->SetRows(count_rows);
         des->SetDim(out_dim);
-        des->SetTensor(des_data);
-        des->SetIsOwner(true);
+        des->SetTensor(std::move(des_data));
         des->SetTensorBeginId(src.GetTensorBeginId() + start_row);
     }
 
@@ -220,8 +216,8 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
         for (size_t i = 0; i < lims_size + 1; i++) {
             lims_data[i] = lims[i];
         }
-        const size_t* lims_data_const = lims_data.release();
-        des->Set(knowhere::meta::EMB_LIST_OFFSET, lims_data_const);
+        des->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(lims_data.get()));
+        lims_data.release();
         des->Set(knowhere::meta::EMB_LIST_COUNT, static_cast<int64_t>(lims_size));
         des->Set(knowhere::meta::NQ, static_cast<int64_t>(lims_size));
     }

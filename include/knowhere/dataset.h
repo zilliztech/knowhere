@@ -649,8 +649,9 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         }
 #endif
         if (auto old = std::get_if<TypedTensor>(&slot)) {
-            if (from_raw && is_owner && old->data == next.data) {
-                return;  // Keep the element type when a caller sets the same owned address through the raw overload.
+            if (from_raw && old->data == next.data) {
+                // Disowning an array changes who frees it, not the element type of a live array.
+                return;
             }
             if (is_owner && old->data != next.data) {
                 old->delete_array(old->data);
