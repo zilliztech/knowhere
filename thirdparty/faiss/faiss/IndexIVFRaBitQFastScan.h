@@ -210,7 +210,7 @@ IVFRaBitQHeapHandler<C, SL>::IVFRaBitQHeapHandler(
           storage_size(idx->compute_per_vector_storage_size()),
           packed_block_size(((idx->M2 + 1) / 2) * idx->bbs),
           full_block_size(idx->get_block_stride()),
-          unpack_buf((idx->d + 7) / 8) {
+          unpack_buf(new uint8_t[(idx->d + 7) / 8]) {
     current_list_no = 0;
     probe_indices.clear();
     for (int64_t q = 0; q < static_cast<int64_t>(nq); q++) {
@@ -386,10 +386,10 @@ float IVFRaBitQHeapHandler<C, SL>::compute_full_multibit_distance(
             index->M2,
             local_offset,
             full_block_size,
-            unpack_buf.data());
+            unpack_buf.get());
 
     return rabitq_utils::compute_full_multibit_distance(
-            unpack_buf.data(),
+            unpack_buf.get(),
             ex_code,
             ex_fac,
             context->rotated_q ? context->rotated_q + storage_idx_val * dim

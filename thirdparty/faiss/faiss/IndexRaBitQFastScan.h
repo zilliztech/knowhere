@@ -150,13 +150,10 @@ struct RaBitQHeapHandler
     const size_t storage_size;
     const size_t packed_block_size;
     const size_t full_block_size;
-    std::vector<uint8_t> unpack_buf; // sign bits scratch buffer
+    std::unique_ptr<uint8_t[]> unpack_buf; // sign bits scratch buffer
 
     // Use float-based comparator for heap operations
-    using Cfloat = typename std::conditional<
-            C::is_max,
-            CMax<float, int64_t>,
-            CMin<float, int64_t>>::type;
+    using Cfloat = simd_result_handlers::FloatHeapComparator<C::is_max, SL>;
 
     RaBitQHeapHandler(
             const IndexRaBitQFastScan* index,
@@ -178,7 +175,7 @@ struct RaBitQHeapHandler
               storage_size(index->compute_per_vector_storage_size()),
               packed_block_size(((index->M2 + 1) / 2) * index->bbs),
               full_block_size(index->get_block_stride()),
-              unpack_buf((index->d + 7) / 8) {
+              unpack_buf(new uint8_t[(index->d + 7) / 8]) {
 #pragma omp parallel for if (nq > 100)
         for (int64_t q = 0; q < static_cast<int64_t>(nq); q++) {
             float* heap_dis = heap_distances + q * k;
@@ -323,11 +320,10 @@ struct RaBitQHeapHandler
                 rabitq_index->M2,
                 db_idx,
                 full_block_size,
-                unpack_buf.data());
-        const uint8_t* sign_bits = unpack_buf.data();
+                unpack_buf.get());
 
         return rabitq_utils::compute_full_multibit_distance(
-                sign_bits,
+                unpack_buf.get(),
                 ex_code,
                 ex_fac,
                 query_factors.rotated_q.data(),

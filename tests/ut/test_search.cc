@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -22,7 +23,10 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "faiss/IndexFlat.h"
 #include "faiss/IndexIVFPQFastScan.h"
+#include "faiss/IndexIVFRaBitQFastScan.h"
+#include "faiss/IndexRaBitQFastScan.h"
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
 #include "faiss/cppcontrib/knowhere/IndexIVFPQFastScan.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
@@ -652,7 +656,9 @@ TEST_CASE("Test IVFPQFastScan early termination dispatch", "[ivfpq_fastscan][ear
     constexpr int64_t nb = 1000;
     constexpr int64_t nq = 2;
     constexpr int64_t dim = 32;
-    constexpr int64_t topk = 10;
+    // Exercise the single-result, heap and reservoir handlers through automatic dispatch.
+    const auto topk = GENERATE(as<int64_t>{}, 1, 10, 20, 21);
+    const auto metric = GENERATE(faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT);
     constexpr size_t nlist = 16;
     constexpr size_t pq_m = 4;
     constexpr size_t nbits = 4;
@@ -662,8 +668,8 @@ TEST_CASE("Test IVFPQFastScan early termination dispatch", "[ivfpq_fastscan][ear
     const auto* xb = static_cast<const float*>(train_ds->GetTensor());
     const auto* xq = static_cast<const float*>(query_ds->GetTensor());
 
-    auto quantizer = std::make_unique<faiss::cppcontrib::knowhere::IndexFlat>(dim, faiss::METRIC_L2);
-    faiss::IndexIVFPQFastScan index(quantizer.release(), dim, nlist, pq_m, nbits, faiss::METRIC_L2);
+    auto quantizer = std::make_unique<faiss::cppcontrib::knowhere::IndexFlat>(dim, metric);
+    faiss::IndexIVFPQFastScan index(quantizer.release(), dim, nlist, pq_m, nbits, metric);
     index.own_fields = true;
     index.cp.seed = 1234;
     index.cp.niter = 5;
@@ -671,16 +677,57 @@ TEST_CASE("Test IVFPQFastScan early termination dispatch", "[ivfpq_fastscan][ear
     index.add(nb, xb);
 
     std::vector<float> distances(nq * topk);
-    std::vector<faiss::idx_t> labels(nq * topk);
+    std::vector<faiss::idx_t> labels(nq * topk, -1);
 
     faiss::IVFSearchParameters params;
     params.nprobe = nlist;
     params.max_lists_num = 2;
     REQUIRE_NOTHROW(index.search(nq, xq, topk, distances.data(), labels.data(), &params));
-    CHECK(std::any_of(labels.begin(), labels.end(), [](faiss::idx_t label) { return label >= 0; }));
+    const auto better = [metric](float a, float b) { return metric == faiss::METRIC_L2 ? a < b : a > b; };
+    for (int64_t q = 0; q < nq; ++q) {
+        CHECK(labels[q * topk] >= 0);
+        const auto first = distances.begin() + q * topk;
+        CHECK(std::is_sorted(first, first + topk, better));
+    }
 
     index.implem = 12;
     REQUIRE_THROWS(index.search(nq, xq, topk, distances.data(), labels.data(), &params));
+}
+
+TEST_CASE("RaBitQ FastScan unpacks sign bits for multi-bit search", "[ivf_rabitq_fastscan]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t nb = 64;
+    constexpr int64_t nq = 2;
+    constexpr int64_t topk = 10;
+    constexpr int block_size = 32;
+    constexpr uint8_t bits = 2;
+    const auto data = GenDataSet(nb, dim);
+    const auto* xb = static_cast<const float*>(data->GetTensor());
+
+    auto check_search = [&](faiss::Index& index) {
+        index.train(nb, xb);
+        index.add(nb, xb);
+        float distances[nq * topk]{};
+        faiss::idx_t labels[nq * topk]{};
+        // Query vectors from the second packed block to exercise buffer reuse.
+        index.search(nq, xb + block_size * dim, topk, distances, labels);
+        for (int64_t q = 0; q < nq; ++q) {
+            CHECK(labels[q * topk] == block_size + q);
+            const auto* first = distances + q * topk;
+            CHECK(std::is_sorted(first, first + topk));
+            CHECK(std::isfinite(first[topk - 1]));
+        }
+    };
+
+    SECTION("flat") {
+        faiss::IndexRaBitQFastScan index(dim, faiss::METRIC_L2, block_size, bits);
+        check_search(index);
+    }
+    SECTION("IVF") {
+        faiss::IndexFlatL2 coarse(dim);
+        faiss::IndexIVFRaBitQFastScan index(&coarse, dim, 1, faiss::METRIC_L2, block_size, true, bits);
+        check_search(index);
+    }
 }
 
 TEST_CASE("Test Mem Index With Binary Vector", "[float metrics]") {

@@ -56,7 +56,7 @@ struct IVFRaBitQHeapHandler : ResultHandlerCompare<C, true, SL> {
     const size_t storage_size;
     const size_t packed_block_size;
     const size_t full_block_size;
-    std::vector<uint8_t> unpack_buf; // sign bits scratch buffer
+    std::unique_ptr<uint8_t[]> unpack_buf; // sign bits scratch buffer
 
     // Cached per-list values (set in set_list_context, avoid recomputing in
     // handle)
@@ -64,10 +64,7 @@ struct IVFRaBitQHeapHandler : ResultHandlerCompare<C, true, SL> {
     bool is_similarity = false; // metric == INNER_PRODUCT
 
     // Use float-based comparator for heap operations
-    using Cfloat = typename std::conditional<
-            C::is_max,
-            CMax<float, int64_t>,
-            CMin<float, int64_t>>::type;
+    using Cfloat = FloatHeapComparator<C::is_max, SL>;
 
     // Constructor and method bodies are defined at the bottom of
     // IndexIVFRaBitQFastScan.h (after the full struct definition is
