@@ -22,6 +22,9 @@
 #include "index/sparse/growable_inverted_index.h"
 #include "index/sparse/row_sums_storage.h"
 #include "io/memory_io.h"
+#include "knowhere/comp/index_param.h"
+#include "knowhere/dataset.h"
+#include "knowhere/index/index_factory.h"
 
 namespace sparse = knowhere::sparse::inverted;
 
@@ -816,6 +819,156 @@ TEST_CASE("BlockInvertedIndex IP weights > fp16 max fall back to float32 block-m
         for (size_t i = 0; i < kTopK; ++i) {
             REQUIRE(std::abs(d1[i] - ref_d[i]) < 1e-3F);
             REQUIRE(std::abs(d2[i] - ref_d[i]) < 1e-3F);
+        }
+    }
+}
+
+TEST_CASE("Sparse compact format is gated on index version >= 11", "[sparse][posting-encoder][compact]") {
+    constexpr size_t kRows = 600;
+    constexpr int64_t kDim = 1000;
+    std::vector<knowhere::sparse::SparseRow<float>> rows(kRows);
+    for (size_t r = 0; r < kRows; ++r) {
+        std::vector<std::pair<uint32_t, float>> elems{
+            {0U, static_cast<float>(1 + (r % 4))},
+            {static_cast<uint32_t>(1 + (r % 17)), static_cast<float>(1 + (r % 3))},
+            {static_cast<uint32_t>(100 + r), 1.0F},  // singleton dim
+        };
+        rows[r] = knowhere::sparse::SparseRow<float>(elems);
+    }
+    auto train_ds = knowhere::GenDataSet(kRows, kDim, rows.data());
+    train_ds->SetIsSparse(true);
+    train_ds->SetIsOwner(false);
+
+    std::vector<knowhere::sparse::SparseRow<float>> queries{
+        knowhere::sparse::SparseRow<float>({{0U, 1.0F}, {3U, 2.0F}, {117U, 3.0F}}),
+    };
+    auto query_ds = knowhere::GenDataSet(queries.size(), kDim, queries.data());
+    query_ds->SetIsSparse(true);
+    query_ds->SetIsOwner(false);
+
+    auto inspect_wire = [](const knowhere::BinaryPtr& bin) {
+        knowhere::MemoryIOReader reader(bin->data.get(), bin->size);
+        reader.advance(sparse::kInvertedIndexHeaderFlagsOffset);
+        uint32_t header_flags = 0;
+        reader.read(&header_flags, sizeof(header_flags));
+        reader.seekg(sparse::kInvertedIndexFileHeaderSize);
+        uint32_t nr_sections = 0;
+        reader.read(&nr_sections, sizeof(nr_sections));
+        auto sections = sparse::read_section_headers(reader, nr_sections);
+        return std::pair{header_flags, std::move(sections)};
+    };
+
+    auto make_cfg = [](const std::string& algo, const std::string& codec) {
+        return knowhere::Json{
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::BM25},
+            {knowhere::meta::TOPK, 10},
+            {knowhere::meta::BM25_K1, 1.2F},
+            {knowhere::meta::BM25_B, 0.75F},
+            {knowhere::meta::BM25_AVGDL, 6.0F},
+            {knowhere::indexparam::INVERTED_INDEX_ALGO, algo},
+            {"inverted_index_codec", codec},
+            {knowhere::meta::DIM_MAX_SCORE_RATIO, 1.0F},
+        };
+    };
+
+    // BlockInvertedIndex: v10 writes legacy wire format; v11 writes compact wire format.
+    const auto block_cfg = make_cfg("BLOCK_MAX_MAXSCORE", "block_adaptive");
+    knowhere::BinarySet bs_v10;
+    knowhere::BinarySet bs_v11;
+    std::vector<int64_t> ids_v10;
+    std::vector<float> dists_v10;
+
+    {
+        auto idx = knowhere::IndexFactory::Instance()
+                       .Create<knowhere::sparse_u32_f32>(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX, 10)
+                       .value();
+        REQUIRE(idx.Build(train_ds, block_cfg) == knowhere::Status::success);
+        REQUIRE(idx.Serialize(bs_v10) == knowhere::Status::success);
+        auto bin = bs_v10.GetByName(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX);
+        REQUIRE(bin != nullptr);
+        const auto [flags, sections] = inspect_wire(bin);
+        REQUIRE(flags == 0U);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::ROW_SUMS) != nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::ROW_SUMS_COMPRESSED) ==
+                nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM) != nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16) ==
+                nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::BLOCK_MAX_SCORES) != nullptr);
+
+        auto res = idx.Search(query_ds, block_cfg, nullptr).value();
+        ids_v10.assign(res->GetIds(), res->GetIds() + 10);
+        dists_v10.assign(res->GetDistance(), res->GetDistance() + 10);
+    }
+
+    {
+        auto idx = knowhere::IndexFactory::Instance()
+                       .Create<knowhere::sparse_u32_f32>(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX, 11)
+                       .value();
+        REQUIRE(idx.Build(train_ds, block_cfg) == knowhere::Status::success);
+        REQUIRE(idx.Serialize(bs_v11) == knowhere::Status::success);
+        auto bin = bs_v11.GetByName(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX);
+        REQUIRE(bin != nullptr);
+        const auto [flags, sections] = inspect_wire(bin);
+        REQUIRE(flags == (sparse::kInvertedIndexHeaderFlagCompactBlockPosting |
+                          sparse::kInvertedIndexHeaderFlagHasMergedBlockMax));
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::ROW_SUMS_COMPRESSED) !=
+                nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::ROW_SUMS) == nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16) !=
+                nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM) == nullptr);
+        REQUIRE(sparse::find_section_header(sections, sparse::InvertedIndexSectionType::BLOCK_MAX_SCORES) == nullptr);
+        REQUIRE(bin->size < bs_v10.GetByName(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX)->size);
+    }
+
+    // Both v10 and v11 binaries deserialize cleanly under either loader version and match exact top-k.
+    for (const int32_t loader_version : {10, 11}) {
+        for (const auto* bs : {&bs_v10, &bs_v11}) {
+            auto loaded =
+                knowhere::IndexFactory::Instance()
+                    .Create<knowhere::sparse_u32_f32>(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX, loader_version)
+                    .value();
+            REQUIRE(loaded.Deserialize(*bs, block_cfg) == knowhere::Status::success);
+            auto res = loaded.Search(query_ds, block_cfg, nullptr).value();
+            for (size_t i = 0; i < 10; ++i) {
+                REQUIRE(res->GetIds()[i] == ids_v10[i]);
+                REQUIRE(std::abs(res->GetDistance()[i] - dists_v10[i]) < 1e-5F);
+            }
+        }
+    }
+
+    // FlattenInvertedIndex: v10 writes legacy ROW_SUMS / MAX_SCORES_PER_DIM; v11 writes compressed sections.
+    const auto flat_cfg = make_cfg("DAAT_MAXSCORE", "");
+    for (const int32_t version : {10, 11}) {
+        auto idx = knowhere::IndexFactory::Instance()
+                       .Create<knowhere::sparse_u32_f32>(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX, version)
+                       .value();
+        REQUIRE(idx.Build(train_ds, flat_cfg) == knowhere::Status::success);
+        knowhere::BinarySet bs;
+        REQUIRE(idx.Serialize(bs) == knowhere::Status::success);
+        auto bin = bs.GetByName(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX);
+        REQUIRE(bin != nullptr);
+        const auto [flags, sections] = inspect_wire(bin);
+        REQUIRE(flags == 0U);
+        const bool expect_compact = version >= 11;
+        REQUIRE((sparse::find_section_header(sections, sparse::InvertedIndexSectionType::ROW_SUMS_COMPRESSED) !=
+                 nullptr) == expect_compact);
+        REQUIRE((sparse::find_section_header(sections, sparse::InvertedIndexSectionType::ROW_SUMS) != nullptr) ==
+                !expect_compact);
+        REQUIRE((sparse::find_section_header(sections, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16) !=
+                 nullptr) == expect_compact);
+        REQUIRE((sparse::find_section_header(sections, sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM) !=
+                 nullptr) == !expect_compact);
+
+        auto loaded = knowhere::IndexFactory::Instance()
+                          .Create<knowhere::sparse_u32_f32>(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX, version)
+                          .value();
+        REQUIRE(loaded.Deserialize(bs, flat_cfg) == knowhere::Status::success);
+        auto res = loaded.Search(query_ds, flat_cfg, nullptr).value();
+        for (size_t i = 0; i < 10; ++i) {
+            REQUIRE(res->GetIds()[i] == ids_v10[i]);
+            REQUIRE(std::abs(res->GetDistance()[i] - dists_v10[i]) < 1e-5F);
         }
     }
 }

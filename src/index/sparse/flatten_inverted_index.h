@@ -391,7 +391,9 @@ FlattenInvertedIndex<DType, QType>::build_raw_index(MemoryIOReader& reader, bool
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
         }
-        this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        if (this->compact_format_enabled_) {
+            this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        }
     }
 
     LOG_KNOWHERE_INFO_ << "FlattenInvertedIndex[index_id=" << this->index_id_ << "] building progress: 100%";
@@ -489,7 +491,7 @@ FlattenInvertedIndex<DType, QType>::build_from_raw_data(MemoryIOReader& reader, 
         build_block_max_data(enable_mmap, backed_filename);
     }
 
-    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
         this->meta_data_.row_sums_.compress_in_place();
     }
 
@@ -604,14 +606,16 @@ FlattenInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t row
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
         });
-        this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        if (this->compact_format_enabled_) {
+            this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        }
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
         build_block_max_data(false, "");
     }
 
-    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
         this->meta_data_.row_sums_.compress_in_place();
     }
 
