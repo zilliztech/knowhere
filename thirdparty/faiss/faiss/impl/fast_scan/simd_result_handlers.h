@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <memory>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -448,8 +449,8 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
     using RHC::normalizers;
     using typename RHC::simd16uint16;
 
-    std::vector<uint16_t> idis;
-    std::vector<TI> iids;
+    std::unique_ptr<uint16_t[]> idis;
+    std::unique_ptr<TI[]> iids;
     float* dis;
     int64_t* ids;
     size_t k;       // number of results to keep
@@ -464,11 +465,19 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
             const IDSelector* sel_in,
             const float* normalizers_in = nullptr)
             : RHC(nq_in, ntotal_in, sel_in),
-              idis(nq_in * k_in, threshold_idis(dis_in, normalizers_in)),
-              iids(nq_in * k_in, -1),
+              idis(new uint16_t[nq_in * k_in]),
+              iids(new TI[nq_in * k_in]),
               dis(dis_in),
               ids(ids_in),
-              k(k_in) {}
+              k(k_in) {
+        // Keep initialization in this SL-specific constructor. The linker
+        // can otherwise pick an AVX512 std::vector fill constructor for AVX2.
+        const uint16_t threshold = threshold_idis(dis_in, normalizers_in);
+        for (size_t i = 0; i < nq_in * k; ++i) {
+            idis[i] = threshold;
+            iids[i] = -1;
+        }
+    }
 
     static uint16_t threshold_idis(float* dis_in, const float* normalizers) {
         if (dis_in[0] == std::numeric_limits<float>::max()) {
@@ -494,8 +503,8 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
 
         this->adjust_with_origin(q, d0, d1);
 
-        T* heap_dis = idis.data() + q * k;
-        TI* heap_ids = iids.data() + q * k;
+        T* heap_dis = idis.get() + q * k;
+        TI* heap_ids = iids.get() + q * k;
 
         uint16_t cur_thresh =
                 heap_dis[0] < 65536 ? (uint16_t)(heap_dis[0]) : 0xffff;
@@ -558,8 +567,8 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
 
     void end() override {
         for (size_t q = 0; q < this->nq; q++) {
-            T* heap_dis_in = idis.data() + q * k;
-            TI* heap_ids_in = iids.data() + q * k;
+            T* heap_dis_in = idis.get() + q * k;
+            TI* heap_ids_in = iids.get() + q * k;
             heap_reorder<C>(k, heap_dis_in, heap_ids_in);
             float* heap_dis = dis + q * k;
             int64_t* heap_ids = ids + q * k;

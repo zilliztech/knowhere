@@ -33,6 +33,8 @@
 #include "faiss/impl/io.h"
 #endif
 #include "faiss/cppcontrib/knowhere/utils/binary_distances.h"
+#include "faiss/impl/fast_scan/fast_scan.h"
+#include "faiss/impl/fast_scan/simd_result_handlers.h"
 #include "faiss/invlists/InvertedLists.h"
 #include "hnswlib/hnswalg.h"
 #include "knowhere/bitsetview.h"
@@ -625,6 +627,25 @@ TEST_CASE("Test IVF SuperKMeans opt-out and low-dimensional fallback", "[float m
     REQUIRE(results.has_value());
     REQUIRE(results.value()->GetRows() == nq);
     REQUIRE(results.value()->GetDim() == topk);
+}
+
+TEST_CASE("FastScan initializes every empty heap through SIMD dispatch", "[ivfpq_fastscan]") {
+    constexpr size_t nq = 2;
+    constexpr int64_t k = 10;
+    constexpr int heap_impl = 10;
+    const bool is_max = GENERATE(true, false);
+    const bool with_id_map = GENERATE(true, false);
+    std::vector<float> distances(nq * k, -1.0f);
+    std::vector<int64_t> labels(nq * k, 42);
+
+    auto scanner = faiss::make_fast_scan_knn_scanner(is_max, heap_impl, nq, 0, k, distances.data(), labels.data(),
+                                                     nullptr, with_id_map);
+    scanner->handler()->begin(nullptr);
+    scanner->handler()->end();
+
+    const float neutral = is_max ? std::numeric_limits<uint16_t>::max() : 0;
+    CHECK(std::all_of(distances.begin(), distances.end(), [neutral](float d) { return d == neutral; }));
+    CHECK(std::all_of(labels.begin(), labels.end(), [](int64_t id) { return id == -1; }));
 }
 
 TEST_CASE("Test IVFPQFastScan early termination dispatch", "[ivfpq_fastscan][early_termination]") {
