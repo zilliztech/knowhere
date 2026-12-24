@@ -296,12 +296,15 @@ class Index {
     expected<LoadRequirements>
     InspectLoadRequirements(const BinarySet& binset, const Json& json = {}) noexcept;
 
-    // Restore validity alongside the backend payload.
+    // Restore validity alongside the backend payload. op_context is borrowed until completion;
+    // supporting backends use its runtime load priority for async I/O admission.
     Status
-    Deserialize(const BinarySet& binset, const Json& json = {}, const LoadOptions& options = {}) noexcept;
+    Deserialize(const BinarySet& binset, const Json& json = {}, const LoadOptions& options = {},
+                milvus::OpContext* op_context = nullptr) noexcept;
 
     Status
-    DeserializeFromFile(const std::string& filename, const Json& json = {}, const LoadOptions& options = {}) noexcept;
+    DeserializeFromFile(const std::string& filename, const Json& json = {}, const LoadOptions& options = {},
+                        milvus::OpContext* op_context = nullptr) noexcept;
 
     int64_t
     Dim() const noexcept;

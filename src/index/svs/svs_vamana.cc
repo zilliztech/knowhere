@@ -295,7 +295,7 @@ class SvsVamanaIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         auto binary = binset.GetByNames({Type()});
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Invalid binary set.";
@@ -318,7 +318,8 @@ class SvsVamanaIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override {
         auto base_cfg = static_cast<const knowhere::BaseConfig&>(*cfg);
         int io_flags = 0;
         if (base_cfg.enable_mmap.value()) {

@@ -32,7 +32,9 @@
 #include "diskann/parameters.h"
 #include "tsl/robin_set.h"
 #include "diskann/utils.h"
+#include <folly/ScopeGuard.h>
 #include "knowhere/comp/task.h"
+#include "knowhere/context.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -202,7 +204,9 @@ void gen_random_slice(const T *inputdata, size_t npts, size_t ndims,
 int generate_pq_pivots(const float *passed_train_data, size_t num_train,
                        unsigned dim, unsigned num_centers,
                        unsigned num_pq_chunks, unsigned max_k_means_reps,
-                       std::string pq_pivots_path, bool make_zero_mean) {
+                       std::string pq_pivots_path, bool make_zero_mean,
+                       const milvus::OpContext *op_context) {
+  knowhere::checkCancellation(op_context);
   if (num_pq_chunks > dim) {
     LOG(ERROR) << " Error: number of chunks more than dimension";
     return -1;
@@ -363,6 +367,7 @@ int generate_pq_pivots(const float *passed_train_data, size_t num_train,
 #endif
 
   if(!used_gpu) {
+    knowhere::checkCancellation(op_context);
     std::atomic<uint32_t> num_chunk_done(0);
     const uint32_t        num_chunk_step = num_pq_chunks / COMPLETION_PERCENT;
     auto thread_pool = knowhere::ThreadPool::GetGlobalBuildThreadPool();
@@ -374,6 +379,7 @@ int generate_pq_pivots(const float *passed_train_data, size_t num_train,
         continue;
       futures.emplace_back(thread_pool->push([&, chunk_size = cur_chunk_size,
                                               index = i]() {
+        knowhere::checkCancellation(op_context);
         std::unique_ptr<float[]> cur_pivot_data =
             std::make_unique<float[]>(num_centers * chunk_size);
         std::unique_ptr<float[]> cur_data =
@@ -393,10 +399,12 @@ int generate_pq_pivots(const float *passed_train_data, size_t num_train,
 
         kmeans::kmeanspp_selecting_pivots(cur_data.get(), num_train, chunk_size,
                                           cur_pivot_data.get(), num_centers);
+        knowhere::checkCancellation(op_context);
 
         kmeans::run_lloyds(cur_data.get(), num_train, chunk_size,
                            cur_pivot_data.get(), num_centers, max_k_means_reps,
                            NULL, closest_center.get());
+        knowhere::checkCancellation(op_context);
 
         for (uint64_t j = 0; j < num_centers; j++) {
           std::memcpy(full_pivot_data.get() + j * dim + chunk_offsets[index],
@@ -439,7 +447,9 @@ template<typename T>
 int generate_pq_data_from_pivots(const std::string data_file,
                                  unsigned num_centers, unsigned num_pq_chunks,
                                  std::string pq_pivots_path,
-                                 std::string pq_compressed_vectors_path) {
+                                 std::string pq_compressed_vectors_path,
+                                 const milvus::OpContext *op_context) {
+  knowhere::checkCancellation(op_context);
   _u64            read_blk_size = 64 * 1024 * 1024;
   cached_ifstream base_reader(data_file, read_blk_size);
   _u32            npts32;
@@ -519,6 +529,10 @@ int generate_pq_data_from_pivots(const std::string data_file,
 
   std::ofstream compressed_file_writer(pq_compressed_vectors_path,
                                        std::ios::binary);
+  auto cleanup_compressed_file = folly::makeGuard([&]() {
+    compressed_file_writer.close();
+    std::remove(pq_compressed_vectors_path.c_str());
+  });
   _u32          num_pq_chunks_u32 = num_pq_chunks;
 
   compressed_file_writer.write((char *) &num_points, sizeof(uint32_t));
@@ -551,6 +565,7 @@ int generate_pq_data_from_pivots(const std::string data_file,
   futures.reserve(num_pq_chunks);
 
   for (size_t block = 0; block < num_blocks; block++) {
+    knowhere::checkCancellation(op_context);
     size_t start_id = block * block_size;
     size_t end_id = (std::min)((block + 1) * block_size, num_points);
     size_t cur_blk_size = end_id - start_id;
@@ -569,6 +584,7 @@ int generate_pq_data_from_pivots(const std::string data_file,
       futures.emplace_back(thread_pool->push(
           [&, batch_beg_id = p,
            batch_end_id = std::min(p + batch_size, cur_blk_size)]() {
+            knowhere::checkCancellation(op_context);
             std::vector<float> block_data_tmp(dim);
             for (auto index = batch_beg_id; index < batch_end_id; index++) {
               for (uint64_t d = 0; d < dim; d++) {
@@ -594,6 +610,7 @@ int generate_pq_data_from_pivots(const std::string data_file,
         continue;
       futures.emplace_back(thread_pool->push([&, chunk_size = cur_chunk_size,
                                               chunk_index = i]() {
+        knowhere::checkCancellation(op_context);
         std::unique_ptr<float[]> cur_pivot_data =
             std::make_unique<float[]>(num_centers * chunk_size);
         std::unique_ptr<float[]> cur_data =
@@ -673,6 +690,7 @@ int generate_pq_data_from_pivots(const std::string data_file,
 #ifdef SAVE_INFLATED_PQ
   inflated_file_writer.close();
 #endif
+  cleanup_compressed_file.dismiss();
   return 0;
 }
 
@@ -884,7 +902,9 @@ template<typename T>
 int shard_data_into_clusters_only_ids(const std::string data_file,
                                       float *pivots, const size_t num_centers,
                                       const size_t dim, const size_t k_base,
-                                      std::string prefix_path) {
+                                      std::string prefix_path,
+                                      const milvus::OpContext *op_context) {
+    knowhere::checkCancellation(op_context);
     size_t k_candidates = num_centers;
 
     if (k_base == 0 || k_base > k_candidates) {
@@ -931,6 +951,7 @@ int shard_data_into_clusters_only_ids(const std::string data_file,
     const double beta = 0.1;  // distance vs balance weight
 
     for (size_t block = 0; block < num_blocks; block++) {
+        knowhere::checkCancellation(op_context);
         size_t start_id = block * block_size;
         size_t end_id = std::min((block + 1) * block_size, num_points);
         size_t cur_blk_size = end_id - start_id;
@@ -955,8 +976,12 @@ int shard_data_into_clusters_only_ids(const std::string data_file,
 											dim, pivots, num_centers,
 											k_candidates, block_closest_centers.get());
 		}
+        knowhere::checkCancellation(op_context);
 
         for (size_t p = 0; p < cur_blk_size; p++) {
+            if ((p & 0xfff) == 0) {
+                knowhere::checkCancellation(op_context);
+            }
             size_t* cand = (size_t*)block_closest_centers.get() + p * k_candidates;
 
             diskann::MaybeVector<bool> used(k_candidates, false);
@@ -1009,7 +1034,9 @@ int shard_data_into_clusters_only_ids(const std::string data_file,
 template<typename T>
 int retrieve_shard_data_from_ids(const std::string data_file,
                                  std::string       idmap_filename,
-                                 std::string       data_filename) {
+                                 std::string       data_filename,
+                                 const milvus::OpContext *op_context) {
+  knowhere::checkCancellation(op_context);
   cached_ifstream base_reader(data_file, 2 * sizeof(uint32_t));
   _u32            npts32;
   _u32            basedim32;
@@ -1035,6 +1062,9 @@ int retrieve_shard_data_from_ids(const std::string data_file,
 
   std::unique_ptr<T[]> row = std::make_unique<T[]>(dim);
   for (; cur_pos < shard_size; cur_pos++) {
+    if ((cur_pos & 0xfff) == 0) {
+      knowhere::checkCancellation(op_context);
+    }
     const _u32 id = shard_ids[cur_pos];
     if (id >= num_points || (cur_pos > 0 && id <= shard_ids[cur_pos - 1]))
       break;
@@ -1122,7 +1152,10 @@ template<typename T>
 int partition_with_ram_budget(const std::string data_file,
                               const double sampling_rate, double ram_budget,
                               size_t            graph_degree,
-                              const std::string prefix_path, size_t k_base, bool use_gpu/*=false*/) {
+                              const std::string prefix_path, size_t k_base,
+                              bool use_gpu/*=false*/,
+                              const milvus::OpContext *op_context) {
+  knowhere::checkCancellation(op_context);
   size_t train_dim;
   size_t num_train;
   std::unique_ptr<float[]> train_data_float = nullptr;
@@ -1133,12 +1166,14 @@ int partition_with_ram_budget(const std::string data_file,
 
   gen_random_slice<T>(data_file, sampling_rate, train_data_float, num_train,
                       train_dim);
+  knowhere::checkCancellation(op_context);
 
   size_t test_dim;
   size_t num_test;
   std::unique_ptr<float[]> test_data_float = nullptr;
   gen_random_slice<T>(data_file, sampling_rate, test_data_float, num_test,
                       test_dim);
+  knowhere::checkCancellation(op_context);
   
   std::unique_ptr<float[]> pivot_data = nullptr;
   std::string cur_file = std::string(prefix_path);
@@ -1150,6 +1185,7 @@ int partition_with_ram_budget(const std::string data_file,
   output_file = cur_file + "_centroids.bin";
 
   while (!fit_in_ram) {
+    knowhere::checkCancellation(op_context);
     fit_in_ram = true;
 
     double max_ram_usage = 0;
@@ -1176,10 +1212,12 @@ int partition_with_ram_budget(const std::string data_file,
     if(!used_gpu) {
       kmeans::kmeanspp_selecting_pivots(train_data_float.get(), num_train, train_dim,
                                         pivot_data.get(), num_parts);
+      knowhere::checkCancellation(op_context);
 
       kmeans::run_lloyds(train_data_float.get(), num_train, train_dim, pivot_data.get(),
                          num_parts, max_k_means_reps, NULL, NULL);
     }
+    knowhere::checkCancellation(op_context);
 
     // now pivots are ready. need to stream base points and assign them to
     // closest clusters.
@@ -1208,12 +1246,14 @@ int partition_with_ram_budget(const std::string data_file,
     }
   }
 
+  knowhere::checkCancellation(op_context);
   LOG_KNOWHERE_DEBUG_ << "Saving global k-center pivots";
   diskann::save_bin<float>(output_file.c_str(), pivot_data.get(), (size_t) num_parts,
                            train_dim);
 
   shard_data_into_clusters_only_ids<T>(data_file, pivot_data.get(), num_parts,
-                                       train_dim, k_base, prefix_path);
+                                       train_dim, k_base, prefix_path,
+                                       op_context);
   return num_parts;
 }
 
@@ -1365,51 +1405,61 @@ template int partition<knowhere::bf16>(
 
 template int partition_with_ram_budget<int8_t>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base,bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<uint8_t>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base,bool use_gpu );
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<float>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base, bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<knowhere::fp16>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base, bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 template int partition_with_ram_budget<knowhere::bf16>(
     const std::string data_file, const double sampling_rate, double ram_budget,
-    size_t graph_degree, const std::string prefix_path, size_t k_base, bool use_gpu);
+    size_t graph_degree, const std::string prefix_path, size_t k_base,
+    bool use_gpu, const milvus::OpContext *op_context);
 
-template int retrieve_shard_data_from_ids<float>(const std::string data_file,
-                                                 std::string idmap_filename,
-                                                 std::string data_filename);
-template int retrieve_shard_data_from_ids<uint8_t>(const std::string data_file,
-                                                   std::string idmap_filename,
-                                                   std::string data_filename);
-template int retrieve_shard_data_from_ids<int8_t>(const std::string data_file,
-                                                  std::string idmap_filename,
-                                                  std::string data_filename);
+template int retrieve_shard_data_from_ids<float>(
+    const std::string data_file, std::string idmap_filename,
+    std::string data_filename, const milvus::OpContext *op_context);
+template int retrieve_shard_data_from_ids<uint8_t>(
+    const std::string data_file, std::string idmap_filename,
+    std::string data_filename, const milvus::OpContext *op_context);
+template int retrieve_shard_data_from_ids<int8_t>(
+    const std::string data_file, std::string idmap_filename,
+    std::string data_filename, const milvus::OpContext *op_context);
 template int retrieve_shard_data_from_ids<knowhere::fp16>(
     const std::string data_file, std::string idmap_filename,
-    std::string data_filename);
+    std::string data_filename, const milvus::OpContext *op_context);
 template int retrieve_shard_data_from_ids<knowhere::bf16>(
     const std::string data_file, std::string idmap_filename,
-    std::string data_filename);
+    std::string data_filename, const milvus::OpContext *op_context);
 
 template int generate_pq_data_from_pivots<int8_t>(
     const std::string data_file, unsigned num_centers, unsigned num_pq_chunks,
-    std::string pq_pivots_path, std::string pq_compressed_vectors_path);
+    std::string pq_pivots_path, std::string pq_compressed_vectors_path,
+    const milvus::OpContext *op_context);
 template int generate_pq_data_from_pivots<uint8_t>(
     const std::string data_file, unsigned num_centers, unsigned num_pq_chunks,
-    std::string pq_pivots_path, std::string pq_compressed_vectors_path);
+    std::string pq_pivots_path, std::string pq_compressed_vectors_path,
+    const milvus::OpContext *op_context);
 template int generate_pq_data_from_pivots<float>(
     const std::string data_file, unsigned num_centers, unsigned num_pq_chunks,
-    std::string pq_pivots_path, std::string pq_compressed_vectors_path);
+    std::string pq_pivots_path, std::string pq_compressed_vectors_path,
+    const milvus::OpContext *op_context);
 template int generate_pq_data_from_pivots<knowhere::fp16>(
     const std::string data_file, unsigned num_centers, unsigned num_pq_chunks,
-    std::string pq_pivots_path, std::string pq_compressed_vectors_path);
+    std::string pq_pivots_path, std::string pq_compressed_vectors_path,
+    const milvus::OpContext *op_context);
 template int generate_pq_data_from_pivots<knowhere::bf16>(
     const std::string data_file, unsigned num_centers, unsigned num_pq_chunks,
-    std::string pq_pivots_path, std::string pq_compressed_vectors_path);
+    std::string pq_pivots_path, std::string pq_compressed_vectors_path,
+    const milvus::OpContext *op_context);
 
 template int partition_calc_kmeans<float>(const std::string &data_file,
     const std::string &output_file, size_t k);

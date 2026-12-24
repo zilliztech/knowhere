@@ -24,6 +24,7 @@
 #include "index/sparse/searcher/block_max_wand.h"
 #include "index/sparse/searcher/daat_maxscore.h"
 #include "index/sparse/searcher/daat_wand.h"
+#include "index/sparse/searcher/shared_filter.h"
 #include "index/sparse/searcher/taat_naive.h"
 #include "io/memory_io.h"
 #include "knowhere/bitsetview.h"
@@ -146,6 +147,7 @@ struct InvertedIndexSearchParams {
     InvertedIndexAlgo algo;
     IndexScorerConfig scorer_config;
     size_t bulk_query_nnz_threshold;
+    float shared_filter_threshold = kDefaultSharedFilterThreshold;
     float refine_query_mass_percentage = 1.0f;
     float refine_k = 1.0f;
     float sindi_filter_threshold = 0.0f;
@@ -691,9 +693,9 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
 
     switch (search_params.algo) {
         case InvertedIndexAlgo::DAAT_WAND: {
-            DaatWandSearcher<std::remove_reference_t<IndexType>> searcher(*static_cast<const IndexType*>(this), q_vec,
-                                                                          search_scorer, k, this->nr_rows_, bitset,
-                                                                          search_params.approx.dim_max_score_ratio);
+            DaatWandSearcher<std::remove_reference_t<IndexType>> searcher(
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
+                search_params.approx.dim_max_score_ratio, search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
@@ -701,7 +703,8 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         case InvertedIndexAlgo::DAAT_MAXSCORE: {
             DaatMaxScoreSearcher<std::remove_reference_t<IndexType>> searcher(
                 *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold);
+                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold,
+                search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
@@ -716,7 +719,8 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         case InvertedIndexAlgo::BLOCK_MAX_MAXSCORE: {
             BlockMaxMaxScoreSearcher<std::remove_reference_t<IndexType>> searcher(
                 *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold);
+                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold,
+                search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
@@ -724,7 +728,7 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         case InvertedIndexAlgo::BLOCK_MAX_WAND: {
             BlockMaxWandSearcher<std::remove_reference_t<IndexType>> searcher(
                 *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio);
+                search_params.approx.dim_max_score_ratio, search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;

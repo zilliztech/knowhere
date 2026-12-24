@@ -18,12 +18,14 @@
 #include "common/OpContext.h"
 
 namespace knowhere {
+inline bool
+isCancelled(const milvus::OpContext* op_context) noexcept {
+    return op_context != nullptr && op_context->cancellation_token.isCancellationRequested();
+}
+
 inline void
 checkCancellation(const milvus::OpContext* op_context) {
-    if (op_context == nullptr) {
-        return;
-    }
-    if (op_context->cancellation_token.isCancellationRequested()) {
+    if (isCancelled(op_context)) {
         throw folly::FutureCancellation();
     }
 }

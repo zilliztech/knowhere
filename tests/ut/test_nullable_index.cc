@@ -41,6 +41,7 @@ static_assert(!HasIdMapSetter<Index<IndexNode>>);
 // Records backend calls and supplies errors for nullable Index API tests.
 class NullableFakeIndexNode : public IndexNode {
  public:
+    milvus::OpContext* load_context = nullptr;
     Status load_status = Status::success;
     Status finalize_status = Status::success;
     Status add_status = Status::success;
@@ -96,7 +97,8 @@ class NullableFakeIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet&, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet&, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
+        load_context = op_context;
         ++loads;
         if (throw_on_load) {
             throw std::bad_alloc();
@@ -105,7 +107,8 @@ class NullableFakeIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
+        load_context = op_context;
         ++file_loads;
         return load_status;
     }
@@ -248,6 +251,58 @@ TEST_CASE("Nullable Index retains the caller's query boundary", "[nullable][api]
     REQUIRE(index.Add(GenNullableDataSet(1), config, false) == Status::success);
     REQUIRE(prepared.value().bitset.num_bits() == 2);
     REQUIRE(prepared.value().bitset.test(2));
+}
+
+TEST_CASE("Exact bitset counts exclude missing rows in a shifted window", "[nullable][bitset][api]") {
+    NullableFakeIndexNode node;
+    node.exact_filter_count = true;
+    node.payload_count = 6;
+    const uint8_t bits[] = {0x41};  // Public IDs 0 and 6 are excluded.
+    BitsetView input(bits, 8);
+    input.set_id_offset(4);
+    auto prepared = node.PrepareBitset(input);
+    REQUIRE(prepared.has_value());
+    const auto& view = prepared.value().bitset;
+    REQUIRE(view.size() == 6);
+    REQUIRE(view.count() == 3);  // Public ID 6 and two rows past the bitmap.
+
+    auto partial = input;
+    node.CountFilterRange(partial, 2, 4);
+    REQUIRE(partial.size() == 4);
+    REQUIRE(partial.count() == 3);
+
+    auto past_end = input;
+    node.CountFilterRange(past_end, 4, 4);
+    REQUIRE(past_end.size() == 2);  // Clipped by the backend row count.
+    REQUIRE(past_end.count() == 2);
+}
+
+TEST_CASE("Exact bitset counts preserve caller mappings and respect backend ranges", "[nullable][bitset][api]") {
+    const auto storage = GENERATE(IdArray::Type::ARRAY, IdArray::Type::APPEND_ARRAY);
+    NullableFakeIndexNode node;
+    node.exact_filter_count = true;
+    node.payload_count = 12;
+    const std::vector<int32_t> ids{7, 1, -1, 8, 0, 1, 2, 9, 4, 8};
+    IdArray map;
+    map.SetType(storage);
+    if (map.is_array()) {
+        map.Set(ids.data(), ids.size());
+    } else {
+        map.Append(ids.data(), ids.size());
+    }
+
+    const uint8_t bits[] = {0xfd, 0xfe};  // Only public IDs 1 and 8 are visible.
+    BitsetView input(bits, 9, 7);
+    input.set_out_ids(map, ids.size());
+    input.set_id_offset(1);
+    auto prepared = node.PrepareBitset(input);
+    REQUIRE(prepared.has_value());
+    auto& view = prepared.value().bitset;
+    REQUIRE(view.has_out_ids());
+    REQUIRE(view.size() == 12);
+    REQUIRE(view.count() == 8);  // Backend IDs 0, 2, 4 and 8 are visible.
+    node.CountFilterRange(view, 2, 5);
+    REQUIRE(view.count() == 3);
 }
 
 TEST_CASE("Nullable Index short validity preserves query counts and NULL tails", "[nullable][api]") {
@@ -441,6 +496,21 @@ TEST_CASE("Nullable Index loads element validity from list metadata", "[nullable
     const auto exported = index.ExportValidity().value().value();
     REQUIRE(exported.logical_row_count == payload_count);
     REQUIRE(exported.packed_bits == std::vector<uint8_t>{static_cast<uint8_t>((1U << payload_count) - 1)});
+}
+
+TEST_CASE("Embedding list deserialization forwards the load context and cancellation", "[emblist][load_context]") {
+    auto index = CreateNullableTestIndex();
+    auto* backend = static_cast<NullableFakeIndexNode*>(index.Node());
+    backend->load_status = Status::cancelled;
+    milvus::OpContext context;
+    const Json list_config{{meta::METRIC_TYPE, metric::MAX_SIM_L2}};
+
+    const auto from_file = GENERATE(false, true);
+    const auto status = from_file ? index.DeserializeFromFile("unused", list_config, {}, &context)
+                                  : index.Deserialize(BinarySet{}, list_config, {}, &context);
+    REQUIRE(status == Status::cancelled);
+    REQUIRE(backend->load_context == &context);
+    REQUIRE(backend->finalizes == 0);
 }
 
 TEST_CASE("Nullable element load preserves backend failure", "[nullable][api][emblist][element]") {

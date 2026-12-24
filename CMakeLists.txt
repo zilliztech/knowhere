@@ -247,6 +247,20 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|amd64)")
         PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512cd -mavx2 -mfma -mf16c")
 endif()
 
+if(__X86_64)
+    # GCC PR target/116512: vzeroupper can clear the upper half of a vector
+    # return value. ASan exposes this in the FastScan reduction helpers.
+    if(WITH_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+       ((CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12.5) OR
+        (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 13 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13.4) OR
+        (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 14 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14.3)))
+        set_property(SOURCE
+            src/index/emb_list/siftmax/sign_scan_avx512.cc
+            thirdparty/faiss/faiss/impl/fast_scan/impl-avx512.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -mno-vzeroupper)
+    endif()
+endif()
+
 if(__LOONGARCH64)
     set_source_files_properties(
         src/index/sparse/codec/varintdecode.c

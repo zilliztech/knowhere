@@ -192,7 +192,10 @@ pull_request_rules:
           - base~=^\d+(\.\d+){1,2}$
       - -files~=^(?=.*((\.(h|cpp)|CMakeLists.txt))).*$
       - 'status-success=pre-commit'
-      - 'status-success=analyzer'
+      - or:
+          - 'status-success=analyzer'
+          - 'check-skipped=analyzer'
+          - 'check-neutral=analyzer'
       - "status-success=e2e"
       - "status-success=e2e(arm)"
     actions:

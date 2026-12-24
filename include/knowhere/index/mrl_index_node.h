@@ -86,10 +86,11 @@ class MRLIndexNode final : public IndexNode {
     Serialize(BinarySet& binset) const override;
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override;
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override;
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override;
 
     std::unique_ptr<BaseConfig>
     CreateConfig() const override;

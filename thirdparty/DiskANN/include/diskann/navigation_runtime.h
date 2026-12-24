@@ -14,6 +14,10 @@
 #include "diskann/utils.h"
 #include "knowhere/operands.h"
 
+namespace milvus {
+struct OpContext;
+}  // namespace milvus
+
 namespace diskann {
   struct NavigationMetadataContext {
     std::string prefix;
@@ -71,8 +75,9 @@ namespace diskann {
     Metric                   metric;
     size_t                   count, dimension;
     // Shared with SSD-PQ, valid only for the synchronous Build() call.
-    const float* training_data;
-    size_t       training_count;
+    const float*             training_data;
+    size_t                   training_count;
+    const milvus::OpContext* op_context = nullptr;
   };
 
   // A search borrows the computer from this thread's scratch. Release the

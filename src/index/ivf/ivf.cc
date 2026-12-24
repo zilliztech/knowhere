@@ -242,9 +242,10 @@ class IvfIndexNode : public IndexNode {
         return this->SerializeImpl(binset);
     }
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override;
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override;
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override;
 
     static std::unique_ptr<BaseConfig>
     StaticCreateConfig() {
@@ -1770,7 +1771,8 @@ IvfIndexNode<DataType, IndexType>::SerializeImpl(BinarySet& binset) const {
 
 template <typename DataType, typename IndexType>
 Status
-IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                                               milvus::OpContext* op_context) {
     std::vector<std::string> names = {"IVF",        // compatible with knowhere-1.x
                                       "BinaryIVF",  // compatible with knowhere-1.x
                                       Type()};
@@ -1858,7 +1860,8 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
 
 template <typename DataType, typename IndexType>
 Status
-IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) {
+IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                                                       milvus::OpContext* op_context) {
     auto cfg = static_cast<const knowhere::BaseConfig&>(*config);
 
     int io_flags = 0;
