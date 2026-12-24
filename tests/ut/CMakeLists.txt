@@ -69,6 +69,18 @@ endif()
 if(WITH_SVS)
   target_link_libraries(knowhere_tests PRIVATE faiss_svs)
 endif()
+target_precompile_headers(knowhere_tests PRIVATE
+  <catch2/catch_test_macros.hpp>
+  <catch2/generators/catch_generators.hpp>
+  <algorithm>
+  <cmath>
+  <cstdint>
+  <memory>
+  <random>
+  <string>
+  <vector>
+  <nlohmann/json.hpp>
+)
 if(NOT APPLE)
   target_link_libraries(knowhere_tests PRIVATE atomic stdc++fs)
 endif()

@@ -269,7 +269,7 @@ if [[ "${OS}" == "Linux" ]]; then
         install_llvm22_apt_repo
 
         packages=(
-            g++ gcc make ccache
+            g++ gcc make ninja-build lld ccache
             libaio-dev                 # DiskANN async I/O
             libcurl4-openssl-dev       # folly dependency
             libdouble-conversion-dev   # folly dependency
@@ -293,7 +293,7 @@ if [[ "${OS}" == "Linux" ]]; then
         yum_cmd makecache || true
 
         packages=(
-            gcc-c++ gcc make cmake ccache
+            gcc-c++ gcc make ninja-build lld cmake ccache
             libaio-devel             # DiskANN async I/O
             libcurl-devel            # folly dependency
             double-conversion-devel  # folly dependency
