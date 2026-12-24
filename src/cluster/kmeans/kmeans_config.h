@@ -22,7 +22,7 @@ class KmeansConfig : public BaseConfig {
     KNOWHERE_DECLARE_CONFIG(KmeansConfig) {
         metric_type.reset();
         KNOWHERE_CONFIG_DECLARE_FIELD(metric_type)
-            .description("metric type for clustering")
+            .description("output metric (L2 partitioning, normalized centroid export for COSINE)")
             .allow_empty_without_default()
             .for_cluster();
         KNOWHERE_CONFIG_DECLARE_FIELD(num_build_thread)

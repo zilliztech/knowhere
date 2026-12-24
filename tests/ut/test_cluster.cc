@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cmath>
 #include <future>
 #include <limits>
 #include <optional>
@@ -753,19 +754,63 @@ TEST_CASE(
                 .has_value());
     REQUIRE(stream_cluster.Train(*ds0, {{"num_clusters", 3}, {"num_iter", 2}, {"metric_type", metric::COSINE}})
                 .has_value());
+}
 
-    // COSINE zero-norm row alongside a unit vector uses inner-product assignment rather than L2.
-    const std::vector<float> zero_and_unit = {0.0f, 0.0f, 1.0f, 0.0f};
-    const std::vector<float> pos_query = {1.0f, 4.0f};
-    auto cos_cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
-    auto cos_trained =
-        cos_cluster.Train(*GenDataSet(2, 2, zero_and_unit.data()),
-                          {{"num_clusters", 2}, {"max_iter", 4}, {"random_state", 3}, {"metric_type", metric::COSINE}});
-    REQUIRE(cos_trained.has_value());
-    const uint32_t unit_cid = static_cast<const uint32_t*>(cos_trained.value()->GetTensor())[1];
-    auto cos_assigned = cos_cluster.Assign(*GenDataSet(1, 2, pos_query.data()));
-    REQUIRE(cos_assigned.has_value());
-    REQUIRE(static_cast<const uint32_t*>(cos_assigned.value()->GetTensor())[0] == unit_cid);
+TEST_CASE("FaissKmeans uses L2 for assignment and compaction after centroid export", "[cluster][cluster_api]") {
+    using namespace knowhere;
+    const std::string metric_name =
+        GENERATE(std::string(metric::L2), std::string(metric::COSINE), std::string(metric::IP));
+    CAPTURE(metric_name);
+    // The first row is closest to the second in L2, but to the third by cosine or IP.
+    const std::vector<float> rows = {1.f, 0.f, 2.f, 2.f, 10.f, 1.f};
+    const std::vector<float> query = {1.5f, 0.25f};
+    auto cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+    auto trained = cluster.Train(*GenDataSet(3, 2, rows.data()),
+                                 {{"num_clusters", 3}, {"random_state", 7}, {"metric_type", metric_name}});
+    REQUIRE(trained.has_value());
+    const auto* ids = static_cast<const uint32_t*>(trained.value()->GetTensor());
+    REQUIRE(std::unordered_set<uint32_t>(ids, ids + 3).size() == 3);
+    auto exported = cluster.GetCentroids().value();
+    const auto* values = static_cast<const float*>(exported->GetTensor());
+    const double norm = metric_name == metric::COSINE ? std::sqrt(101.0) : 1.0;
+    REQUIRE(values[2 * ids[2]] == Catch::Approx(10.0 / norm));
+    REQUIRE(values[2 * ids[2] + 1] == Catch::Approx(1.0 / norm));
+
+    auto assigned = cluster.Assign(*GenDataSet(1, 2, query.data()));
+    REQUIRE(assigned.has_value());
+    REQUIRE(static_cast<const uint32_t*>(assigned.value()->GetTensor())[0] == ids[0]);
+    std::vector<uint64_t> counts(3, 4);
+    counts[ids[0]] = 6;
+    auto plan = cluster.BuildCompactionPlan(counts, {{"compaction_max_rows", 10}, {"compaction_min_rows_ratio", 0.0f}});
+    REQUIRE(plan.has_value());
+    REQUIRE(plan.value().centroid_groups.size() == 2);
+    for (const auto& group : plan.value().centroid_groups) {
+        if (group.rows == 4) {
+            REQUIRE(group.centroids == std::vector<uint32_t>{ids[2]});
+        } else {
+            REQUIRE(group.rows == 10);
+            REQUIRE(std::find(group.centroids.begin(), group.centroids.end(), ids[2]) == group.centroids.end());
+        }
+    }
+}
+
+TEST_CASE("FaissKmeans normalizes the unscaled mean on COSINE export", "[cluster][cluster_api]") {
+    using namespace knowhere;
+    auto cluster = ClusterFactory::Instance().Create<fp16>(ClusterEnum::CLUSTER_KMEANS).value();
+    Json cfg = {{"num_clusters", 1}, {"random_state", 3}, {"metric_type", metric::COSINE}};
+    const std::vector<fp16> rows = {fp16(6.f), fp16(0.f), fp16(0.f), fp16(8.f)};
+    REQUIRE(cluster.Train(*GenDataSet(2, 2, rows.data()), cfg).has_value());
+    auto exported = cluster.GetCentroids().value();
+    const auto* values = static_cast<const fp16*>(exported->GetTensor());
+    REQUIRE(float(values[0]) == Catch::Approx(0.6).margin(0.001));
+    REQUIRE(float(values[1]) == Catch::Approx(0.8).margin(0.001));
+
+    const std::vector<fp16> cancelling = {fp16(1.f), fp16(0.f), fp16(-1.f), fp16(0.f)};
+    REQUIRE(cluster.Train(*GenDataSet(2, 2, cancelling.data()), cfg).has_value());
+    auto zero = cluster.GetCentroids().value();
+    const auto* fallback = static_cast<const fp16*>(zero->GetTensor());
+    REQUIRE(float(fallback[0]) == 1.f);
+    REQUIRE(float(fallback[1]) == 0.f);
 }
 
 TEST_CASE("Compaction absorbs a tail into the nearest group with capacity", "[cluster][cluster_api]") {
