@@ -98,6 +98,13 @@ TEST_CASE("Converted tensors own the converted rows and preserve metadata", "[da
     REQUIRE(values[1] == 2.0f);
     REQUIRE(values[2] == 0.0f);
 
+    auto narrow = knowhere::data_type_conversion<float, float>(*input, 0, 2, 1);
+    REQUIRE(narrow->GetDim() == 1);
+    const auto* narrow_rows = static_cast<const float*>(narrow->GetTensor());
+    REQUIRE(narrow_rows[0] == 3.0f);
+    REQUIRE(narrow_rows[1] == 0.0f);
+    REQUIRE_FALSE((knowhere::data_type_conversion<float, float>(*input, 0, 2, -1)));
+
     const float* chunks[] = {rows, rows + 2};
     auto chunked = knowhere::GenDataSet(2, 2, chunks);
     chunked->SetIsChunk(true);
@@ -114,6 +121,18 @@ TEST_CASE("Converted tensors own the converted rows and preserve metadata", "[da
     const auto* copied = converted->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
     REQUIRE(copied != offsets);
     REQUIRE(copied[2] == 2);
+
+    auto padded = knowhere::data_type_conversion<float, float>(*chunked, 0, 2, 3);
+    REQUIRE(padded->GetDim() == 3);
+    const auto* padded_rows = static_cast<float* const*>(padded->GetTensor());
+    for (size_t i = 0; i < 2; ++i) {
+        REQUIRE(padded_rows[i][0] == rows[i * 2]);
+        REQUIRE(padded_rows[i][1] == rows[i * 2 + 1]);
+        REQUIRE(padded_rows[i][2] == 0.0f);
+    }
+    const size_t invalid_offsets[] = {0, 3, 2};
+    chunked->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(invalid_offsets));
+    REQUIRE_THROWS_AS((knowhere::data_type_conversion<float, float>(*chunked)), std::runtime_error);
 }
 
 TEST_CASE("Test Vector Normalization", "[normalize]") {

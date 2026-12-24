@@ -81,7 +81,13 @@ class IdMapData {
 class DataSet : public std::enable_shared_from_this<const DataSet> {
     struct TypedTensor {
         const void* data;
-        void (*delete_array)(const void*) noexcept;
+        void (*delete_array)(const void*, int64_t) noexcept;
+        int64_t chunk_count = 0;
+
+        void
+        Destroy() const noexcept {
+            delete_array(data, chunk_count);
+        }
     };
 
  public:
@@ -245,7 +251,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
             }
             {
                 auto ptr = std::get_if<3>(&x.second);
-                if (ptr != nullptr) {
+                if (ptr != nullptr && *ptr != nullptr) {
                     if (is_sparse) {
                         delete[](sparse::SparseRow<float>*)(*ptr);
                     } else if (is_chunk) {
@@ -259,7 +265,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
                 }
             }
             if (auto typed = std::get_if<TypedTensor>(&x.second)) {
-                typed->delete_array(typed->data);
+                typed->Destroy();
             }
             {
                 auto any_ptr = std::get_if<6>(&x.second);
@@ -350,7 +356,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         std::unique_lock lock(mutex_);
         auto& slot = data_[meta::TENSOR];
         if (auto old = std::get_if<TypedTensor>(&slot); is_owner && old && old->data != tensor.get()) {
-            old->delete_array(old->data);
+            old->Destroy();
         }
         slot = std::move(tensor);
     }
@@ -373,11 +379,27 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     SetTensor(std::unique_ptr<T[]>&& tensor) {
         std::unique_lock lock(mutex_);
         if constexpr (std::is_pointer_v<T>) {
-            // Chunk tables follow the raw tensor ownership and replacement contract.
-            SetTensorLocked({tensor.get(), nullptr}, false);
+            // Only an explicitly configured chunk table owns its child arrays.
+            // Snapshot the count before metadata can change for a replacement.
+            if (is_chunk && tensor) {
+                SetTensorLocked({tensor.get(),
+                                 [](const void* data, int64_t count) noexcept {
+                                     auto* table = static_cast<const T*>(data);
+                                     for (int64_t i = 0; i < count; ++i) {
+                                         delete[] table[i];
+                                     }
+                                     delete[] table;
+                                 },
+                                 num_chunk},
+                                false);
+            } else {
+                // Legacy callers can provide the table before setting chunk metadata.
+                SetTensorLocked({tensor.get(), nullptr}, false);
+            }
         } else {
-            SetTensorLocked({tensor.get(), [](const void* data) noexcept { delete[] static_cast<const T*>(data); }},
-                            false);
+            SetTensorLocked(
+                {tensor.get(), [](const void* data, int64_t) noexcept { delete[] static_cast<const T*>(data); }},
+                false);
         }
         tensor.release();  // The map operation succeeded and the DataSet now holds the array.
     }
@@ -554,6 +576,9 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         return "";
     }
 
+    // SetIsOwner(false) keeps a borrowed view of the live array. Before freeing
+    // it externally, call SetTensor(nullptr) to discard the pointer and its
+    // deleter. A raw reset to the same address denotes the same live array.
     void
     SetIsOwner(bool is_owner) {
         std::unique_lock lock(mutex_);
@@ -623,7 +648,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         }
         auto& slot = data_[k];
         if (auto typed = std::get_if<TypedTensor>(&slot); is_owner && typed && owned_any_ptr != typed->data) {
-            typed->delete_array(typed->data);
+            typed->Destroy();
         }
         slot = std::move(replacement);
     }
@@ -654,7 +679,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
                 return;
             }
             if (is_owner && old->data != next.data) {
-                old->delete_array(old->data);
+                old->Destroy();
             }
         }
         if (next.delete_array) {
