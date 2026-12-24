@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
-#include <queue>
+#include <vector>
+#include <thread>
+#include <chrono>
 #include <libaio.h>
 #include <condition_variable>
 #include "utils.h"
@@ -71,27 +74,15 @@ class AioContextPool {
       ctx_bak_.erase(it);
       ++replacing_;
     }
-    while (io_destroy(old) == -EINTR) {
+    while (destroy_(old) == -EINTR) {
     }
-    io_context_t replacement = nullptr;
-    int rc;
-    do {
-      rc = io_setup(max_events_, &replacement);
-    } while (rc == -EINTR);
     {
       std::scoped_lock lk(ctx_mtx_);
       --replacing_;
-      if (rc == 0 && !stop_) {
-        ctx_bak_.push_back(replacement);
-        ctx_q_.push(replacement);
-        replacement = nullptr;
-      } else if (ctx_bak_.empty() && replacing_ == 0) {
-        stop_ = true;
-      }
     }
+    // A future borrower can recreate the missing slot. A temporary
+    // system-wide quota shortage must never shut down this process's pool.
     ctx_cv_.notify_all();
-    if (rc == 0 && replacement)
-      io_destroy(replacement);
   }
 
   void push(io_context_t ctx) {
@@ -99,18 +90,73 @@ class AioContextPool {
       return;
     {
       std::scoped_lock lk(ctx_mtx_);
-      ctx_q_.push(ctx);
+      ctx_q_.push_back(ctx);
     }
     ctx_cv_.notify_one();
   }
 
-  io_context_t pop() {
+  // Only cache workers opt in. A foreground thread may own the last
+  // context while it is stopping that worker, including during destruction.
+  class CancellableWait {
+   public:
+    explicit CancellableWait(const std::atomic<bool> &cancelled) : previous_(cancelled_) {
+      cancelled_ = &cancelled;
+    }
+    ~CancellableWait() { cancelled_ = previous_; }
+    CancellableWait(const CancellableWait &) = delete;
+    CancellableWait &operator=(const CancellableWait &) = delete;
+
+   private:
+    const std::atomic<bool> *previous_;
+  };
+
+  void wake_waiters() {
+    // Synchronize with the check before wait() so a stop cannot be missed.
+    std::lock_guard<std::mutex> lock(ctx_mtx_);
+    ctx_cv_.notify_all();
+  }
+
+  io_context_t pop(bool wait = true) {
     std::unique_lock lk(ctx_mtx_);
-    ctx_cv_.wait(lk, [this] { return stop_ || !ctx_q_.empty(); });
+    while (ctx_q_.empty() && !stop_) {
+      if (cancelled_ && cancelled_->load())
+        throw diskann::ANNException("Cache read cancelled", -1);
+      if (ctx_bak_.size() + replacing_ < num_ctx_) {
+        ++replacing_;
+        lk.unlock();
+        auto replacement = create_context();
+        lk.lock();
+        --replacing_;
+        ctx_cv_.notify_all();
+        if (replacement) {
+          ctx_bak_.push_back(replacement);
+          ctx_q_.push_back(replacement);
+          break;
+        }
+        if (!ctx_q_.empty())
+          break;
+        if (ctx_bak_.empty())
+          throw diskann::ANNException("Cannot replace AIO context", -1);
+        // Other contexts are checked out. Wait for a return instead of
+        // repeatedly calling io_setup under sustained quota pressure.
+      }
+      if (!wait)
+        return nullptr;
+      // create_context may have released the lock during cancellation.
+      if (cancelled_ && cancelled_->load())
+        throw diskann::ANNException("Cache read cancelled", -1);
+      ctx_cv_.wait(lk);
+    }
     if (stop_)
       throw diskann::ANNException("No available AIO contexts", -1);
-    auto ret = ctx_q_.front();
-    ctx_q_.pop();
+    // A returned or newly created handle can race with a stop. Keep it
+    // queued and pass the wakeup on to another borrower in that case.
+    if (cancelled_ && cancelled_->load()) {
+      ctx_cv_.notify_one();
+      throw diskann::ANNException("Cache read cancelled", -1);
+    }
+    auto ret = ctx_q_.back();
+    ctx_q_.pop_back();
     return ret;
   }
 
@@ -119,38 +165,37 @@ class AioContextPool {
       LOG(ERROR) << "num_ctx should be bigger than 0";
       return false;
     }
-    if (max_events > default_max_events) {
+    if (max_events == 0 || max_events > default_max_events) {
       LOG(ERROR) << "max_events " << max_events << " should not be larger than " << default_max_events;
       return false;
     }
+    std::scoped_lock lk(global_aio_pool_mut);
     if (global_aio_pool_size == 0) {
-      std::scoped_lock lk(global_aio_pool_mut);
-      if (global_aio_pool_size == 0) {
-        global_aio_pool_size = num_ctx;
-        global_aio_max_events = max_events;
-        return true;
-      }
+      global_aio_pool_size = num_ctx;
+      global_aio_max_events = max_events;
+    } else {
+      LOG(WARNING) << "Global AioContextPool already initialized with "
+                   << global_aio_pool_size << " contexts";
     }
-    LOG(WARNING)
-        << "Global AioContextPool has already been inialized with context num: "
-        << global_aio_pool_size;
-        return true;
+    return true;
   }
 
   static std::shared_ptr<AioContextPool> GetGlobalAioPool() {
-    if (global_aio_pool_size == 0) {
+    static auto pool = [] {
       std::scoped_lock lk(global_aio_pool_mut);
       if (global_aio_pool_size == 0) {
         global_aio_pool_size = default_pool_size;
         global_aio_max_events = default_max_events;
-        LOG(WARNING)
-            << "Global AioContextPool has not been inialized yet, init "
-               "it now with context num: "
-            << global_aio_pool_size;
       }
-    }
-    static auto pool = std::shared_ptr<AioContextPool>(
-        new AioContextPool(global_aio_pool_size, global_aio_max_events));
+      auto max_events = global_aio_max_events;
+      const auto info = readAioInfo();
+      const size_t available = std::max(0L, info.aio_max_nr - info.aio_nr);
+      if (available == 0)
+        throw diskann::ANNException("Insufficient AIO quota", -1);
+      max_events = std::min(max_events, std::max<size_t>(1, available / global_aio_pool_size));
+      return std::shared_ptr<AioContextPool>(
+          new AioContextPool(global_aio_pool_size, max_events));
+    }();
     return pool;
   }
 
@@ -160,14 +205,18 @@ class AioContextPool {
       stop_ = true;
     }
     for (auto ctx : ctx_bak_) {
-      io_destroy(ctx);
+      destroy_(ctx);
     }
     ctx_cv_.notify_all();
   }
 
  private:
+  inline static thread_local const std::atomic<bool> *cancelled_ = nullptr;
+  friend struct AioContextPoolTest;
+  decltype(&io_setup) setup_;
+  decltype(&io_destroy) destroy_;
   std::vector<io_context_t> ctx_bak_;
-  std::queue<io_context_t>  ctx_q_;
+  std::vector<io_context_t> ctx_q_;
   std::mutex                ctx_mtx_;
   std::condition_variable   ctx_cv_;
   bool                      stop_ = false;
@@ -178,40 +227,37 @@ class AioContextPool {
   inline static size_t           global_aio_max_events = 0;
   inline static std::mutex       global_aio_pool_mut;
 
-  AioContextPool(size_t num_ctx, size_t max_events)
-      : num_ctx_(num_ctx), max_events_(max_events) {
-	AioInfo aio_info = readAioInfo();
-	size_t available_aio = (size_t)(aio_info.aio_max_nr - aio_info.aio_nr);
-	if(num_ctx * max_events > available_aio) {
-		LOG_KNOWHERE_INFO_ << " max events requested is too high: " << max_events << " setting to: " << available_aio / num_ctx;
-	  max_events_ = available_aio / num_ctx;
-		max_events = max_events_;
-	}
+  io_context_t create_context() const {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      io_context_t ctx = nullptr;
+      int rc;
+      do {
+        rc = setup_(max_events_, &ctx);
+      } while (rc == -EINTR);
+      if (rc == 0)
+        return ctx;
+      if (rc != -EAGAIN)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return nullptr;
+  }
+
+  AioContextPool(size_t num_ctx, size_t max_events,
+                 decltype(&io_setup) setup = io_setup,
+                 decltype(&io_destroy) destroy = io_destroy)
+      : setup_(setup), destroy_(destroy), num_ctx_(num_ctx), max_events_(max_events) {
+    // No allocations when a scope guard returns a handle.
+    ctx_bak_.reserve(num_ctx_);
+    ctx_q_.reserve(num_ctx_);
     for (size_t i = 0; i < num_ctx_; ++i) {
-      io_context_t ctx = 0;
-      int          ret = -1;
-      for (int retry = 0; (ret = io_setup(max_events, &ctx)) != 0 && retry < 5;
-           ++retry) {
-        if (-ret != EAGAIN) {
-          LOG(ERROR) << "Unknown error occur in io_setup, errno: " << -ret
-                     << ", " << strerror(-ret);
-        }
-      }
-      if (ret != 0) {
-        LOG(ERROR) << "io_setup() failed; returned " << ret
-                   << ", errno=" << -ret << ":" << ::strerror(-ret);
-      } else {
-        LOG_KNOWHERE_DEBUG_ << "allocating ctx: " << ctx << " with max_events " << max_events_;
-        ctx_q_.push(ctx);
-        ctx_bak_.push_back(ctx);
-      }
+      auto ctx = create_context();
+      if (!ctx)
+        break;
+      ctx_q_.push_back(ctx);
+      ctx_bak_.push_back(ctx);
     }
-    if (ctx_q_.empty()) {
-      std::stringstream err;
-      err << "AioContextPool: all " << num_ctx_
-          << " io_setup() calls failed; unable to allocate any AIO context "
-             "(check fs.aio-max-nr / fs.aio-nr for available headroom)";
-      throw diskann::ANNException(err.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
+    if (ctx_q_.empty())
+      throw diskann::ANNException("Cannot initialize AIO context pool", -1);
   }
 };
