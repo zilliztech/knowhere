@@ -101,12 +101,19 @@ class DiskANNIndexNode : public IndexNode {
 
     static bool
     StaticHasRawData(const knowhere::BaseConfig& config, const IndexVersion& version) {
+        const auto* disk_config = dynamic_cast<const DiskANNConfig*>(&config);
+        if (disk_config && disk_config->disk_pq_dims.value_or(0) != 0) {
+            return false;
+        }
         knowhere::MetricType metric_type = config.metric_type.has_value() ? config.metric_type.value() : "";
         return IsMetricType(metric_type, metric::L2) || IsMetricType(metric_type, metric::COSINE);
     }
 
     bool
     HasRawData(const std::string& metric_type) const override {
+        if (has_disk_pq_.load()) {
+            return false;
+        }
         return IsMetricType(metric_type, metric::L2) || IsMetricType(metric_type, metric::COSINE);
     }
 
@@ -260,6 +267,7 @@ class DiskANNIndexNode : public IndexNode {
     std::string index_prefix_;
     mutable std::mutex preparation_lock_;
     std::atomic_bool is_prepared_;
+    std::atomic_bool has_disk_pq_{false};
     std::shared_ptr<milvus::FileManager> file_manager_;
     std::unique_ptr<diskann::PQFlashIndex<DataType>> pq_flash_index_;
     std::atomic_int64_t dim_;
@@ -368,6 +376,11 @@ GetOptionalFilenames(const std::string& prefix) {
     filenames.push_back(diskann::get_disk_index_medoids_filename(disk_index_filename));
     filenames.push_back(diskann::get_cached_nodes_file(prefix));
     filenames.push_back(diskann::get_emb_list_offset_file(prefix));
+    const auto pivots = diskann::get_disk_index_pq_pivots_filename(disk_index_filename);
+    filenames.push_back(pivots);
+    filenames.push_back(diskann::get_pq_rearrangement_perm_filename(pivots));
+    filenames.push_back(diskann::get_pq_chunk_offsets_filename(pivots));
+    filenames.push_back(diskann::get_pq_centroid_filename(pivots));
     return filenames;
 }
 
@@ -406,6 +419,9 @@ Status
 DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) {
     assert(file_manager_ != nullptr);
     auto build_conf = static_cast<const DiskANNConfig&>(*cfg);
+    if (build_conf.disk_pq_dims.value_or(0) < 0) {
+        return Status::out_of_range_in_json;
+    }
     if (!CheckMetric(build_conf.metric_type.value())) {
         LOG_KNOWHERE_ERROR_ << "Invalid metric type: " << build_conf.metric_type.value();
         return Status::invalid_metric_type;
@@ -478,6 +494,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
         }
     }
 
+    has_disk_pq_.store(build_conf.disk_pq_dims.value_or(0) > 0);
     is_prepared_.store(false);
     return Status::success;
 }
@@ -592,12 +609,9 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
     search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
 
     // load diskann pq code and meta info
-    std::shared_ptr<AlignedFileReader> reader = nullptr;
-
-    reader.reset(new LinuxAlignedFileReader());
-
-    pq_flash_index_ = std::make_unique<diskann::PQFlashIndex<DataType>>(reader, diskann_metric);
     auto disk_ann_call = [&]() {
+        auto reader = std::make_shared<LinuxAlignedFileReader>();
+        pq_flash_index_ = std::make_unique<diskann::PQFlashIndex<DataType>>(reader, diskann_metric);
         int res = pq_flash_index_->load(search_pool_->size(), index_prefix_.c_str());
         if (res != 0) {
             throw diskann::ANNException("pq_flash_index_->load returned non-zero value: " + std::to_string(res), -1);
@@ -704,6 +718,7 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
         }
     }
 
+    has_disk_pq_.store(pq_flash_index_->has_disk_pq());
     is_prepared_.store(true);
     LOG_KNOWHERE_INFO_ << "End of diskann loading.";
     return Status::success;

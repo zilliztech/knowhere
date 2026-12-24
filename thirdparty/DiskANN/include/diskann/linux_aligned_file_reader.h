@@ -21,6 +21,14 @@ class LinuxAlignedFileReader : public AlignedFileReader {
     return ctx_pool_->pop();
   }
 
+  io_context_t try_get_ctx() override {
+    return ctx_pool_->pop(false);
+  }
+
+  void wake_waiters() override {
+    ctx_pool_->wake_waiters();
+  }
+
   void put_ctx(io_context_t ctx) override {
     ctx_pool_->push(ctx);
   }

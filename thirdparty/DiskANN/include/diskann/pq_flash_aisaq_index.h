@@ -10,61 +10,19 @@
 
 #pragma once
 namespace diskann {
-class AisaqPQDataGetter: public PQDataGetter {
-	_u8* _pq_data;
-	uint32_t* _aisaq_rearranged_vectors_map;
-	bool _rearrange;
-	size_t _size;
-	size_t _page_size;
-private:
-	void* page_align_down(void* ptr) {
-	    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-	    p &= ~(_page_size - 1);
-	    return reinterpret_cast<void*>(p);
-	}
+class AisaqPQDataGetter final : public PQDataGetter {
+ public:
+    AisaqPQDataGetter(class AisaqPQReader &reader, class AisaqPQReaderContext &context,
+                      uint32_t max_ios, const uint32_t *original_ids)
+        : reader_(reader), context_(context), max_ios_(max_ios), original_ids_(original_ids) {}
+    _u64 get_origin_id(_u64 id) override { return original_ids_ ? original_ids_[id] : id; }
+    void gather(unsigned *ids, _u64 count, _u64 chunks, _u8 *out) override;
 
-	size_t align_len_for_madvise(void* orig_ptr, size_t orig_len) {
-	    uintptr_t orig = reinterpret_cast<uintptr_t>(orig_ptr);
-	    uintptr_t aligned_start = reinterpret_cast<uintptr_t>(page_align_down(orig_ptr));
-	    uintptr_t end = orig + orig_len;
-
-	    // Align end DOWN to avoid touching the last page if it's still in use
-	    uintptr_t aligned_end = end & ~(_page_size - 1);
-
-	    if (aligned_end <= aligned_start) {
-	        return 0;  // nothing to madvise
-	    }
-
-	    return aligned_end - aligned_start;
-	}
-
-
-public:
-	AisaqPQDataGetter(_u8* pq_data, bool rearrange, uint32_t* aisaq_rearranged_vectors_map, size_t size) {
-		this->_pq_data = pq_data;
-		_aisaq_rearranged_vectors_map = aisaq_rearranged_vectors_map;
-		_rearrange = rearrange;
-		_size=size;
-		_page_size = sysconf(_SC_PAGESIZE);
-	}
-	virtual _u8* get_pq_data() {
-		return _pq_data;
-	}
-	virtual _u64 get_origin_id(_u64 id){
-		return !_rearrange  ? id :  _aisaq_rearranged_vectors_map[(_u32)id];
-	}
-	virtual void release_pq_data(size_t offset=0, size_t size=0) {
-		size_t sz = size == 0 ? _size : size;
-		void* addr = page_align_down(_pq_data+offset);
-		size_t aligned_size = align_len_for_madvise(_pq_data+offset,sz);
-		if(aligned_size == 0){
-			return;
-		}
-		int err = madvise(addr, aligned_size, MADV_DONTNEED);
-		if(err != 0){
-			diskann::cout << "Failed to release pq: " << strerror(errno) << std::endl;
-		}
-	}
+ private:
+    AisaqPQReader &reader_;
+    AisaqPQReaderContext &context_;
+    uint32_t max_ios_;
+    const uint32_t *original_ids_;
 };
 
 template<typename T>
@@ -93,6 +51,8 @@ public:
                                                    std::vector<std::pair<uint32_t, uint32_t *>> &nbr_buffers,
                                                    std::vector<uint8_t *> *aisaq_buffers = nullptr);
 
+    void calc_dist_by_ids(const T *query, const int64_t *ids, int64_t n, float *distances) override;
+
     void aisaq_get_vector_by_ids(const int64_t *ids, const int64_t n,
                                  T *const output_data);
     void aisaq_load_pq_cache(const std::string pq_compressed_vectors_path,
@@ -103,7 +63,8 @@ public:
                                        const char *pivots_filepath, const char *compressed_filepath);
     void use_medoids_data_as_centroids();
     
-    uint8_t *aisaq_pq_cache_lookup(uint32_t id);
+    // Public lookups own the returned code even if a new cache is published.
+    std::unique_ptr<uint8_t[]> aisaq_pq_cache_lookup(uint32_t id);
 
     void get_entry_point_medoid(uint32_t &best_medoid, float &best_dist,
                                 float *pq_dists, float *dist_scratch,
@@ -114,11 +75,11 @@ public:
     void prepare_search_results(std::vector<Neighbor> &full_retset,
                                 const uint64_t k_search,
                                 float *distances, int64_t *indices,
-                                float query_norm);
+                                float query_norm, bool reranked = false);
     
     void rerank_candidate_list(std::vector<Neighbor> &full_retset, const uint64_t k_search,
                                char *sector_scratch, QueryStats *stats,
-                               Timer &io_timer, IOContext ctx, T *aligned_query_T);
+                               Timer &io_timer, IOContext &ctx, T *aligned_query_T);
     
     void aisaq_cached_beam_search(
         const T *query, const uint64_t k_search, const uint64_t l_search, int64_t *res_ids,
@@ -147,7 +108,7 @@ public:
     uint8_t *_aisaq_node_cache_buf = nullptr;
     tsl::robin_map<uint32_t, uint8_t *> _aisaq_node_cache;
     /* AiSAQ pq vectors reader */
-    class AisaqPQReader *_aisaq_pq_vectors_reader = nullptr;
+    std::unique_ptr<class AisaqPQReader> _aisaq_pq_vectors_reader;
     /* AiSAQ static pq cache */
     uint8_t *_aisaq_pq_vectors_cache_buf = nullptr;
     tsl::robin_map<uint32_t, uint8_t *> _aisaq_pq_vectors_cache_map;
@@ -161,13 +122,18 @@ public:
     /* AiSAQ multiple entry points */
     std::unique_ptr<uint32_t[]> _aisaq_entry_points = nullptr;
     size_t _aisaq_num_entry_points = 0;
-    uint8_t *_aisaq_entry_points_pq_vectors_buff = nullptr;
+    std::unique_ptr<uint8_t[]> _aisaq_entry_points_pq_vectors_buff;
     /* medoids pq vectors */
-    uint8_t *_aisaq_medoids_pq_vectors_buff = nullptr; 
+    std::unique_ptr<uint8_t[]> _aisaq_medoids_pq_vectors_buff;
     
     bool _reorder_data_exists = false;
     
     std::string index_prefix;
+
+ private:
+    uint8_t *pq_cache_lookup_locked(uint32_t id);
+    std::atomic<bool> init_started_{false};
+    std::vector<int64_t> graph_ids(const int64_t *ids, int64_t n) const;
 };
 } // namespace diskann
 #endif /* PQ_FLASH_AISAQ_INDEX_H */
