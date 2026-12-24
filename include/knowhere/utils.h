@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -141,10 +142,24 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
     }
 
     int64_t count_rows = count.value_or(rows - start_row);
-    if (count_rows < 0 || start_row + count_rows > rows) {
+    if (count_rows < 0 || count_rows > rows - start_row || in_dim < 0 || out_dim < 0 ||
+        in_dim > std::numeric_limits<int64_t>::max() / rows || out_dim > std::numeric_limits<int64_t>::max() / rows) {
         return nullptr;
     }
 
+    const auto copy_dim = std::min(in_dim, out_dim);
+    auto convert_rows = [&](const InType* input, int64_t n) {
+        auto output = std::make_unique_for_overwrite<OutType[]>(n * out_dim);
+        for (int64_t row = 0; row < n; ++row) {
+            for (int64_t d = 0; d < copy_dim; ++d) {
+                output[row * out_dim + d] = static_cast<OutType>(input[row * in_dim + d]);
+            }
+            for (int64_t d = copy_dim; d < out_dim; ++d) {
+                output[row * out_dim + d] = OutType{};
+            }
+        }
+        return output;
+    };
     auto des = std::make_shared<DataSet>();
     bool is_chunk = src.GetIsChunk();
     if (is_chunk) {
@@ -152,23 +167,21 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
         if (start_row != 0 || count_rows != rows) {
             throw std::runtime_error("splitting chunk dataset is not supported.");
         }
-        auto* src_data = (const InType**)src.GetTensor();
+        auto* src_data = static_cast<const InType* const*>(src.GetTensor());
         auto num_chunk = src.GetNumChunk();
         auto chunk_lims = src.Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
-        if (chunk_lims == nullptr) {
-            throw std::runtime_error("chunk dataset should have offset array.");
+        if (chunk_lims == nullptr || num_chunk <= 0 || chunk_lims[num_chunk] < chunk_lims[0] ||
+            chunk_lims[num_chunk] - chunk_lims[0] != static_cast<size_t>(rows)) {
+            throw std::runtime_error("chunk dataset must provide offsets matching its row count.");
+        }
+        if (!std::is_sorted(chunk_lims, chunk_lims + num_chunk + 1)) {
+            throw std::runtime_error("invalid chunk offsets.");
         }
         auto des_data = std::make_unique<OutType*[]>(num_chunk);
         std::vector<std::unique_ptr<OutType[]>> chunks(num_chunk);
-        for (auto i = 0; i < num_chunk; i++) {
-            auto num_vectors = chunk_lims[i + 1] - chunk_lims[i];
-            chunks[i] = std::make_unique_for_overwrite<OutType[]>(num_vectors * out_dim);
+        for (int64_t i = 0; i < num_chunk; ++i) {
+            chunks[i] = convert_rows(src_data[i], chunk_lims[i + 1] - chunk_lims[i]);
             des_data[i] = chunks[i].get();
-            for (auto j = 0; j < num_vectors; j++) {
-                for (auto d = 0; d < out_dim; d++) {
-                    des_data[i][j * out_dim + d] = (OutType)src_data[i][j * in_dim + d];
-                }
-            }
         }
         des->SetIsChunk(true);
         des->SetNumChunk(num_chunk);
@@ -180,14 +193,8 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
         des->SetDim(out_dim);
         des->SetTensorBeginId(src.GetTensorBeginId());
     } else {
-        auto des_data = std::make_unique<OutType[]>(out_dim * count_rows);
-        auto* src_data = (const InType*)src.GetTensor();
-        for (auto i = 0; i < count_rows; i++) {
-            for (auto d = 0; d < in_dim; d++) {
-                des_data[i * out_dim + d] = (OutType)src_data[(start_row + i) * in_dim + d];
-            }
-        }
-
+        const auto* src_data = static_cast<const InType*>(src.GetTensor());
+        auto des_data = convert_rows(src_data + start_row * in_dim, count_rows);
         des->SetRows(count_rows);
         des->SetDim(out_dim);
         des->SetTensor(std::move(des_data));

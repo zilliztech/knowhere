@@ -390,6 +390,41 @@ TEST_CASE("Owned centroid tensors release arrays with their element type", "[clu
         result.reset();
         REQUIRE(destructions == 4);
     }
+    SECTION("owned chunk tables release each typed array with the original chunk count") {
+        auto result = std::make_shared<DataSet>();
+        auto chunks = std::make_unique<Element*[]>(2);
+        chunks[0] = make_tensor(2).release();
+        chunks[1] = make_tensor(3).release();
+        result->SetIsChunk(true);
+        result->SetNumChunk(2);
+        result->SetTensor(std::move(chunks));
+        result->SetNumChunk(1);
+        auto next = std::make_unique<Element*[]>(1);
+        next[0] = make_tensor(4).release();
+        result->SetTensor(std::move(next));
+        REQUIRE(destructions == 5);
+        result->SetTensor(result->GetTensor());
+        result.reset();
+        REQUIRE(destructions == 9);
+    }
+    SECTION("clearing a disowned table forgets the deleter before the address is reused") {
+        auto result = std::make_shared<DataSet>();
+        auto chunks = std::make_unique<char*[]>(2);
+        auto* table = chunks.get();
+        table[0] = new char[1]{'a'};
+        result->SetIsChunk(true);
+        result->SetNumChunk(1);
+        result->SetTensor(std::move(chunks));
+        result->SetIsOwner(false);
+        result->SetTensor(nullptr);
+        REQUIRE(result->GetTensor() == nullptr);
+        // Reuse the exact address with two owned children instead of one.
+        table[1] = new char[1]{'b'};
+        result->SetNumChunk(2);
+        result->SetTensor(table);
+        result->SetIsOwner(true);
+        REQUIRE(static_cast<char* const*>(result->GetTensor())[1][0] == 'b');
+    }
     SECTION("new chunk metadata does not change destruction of the previous dense array") {
         auto dense = std::make_unique<float[]>(2);
         dense[0] = dense[1] = 1.0f;
@@ -663,6 +698,13 @@ TEST_CASE(
     auto ds0 = GenDataSet(32, 4, s0.data());
     auto ds1 = GenDataSet(32, 4, s1.data());
     Json stream_cfg = {{"num_clusters", 1}, {"num_iter", 2}, {"num_build_thread", 0}, {"metric_type", metric::L2}};
+    auto invalid_threads = stream_cfg;
+    invalid_threads["num_build_thread"] = -4294967296LL;
+    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
+    invalid_threads["num_build_thread"] = uint64_t{1} << 63;
+    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
+    invalid_threads["num_build_thread"] = -1;
+    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::out_of_range_in_json);
     REQUIRE(stream_cluster.Train(*ds0, stream_cfg).has_value());
 
     std::promise<void> start;
