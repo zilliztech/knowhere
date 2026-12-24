@@ -70,26 +70,30 @@ ValidateClusterDataSetShape(const DataSet& dataset, bool allow_empty) {
 
 template <typename DataType>
 void
-NormalizeTypedRows(std::vector<float>& values, size_t rows, size_t dim) {
+NormalizeExportedCentroids(DataType* values, size_t rows, size_t dim) {
     for (size_t r = 0; r < rows; ++r) {
-        float* row = values.data() + r * dim;
-        double sq_sum = 0.0;
+        DataType* row = values + r * dim;
+        double squared_norm = 0.0;
         for (size_t d = 0; d < dim; ++d) {
-            sq_sum += static_cast<double>(row[d]) * static_cast<double>(row[d]);
+            const double x = static_cast<float>(row[d]);
+            squared_norm += x * x;
         }
-        if (sq_sum > 0.0) {
-            const double norm = std::sqrt(sq_sum);
-            for (size_t d = 0; d < dim; ++d) {
-                const DataType rounded(static_cast<float>(static_cast<double>(row[d]) / norm));
-                row[d] = static_cast<float>(rounded);
-            }
+        if (squared_norm == 0.0) {
+            // Opposing samples can cancel. Pick a deterministic unit axis for cosine routing.
+            row[r % dim] = DataType((r / dim) % 2 == 0 ? 1.0f : -1.0f);
+            continue;
+        }
+        const double norm = std::sqrt(squared_norm);
+        for (size_t d = 0; d < dim; ++d) {
+            const double x = static_cast<float>(row[d]);
+            row[d] = DataType(static_cast<float>(x / norm));
         }
     }
 }
 
 template <typename DataType>
 std::vector<float>
-DecodeWorkingVectors(const DataSet& dataset, bool allow_empty, const std::string& metric_name) {
+DecodeWorkingVectors(const DataSet& dataset, bool allow_empty) {
     ValidateClusterDataSetShape(dataset, allow_empty);
     const auto rows = dataset.GetRows();
     const auto dim = dataset.GetDim();
@@ -103,68 +107,35 @@ DecodeWorkingVectors(const DataSet& dataset, bool allow_empty, const std::string
         }
         out[i] = v;
     }
-    if (metric_name == metric::COSINE && rows > 0) {
-        NormalizeTypedRows<DataType>(out, static_cast<size_t>(rows), static_cast<size_t>(dim));
-        ValidateFiniteBuffer(out.data(), out.size(), "nonfinite normalized cluster vector");
-    }
     return out;
 }
 
 template <typename DataType>
 const float*
-BorrowOrDecodeVectors(const DataSet& dataset, bool allow_empty, const std::string& metric_name,
-                      std::vector<float>& scratch) {
-    ValidateClusterDataSetShape(dataset, allow_empty);
-    const auto rows = dataset.GetRows();
-    if (rows == 0) {
-        return nullptr;
-    }
+BorrowOrDecodeVectors(const DataSet& dataset, std::vector<float>& scratch) {
     if constexpr (std::is_same_v<DataType, fp32>) {
-        if (metric_name != metric::COSINE) {
-            const auto* raw = static_cast<const float*>(dataset.GetTensor());
-            const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(dataset.GetDim());
-            ValidateFiniteBuffer(raw, total, "nonfinite cluster vector value");
-            return raw;
-        }
+        ValidateClusterDataSetShape(dataset, true);
+        const auto* raw = static_cast<const float*>(dataset.GetTensor());
+        const size_t total = static_cast<size_t>(dataset.GetRows()) * static_cast<size_t>(dataset.GetDim());
+        ValidateFiniteBuffer(raw, total, "nonfinite cluster vector value");
+        return raw;
+    } else {
+        scratch = DecodeWorkingVectors<DataType>(dataset, true);
+        return scratch.data();
     }
-    scratch = DecodeWorkingVectors<DataType>(dataset, allow_empty, metric_name);
-    return scratch.data();
 }
 
 double
-CentroidDissimilarity(const float* lhs, const float* rhs, size_t dim, const std::string& metric_name) {
+CentroidSquaredL2(const float* lhs, const float* rhs, size_t dim) {
     double acc = 0.0;
-    if (metric_name == metric::L2) {
-        for (size_t d = 0; d < dim; ++d) {
-            const double diff = static_cast<double>(lhs[d]) - static_cast<double>(rhs[d]);
-            acc += diff * diff;
-        }
-        return acc;
-    }
     for (size_t d = 0; d < dim; ++d) {
-        acc += static_cast<double>(lhs[d]) * static_cast<double>(rhs[d]);
+        const double diff = static_cast<double>(lhs[d]) - static_cast<double>(rhs[d]);
+        acc += diff * diff;
     }
-    return -acc;
+    return acc;
 }
 
 }  // namespace
-
-struct VariantProgressiveDimIndexFactory : public faiss::ProgressiveDimIndexFactory {
-    explicit VariantProgressiveDimIndexFactory(const std::string& metric_name) : metric(metric_name) {
-    }
-    faiss::Index*
-    operator()(int dim) override {
-        if (metric == metric::L2) {
-            return new faiss::IndexFlatL2(dim);
-        }
-        return new faiss::IndexFlatIP(dim);
-    }
-
-    ~VariantProgressiveDimIndexFactory() override = default;
-
- private:
-    std::string metric;
-};
 
 template <typename DataType>
 class FaissKmeansClusterNode : public ClusterNode {
@@ -184,7 +155,7 @@ class FaissKmeansClusterNode : public ClusterNode {
             LOG_KNOWHERE_ERROR_ << "Kmeans not prepared";
             return expected<DataSetPtr>::Err(Status::empty_index, "kmeans not loaded");
         }
-        return AssignBatch(dataset, state, state->metric.empty() ? std::string(metric::L2) : state->metric);
+        return AssignBatch(dataset, state);
     }
 
     expected<DataSetPtr>
@@ -195,8 +166,8 @@ class FaissKmeansClusterNode : public ClusterNode {
             LOG_KNOWHERE_ERROR_ << "Kmeans not prepared";
             return expected<DataSetPtr>::Err(Status::empty_index, "kmeans not loaded");
         }
-        const std::string metric_name = ResolveMetric(kmeans_conf, *state);
-        return AssignBatch(dataset, state, metric_name);
+        ValidateMetric(kmeans_conf, *state);
+        return AssignBatch(dataset, state);
     }
 
     expected<CompactionResult>
@@ -243,8 +214,8 @@ class FaissKmeansClusterNode : public ClusterNode {
         return state_;
     }
 
-    static std::string
-    ResolveMetric(const KmeansConfig& cfg, const State& state) {
+    static void
+    ValidateMetric(const KmeansConfig& cfg, const State& state) {
         const std::string m = cfg.metric_type.has_value() ? cfg.metric_type.value() : state.metric;
         if (!CheckMetric(m)) {
             throw StatusException(Status::invalid_metric_type, "FaissKmeans does not support metric " + m);
@@ -252,12 +223,10 @@ class FaissKmeansClusterNode : public ClusterNode {
         if (cfg.metric_type.has_value() && m != state.metric) {
             throw StatusException(Status::invalid_args, "requested metric differs from training metric");
         }
-        return m;
     }
 
     expected<DataSetPtr>
-    AssignBatch(const DataSet& dataset, const std::shared_ptr<const State>& state,
-                const std::string& metric_name) const;
+    AssignBatch(const DataSet& dataset, const std::shared_ptr<const State>& state) const;
 
     mutable std::mutex train_mutex_;
     mutable std::mutex mutex_;
@@ -286,7 +255,7 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
         return expected<DataSetPtr>::Err(Status::invalid_args, "invalid cluster count, rows, or dimension");
     }
 
-    std::vector<float> train_vectors = DecodeWorkingVectors<DataType>(dataset, false, metric_name);
+    std::vector<float> train_vectors = DecodeWorkingVectors<DataType>(dataset, false);
 
     // Serialize writers so concurrent streaming Train() calls evolve the snapshot atomically,
     // while Assign/GetCentroids/BuildCompactionPlan remain lock-free snapshot readers.
@@ -299,8 +268,6 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
                             << metric_name;
         return expected<DataSetPtr>::Err(Status::invalid_param_in_json, "train called again with different params");
     }
-
-    VariantProgressiveDimIndexFactory factory(metric_name);
 
     const int niter = kmeans_conf.max_iter.has_value() ? kmeans_conf.max_iter.value() : kmeans_conf.num_iter.value();
     const int outer_trials = (streaming || kmeans_conf.random_state.has_value()) ? 1 : std::min(niter, 3);
@@ -322,7 +289,6 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
             clustering.centroids = prev->float_centroids;
         }
         clustering.seed = (base_seed >= 0) ? (base_seed + trial) : -1;
-        clustering.spherical = (metric_name == metric::COSINE);
         clustering.max_points_per_centroid = clamped_max_ppc;
         clustering.verbose = false;
         clustering.niter = niter;
@@ -330,29 +296,20 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
         {
             int num_threads = kmeans_conf.num_build_thread.has_value() ? kmeans_conf.num_build_thread.value() : 0;
             ThreadPool::ScopedBuildOmpSetter setter(num_threads);
-            std::unique_ptr<faiss::Index> the_index(factory(static_cast<int>(dim)));
-            clustering.train(num_rows, train_vectors.data(), *the_index);
+            // Partition raw vectors using L2 for all declared metrics.
+            faiss::IndexFlatL2 index(dim);
+            clustering.train(num_rows, train_vectors.data(), index);
         }
 
-        if (metric_name == metric::COSINE) {
-            NormalizeTypedRows<DataType>(clustering.centroids, num_clusters, static_cast<size_t>(dim));
-        } else {
-            for (float& v : clustering.centroids) {
-                v = static_cast<float>(DataType(v));
-            }
+        for (float& v : clustering.centroids) {
+            v = static_cast<float>(DataType(v));
         }
         ValidateFiniteBuffer(clustering.centroids.data(), clustering.centroids.size(),
                              "nonfinite trained centroid coordinate");
 
-        // Assign training set using the non-BLAS batch size and the same flat metric index
-        // as VariantProgressiveDimIndexFactory (L2 vs IP for both IP and normalized COSINE).
-        std::unique_ptr<faiss::Index> assign_index;
-        if (metric_name == metric::L2) {
-            assign_index = std::make_unique<faiss::IndexFlatL2>(dim);
-        } else {
-            assign_index = std::make_unique<faiss::IndexFlatIP>(dim);
-        }
-        assign_index->add(num_clusters, clustering.centroids.data());
+        // Keep the same L2 kernel and non-BLAS batch size as Assign.
+        faiss::IndexFlatL2 assign_index(dim);
+        assign_index.add(num_clusters, clustering.centroids.data());
 
         std::vector<size_t> counts(num_clusters, 0);
         auto ids = std::make_unique<uint32_t[]>(num_rows);
@@ -364,7 +321,7 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
             std::vector<faiss::idx_t> idx(buf_rows);
             for (int64_t start = 0; start < num_rows; start += assign_batch_rows) {
                 const int64_t take = std::min<int64_t>(assign_batch_rows, num_rows - start);
-                assign_index->search(take, train_vectors.data() + start * dim, 1, dis.data(), idx.data());
+                assign_index.search(take, train_vectors.data() + start * dim, 1, dis.data(), idx.data());
                 for (int64_t r = 0; r < take; ++r) {
                     if (idx[r] < 0 || std::cmp_greater_equal(idx[r], num_clusters)) {
                         throw StatusException(Status::cluster_inner_error, "cluster training assignment out of range");
@@ -430,25 +387,19 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
 
 template <typename DataType>
 expected<DataSetPtr>
-FaissKmeansClusterNode<DataType>::AssignBatch(const DataSet& dataset, const std::shared_ptr<const State>& state,
-                                              const std::string& metric_name) const {
+FaissKmeansClusterNode<DataType>::AssignBatch(const DataSet& dataset, const std::shared_ptr<const State>& state) const {
     if (dataset.GetDim() != static_cast<int64_t>(state->dim)) {
         return expected<DataSetPtr>::Err(Status::invalid_args, "cluster assignment dimension mismatch");
     }
     const int64_t num_rows = dataset.GetRows();
     std::vector<float> scratch_queries;
-    const float* query_ptr = BorrowOrDecodeVectors<DataType>(dataset, true, metric_name, scratch_queries);
+    const float* query_ptr = BorrowOrDecodeVectors<DataType>(dataset, scratch_queries);
     if (num_rows == 0) {
         return GenResultDataSet(0, 1, std::make_unique<uint32_t[]>(0));
     }
 
-    std::unique_ptr<faiss::Index> index;
-    if (metric_name == metric::L2) {
-        index = std::make_unique<faiss::IndexFlatL2>(state->dim);
-    } else {
-        index = std::make_unique<faiss::IndexFlatIP>(state->dim);
-    }
-    index->add(state->k, state->float_centroids.data());
+    faiss::IndexFlatL2 index(state->dim);
+    index.add(state->k, state->float_centroids.data());
 
     auto legacy_ids = std::make_unique<uint32_t[]>(num_rows);
 
@@ -485,7 +436,7 @@ FaissKmeansClusterNode<DataType>::AssignBatch(const DataSet& dataset, const std:
                 ThreadPool::ScopedSearchOmpSetter setter(1);
                 std::vector<float> batch_dis(take);
                 std::vector<faiss::idx_t> batch_idx(take);
-                index->search(take, query_ptr + start * state->dim, 1, batch_dis.data(), batch_idx.data());
+                index.search(take, query_ptr + start * state->dim, 1, batch_dis.data(), batch_idx.data());
                 for (int64_t r = 0; r < take; ++r) {
                     const auto cid = batch_idx[r];
                     if (cid < 0 || std::cmp_greater_equal(cid, state->k)) {
@@ -523,6 +474,10 @@ FaissKmeansClusterNode<DataType>::GetCentroids() const {
     }
     auto copy = std::make_unique<DataType[]>(state->raw_centroids.size());
     std::copy(state->raw_centroids.begin(), state->raw_centroids.end(), copy.get());
+    // Assign and compaction must continue to see the unnormalized L2 means.
+    if (state->metric == metric::COSINE) {
+        NormalizeExportedCentroids(copy.get(), state->k, state->dim);
+    }
     return GenResultDataSet(state->k, state->dim, std::move(copy));
 }
 
@@ -534,7 +489,7 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
         return expected<CompactionResult>::Err(Status::empty_index, "kmeans not loaded");
     }
     const auto& kmeans_conf = static_cast<const KmeansConfig&>(cfg);
-    ResolveMetric(kmeans_conf, *state);
+    ValidateMetric(kmeans_conf, *state);
     if (centroid_counts.size() != state->k || state->k > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
         kmeans_conf.compaction_max_rows.value() <= 0) {
         return expected<CompactionResult>::Err(Status::invalid_args, "invalid compaction counts or max rows");
@@ -572,13 +527,8 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
             std::copy_n(state->float_centroids.data() + static_cast<size_t>(packable[i]) * state->dim, state->dim,
                         sub_centroids.data() + i * state->dim);
         }
-        std::unique_ptr<faiss::Index> sub_index;
-        if (state->metric == metric::L2) {
-            sub_index = std::make_unique<faiss::IndexFlatL2>(state->dim);
-        } else {
-            sub_index = std::make_unique<faiss::IndexFlatIP>(state->dim);
-        }
-        sub_index->add(m, sub_centroids.data());
+        faiss::IndexFlatL2 sub_index(state->dim);
+        sub_index.add(m, sub_centroids.data());
 
         // Process larger buckets first for stable bin packing, tie-breaking by centroid offset.
         std::vector<size_t> order(m);
@@ -603,8 +553,8 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
             const uint32_t seed_c = packable[seed_local];
             GroupBin bin{.rows = centroid_counts[seed_c], .anchor = seed_c, .members = {seed_c}};
 
-            sub_index->search(1, sub_centroids.data() + seed_local * state->dim, probe_k, knn_dis.data(),
-                              knn_idx.data());
+            sub_index.search(1, sub_centroids.data() + seed_local * state->dim, probe_k, knn_dis.data(),
+                             knn_idx.data());
             for (size_t j = 0; j < probe_k; ++j) {
                 const auto cand = knn_idx[j];
                 if (cand < 0 || std::cmp_greater_equal(cand, m) || used[cand]) {
@@ -625,9 +575,8 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
                 std::vector<std::pair<double, size_t>> rest;
                 for (size_t j = 0; j < m; ++j) {
                     if (!used[j] && bin.rows + centroid_counts[packable[j]] <= max_rows) {
-                        const double d =
-                            CentroidDissimilarity(sub_centroids.data() + seed_local * state->dim,
-                                                  sub_centroids.data() + j * state->dim, state->dim, state->metric);
+                        const double d = CentroidSquaredL2(sub_centroids.data() + seed_local * state->dim,
+                                                           sub_centroids.data() + j * state->dim, state->dim);
                         rest.emplace_back(d, j);
                     }
                 }
@@ -648,9 +597,8 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
         }
 
         kmeans_detail::AbsorbUnderfilledBins(bins, min_rows, max_rows, [&](uint32_t a, uint32_t b) {
-            return CentroidDissimilarity(state->float_centroids.data() + static_cast<size_t>(a) * state->dim,
-                                         state->float_centroids.data() + static_cast<size_t>(b) * state->dim,
-                                         state->dim, state->metric);
+            return CentroidSquaredL2(state->float_centroids.data() + static_cast<size_t>(a) * state->dim,
+                                     state->float_centroids.data() + static_cast<size_t>(b) * state->dim, state->dim);
         });
     }
 
