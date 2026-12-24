@@ -655,7 +655,7 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
     }
 
     for (uint32_t c : oversized) {
-        bins.push_back(GroupBin{centroid_counts[c], c, {c}});
+        bins.push_back(GroupBin{.rows = centroid_counts[c], .anchor = c, .members = {c}});
     }
 
     for (auto& bin : bins) {
@@ -670,8 +670,9 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
     result.centroid_counts = centroid_counts;
     result.centroid_groups.reserve(bins.size());
     for (size_t i = 0; i < bins.size(); ++i) {
-        result.centroid_groups.push_back(
-            CentroidGroup{static_cast<uint32_t>(i), bins[i].rows, std::move(bins[i].members)});
+        result.centroid_groups.push_back(CentroidGroup{.centroid_group_id = static_cast<uint32_t>(i),
+                                                       .rows = bins[i].rows,
+                                                       .centroids = std::move(bins[i].members)});
     }
     return result;
 }
