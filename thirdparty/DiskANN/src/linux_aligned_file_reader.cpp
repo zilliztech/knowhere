@@ -88,41 +88,22 @@ LinuxAlignedFileReader::LinuxAlignedFileReader() {
 }
 
 LinuxAlignedFileReader::~LinuxAlignedFileReader() {
-  int64_t ret;
-  // check to make sure file_desc is closed
-  ret = ::fcntl(this->file_desc, F_GETFD);
-  if (ret == -1) {
-    if (errno != EBADF) {
-      std::cerr << "close() not called" << std::endl;
-      // close file desc
-      ret = ::close(this->file_desc);
-      // error checks
-      if (ret == -1) {
-        std::cerr << "close() failed; returned " << ret << ", errno=" << errno
-                  << ":" << ::strerror(errno) << std::endl;
-      }
-    }
-  }
+  close();
 }
 
 void LinuxAlignedFileReader::open(const std::string &fname) {
-  int flags = O_DIRECT | O_RDONLY | O_LARGEFILE;
-  this->file_desc = ::open(fname.c_str(), flags);
-  // error checks
-  assert(this->file_desc != -1);
-  LOG_KNOWHERE_DEBUG_ << "Opened file : " << fname;
+  close();
   file_name = fname;
+  file_desc = ::open(fname.c_str(), O_DIRECT | O_RDONLY | O_LARGEFILE);
+  if (file_desc < 0)
+    throw diskann::ANNException("Cannot open " + fname, errno);
 }
 
 void LinuxAlignedFileReader::close() {
-  //  int64_t ret;
-
-  // check to make sure file_desc is closed
-  ::fcntl(this->file_desc, F_GETFD);
-  //  assert(ret != -1);
-
-  ::close(this->file_desc);
-  //  assert(ret != -1);
+  if (file_desc >= 0) {
+    ::close(file_desc);
+    file_desc = -1;
+  }
 }
 
 void LinuxAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,

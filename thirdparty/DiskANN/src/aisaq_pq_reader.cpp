@@ -90,7 +90,7 @@ AisaqPQReaderBuffersPoolMgr::~AisaqPQReaderBuffersPoolMgr()
 /* static, public */
 AisaqPQReaderBuffersPoolMgr *AisaqPQReaderBuffersPoolMgr::get_instance(bool create /* = false */)
 {
-    AisaqPQReaderBuffersPoolMgr::m_lock.lock();
+    std::lock_guard<std::mutex> lock(m_lock);
     if (AisaqPQReaderBuffersPoolMgr::m_instance != NULL) {
         AisaqPQReaderBuffersPoolMgr::m_instance->m_ref_count++;
     } else {
@@ -98,19 +98,17 @@ AisaqPQReaderBuffersPoolMgr *AisaqPQReaderBuffersPoolMgr::get_instance(bool crea
             AisaqPQReaderBuffersPoolMgr::m_instance = new AisaqPQReaderBuffersPoolMgr;
         }
     }
-    AisaqPQReaderBuffersPoolMgr::m_lock.unlock();
     return AisaqPQReaderBuffersPoolMgr::m_instance;
 }
 
 /* public */
 void AisaqPQReaderBuffersPoolMgr::put_instance()
 {
-    AisaqPQReaderBuffersPoolMgr::m_lock.lock();
+    std::lock_guard<std::mutex> lock(m_lock);
     if (--AisaqPQReaderBuffersPoolMgr::m_instance->m_ref_count == 0) {
         delete AisaqPQReaderBuffersPoolMgr::m_instance;
         AisaqPQReaderBuffersPoolMgr::m_instance = NULL;
     }
-    AisaqPQReaderBuffersPoolMgr::m_lock.unlock();
 }
 
 /* return the number of buffers successfully transferred from pool */
@@ -120,12 +118,13 @@ uint32_t AisaqPQReaderBuffersPoolMgr::get_buffers(uint32_t count,
     uint32_t from_pool = 0, allocated = 0;
     std::pair<uint32_t, std::vector<uint8_t *>> *pool;
 
-    AisaqPQReaderBuffersPoolMgr::m_lock.lock();
-    if ((pool = get_pool(size)) != nullptr) {
-        from_pool = move_elements(buffers, pool->second, count);
-        m_in_pool.fetch_sub(from_pool * size);
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        if ((pool = get_pool(size)) != nullptr) {
+            from_pool = move_elements(buffers, pool->second, count);
+            m_in_pool.fetch_sub(from_pool * size);
+        }
     }
-    AisaqPQReaderBuffersPoolMgr::m_lock.unlock();
     if (from_pool < count) {
         /* not enough buffers in pool, allocate */
         count-= from_pool;
@@ -146,19 +145,29 @@ uint32_t AisaqPQReaderBuffersPoolMgr::get_buffers(uint32_t count,
 uint32_t AisaqPQReaderBuffersPoolMgr::put_buffers(uint32_t count,
         uint32_t size /* in sectors */, std::vector<uint8_t *> &buffers)
 {
-    uint32_t ret = 0;
-    std::pair<uint32_t, std::vector<uint8_t *>> *pool;
-
-    AisaqPQReaderBuffersPoolMgr::m_lock.lock();
-    if ((pool = get_pool(size)) == nullptr) {
-        /* create a new pool */
-        m_pools.push_back(std::pair<uint32_t, std::vector<uint8_t *>>(size, std::vector<uint8_t *>()));
-        pool = &m_pools.back();
+    if (!count)
+        return 0;
+    try {
+        std::lock_guard<std::mutex> lock(m_lock);
+        auto *pool = get_pool(size);
+        if (!pool) {
+            m_pools.emplace_back(size, std::vector<uint8_t *>{});
+            pool = &m_pools.back();
+        }
+        const auto moved = move_elements(pool->second, buffers, count);
+        m_in_pool.fetch_add(uint64_t(moved) * size);
+        return moved;
+    } catch (const std::bad_alloc &) {
+        // Returning drained buffers from a scope guard must not allocate
+        // successfully in order to be safe. Drop them under memory pressure.
+        const auto n = std::min(count, static_cast<uint32_t>(buffers.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+            std::free(buffers.back());
+            buffers.pop_back();
+        }
+        m_allocated.fetch_sub(uint64_t(n) * size);
+        return n;
     }
-    ret = move_elements(pool->second, buffers, count);
-    m_in_pool.fetch_add(ret * size);
-    AisaqPQReaderBuffersPoolMgr::m_lock.unlock();
-    return ret;
 }
 
 /**************************************/
@@ -232,11 +241,6 @@ int AisaqPQReaderContext::init_context_common(uint32_t max_ios, uint32_t max_io_
         cleanup_context_common();
         return -1;
     }
-    m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
-    if (m_buffers_pool_mgr == nullptr) {
-        cleanup_context_common();
-        return -1;
-    }
     return 0;
 }
 
@@ -274,7 +278,10 @@ bool AisaqPQReaderContext::reserve_release_read_buffers(bool reserve_only)
 	}
 	uint32_t nbuffers, act_nbuffers;
 	if (desired_buffers > m_allocated_buffers) {
-		nbuffers = desired_buffers - m_allocated_buffers;
+        // Reserve before borrowing. Drain and cache eviction can then
+        // return every owned buffer without growing the vector.
+        m_free_data_buffers.reserve(desired_buffers);
+        nbuffers = desired_buffers - m_allocated_buffers;
 		/* reserve additional nbuffers buffers */
 		act_nbuffers = m_buffers_pool_mgr->get_buffers(nbuffers, m_max_io_size_sectors, m_free_data_buffers);
 		m_allocated_buffers+= act_nbuffers;
@@ -318,8 +325,10 @@ void AisaqPQReaderContext::hibernate()
     if (!m_hibernated) {
 		clear_page_cache();
 		m_buffers_pool_mgr->put_buffers(m_free_data_buffers.size(), m_max_io_size_sectors, m_free_data_buffers);
-		m_allocated_buffers = 0;
-		m_hibernated = true;
+        m_buffers_pool_mgr->put_instance();
+        m_buffers_pool_mgr = nullptr;
+        m_allocated_buffers = 0;
+        m_hibernated = true;
     }
 }
 
@@ -328,7 +337,8 @@ void AisaqPQReaderContext::hibernate()
 bool AisaqPQReaderContext::wakeup()
 {
     if (m_hibernated) {
-		m_hibernated = false;
+        m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
+        m_hibernated = false;
 		return reserve_release_read_buffers();
     }
     return true;
@@ -461,15 +471,13 @@ const char *AisaqPQReader_aio::get_io_engine_name()
 
 int AisaqPQReader_aio::init_reader(const char *pq_file_path, bool rearranged)
 {
-    int rc = init_reader_common(pq_file_path, rearranged);
-    if (rc != 0) {
-        return rc;
-    }
     m_fd = open(pq_file_path, O_RDONLY | O_LARGEFILE | O_NONBLOCK | O_DIRECT);
     if (m_fd < 0) {
         LOG_KNOWHERE_ERROR_ << "failed to open PQ compressed vectors file " << pq_file_path;
         return -1;
     }
+    if (init_reader_common(m_fd, pq_file_path, rearranged) != 0)
+        return -1;
     posix_fadvise(m_fd, 0, 0, POSIX_FADV_DONTNEED);
     return 0;
 }
@@ -738,43 +746,34 @@ AisaqPQReader::AisaqPQReader()
 {
 }
 
+void AisaqPQReader::bind_for_search(AisaqPQReaderContext &ctx, IOContext &io_ctx) {
+    // Only searched indexes keep the pool warm. Temporary loading contexts
+    // and idle thread-local slots must not retain it after their last use.
+    std::call_once(m_first_search, [&] { m_pool = AisaqPQReaderBuffersPoolMgr::get_instance(true); });
+    set_io_ctx(ctx, &io_ctx);
+}
+
 AisaqPQReader::~AisaqPQReader()
 {
+    if (m_pool)
+        m_pool->put_instance();
 }
 
 static bool __get_device_logical_block_size(int major, int minor, uint32_t &block_size)
 {
-    /* should support running from container, this means only sysfs can be used
-       for partition, travel one level up to the parent device */
-    char block_size_attr_path[PATH_MAX];
-    snprintf(block_size_attr_path, sizeof(block_size_attr_path),
-             "/sys/dev/block/%d:%d/queue/logical_block_size", major, minor);
-    std::ifstream file(block_size_attr_path);
-    if (!file) {
-        char device_path[40];
-        snprintf(device_path, sizeof(device_path), "/sys/dev/block/%d:%d", major, minor);
-        strcpy(block_size_attr_path, "/sys/dev/block/");
-        ssize_t llen = strlen(block_size_attr_path);
-        ssize_t len = readlink(device_path, block_size_attr_path + llen, sizeof(block_size_attr_path) - llen - 1);
-        if (len <= 0) {
-            return false;
-        }
-        strcat(block_size_attr_path, "/../queue/logical_block_size");
-        file.open(block_size_attr_path);
-        if (!file) {
-            return false;
-        }
-    }
-    file >> block_size;
-    file.close();
-    return true;
+    const auto device = "/sys/dev/block/" + std::to_string(major) + ":" + std::to_string(minor);
+    std::ifstream file(device + "/queue/logical_block_size");
+    // For a partition, follow the sysfs symlink before looking up its parent.
+    if (!file)
+        file.open(device + "/../queue/logical_block_size");
+    return (file >> block_size) && block_size >= SECTOR_SIZE && block_size % SECTOR_SIZE == 0;
 }
 
-int AisaqPQReader::init_reader_common(const char *pq_file_path, bool rearranged)
+int AisaqPQReader::init_reader_common(int fd, const char *pq_file_path, bool rearranged)
 {
     struct stat file_stat;
     size_t fileSize;
-    if (stat(pq_file_path, &file_stat) != 0) {
+    if (fstat(fd, &file_stat) != 0) {
         LOG_KNOWHERE_ERROR_ << "failed to stat PQ vectors file";
     	return -1;
     }
@@ -784,29 +783,25 @@ int AisaqPQReader::init_reader_common(const char *pq_file_path, bool rearranged)
         LOG_KNOWHERE_DEBUG_ << "unable to detect PQ vectors file block size, using default " << m_block_size;
     }
     /* init m_num_vectors, m_pq_vector_size, m_rearranged_pq_page_size */
-    int fd = open(pq_file_path, O_RDONLY);
-    if (fd < 0) {
-        LOG_KNOWHERE_ERROR_ << "failed to open PQ vectors file " << pq_file_path;
+    // Validate the same file the positional reads will use, even if the
+    // directory entry changes while the index is loading.
+    alignas(defaults::SECTOR_LEN) uint8_t header[defaults::SECTOR_LEN];
+    ssize_t bytes;
+    do {
+        bytes = pread(fd, header, sizeof(header), 0);
+    } while (bytes < 0 && errno == EINTR);
+    const size_t need = rearranged ? sizeof(aisaq_rearranged_pq_compressed_vectors_file_header)
+                                   : 2 * sizeof(uint32_t);
+    if (bytes < static_cast<ssize_t>(need))
         return -1;
-    }
-    size_t res;
-    (void)res;
-	if (rearranged) {
-    	struct aisaq_rearranged_pq_compressed_vectors_file_header file_header;
-    	res = read(fd, &file_header, sizeof(file_header));
-        assert(res == sizeof(file_header));
-    	m_num_vectors = file_header.num_vectors;
-    	m_pq_vector_size = file_header.vector_size;
-    	m_rearranged_pq_page_size = file_header.page_size;
-	} else {
-    	res = read(fd, &m_num_vectors, sizeof(uint32_t));
-        assert(res == sizeof(uint32_t));
-    	res = read(fd, &m_pq_vector_size, sizeof(uint32_t));
-        assert(res == sizeof(uint32_t));
-        m_rearranged_pq_page_size = 0;  /* invalid */
-	}
-
-	close(fd);
+    aisaq_rearranged_pq_compressed_vectors_file_header meta{};
+    memcpy(&meta, header, need);
+    m_num_vectors = meta.num_vectors;
+    m_pq_vector_size = meta.vector_size;
+    m_rearranged_pq_page_size = meta.page_size;
+    if (!m_pq_vector_size || m_pq_vector_size > defaults::MAX_PQ_CHUNKS ||
+        (rearranged && m_rearranged_pq_page_size < m_pq_vector_size))
+        return -1;
 
     /* init m_rearranged_pq_vectors_per_page, m_rearranged_pq_sectors_per_page, m_max_io_size_sectors */
     fileSize = file_stat.st_size;
@@ -822,7 +817,7 @@ int AisaqPQReader::init_reader_common(const char *pq_file_path, bool rearranged)
         }
         m_max_io_size_sectors = m_rearranged_pq_sectors_per_page;
         expected_file_size =
-                (DIV_ROUND_UP(m_num_vectors, m_rearranged_pq_vectors_per_page) * m_rearranged_pq_page_size)
+                (DIV_ROUND_UP(uint64_t(m_num_vectors), m_rearranged_pq_vectors_per_page) * m_rearranged_pq_page_size)
             			+ diskann::defaults::SECTOR_LEN;
     } else {
         m_rearranged_pq_vectors_per_page = m_rearranged_pq_sectors_per_page = 0; /* invalid */
@@ -842,21 +837,12 @@ int AisaqPQReader::init_reader_common(const char *pq_file_path, bool rearranged)
 AisaqPQReader *AisaqPQReader::create_reader(enum aisaq_pq_io_engine io_engine,
 	const char *pq_file_path, bool rearranged)
 {
-    AisaqPQReader *aisaq_reader;
-    switch (io_engine) {
-        case aisaq_pq_io_engine_aio:
-            aisaq_reader = new AisaqPQReader_aio();
-            break;
-        default:
-            return nullptr;
-    }
-    if (aisaq_reader != nullptr) {
-        if (aisaq_reader->init_reader(pq_file_path, rearranged) != 0) {
-            delete aisaq_reader;
-            aisaq_reader = nullptr;
-        }
-    }
-    return aisaq_reader;
+    if (io_engine != aisaq_pq_io_engine_aio)
+        return nullptr;
+    std::unique_ptr<AisaqPQReader> reader(new AisaqPQReader_aio());
+    if (reader->init_reader(pq_file_path, rearranged) != 0)
+        return nullptr;
+    return reader.release();
 }
 
 void AisaqPQReader::cleanup_reader_common()
@@ -872,11 +858,7 @@ void AisaqPQReader::clear_page_cache(AisaqPQReaderContext &ctx)
 /* public */
 bool AisaqPQReader::set_page_cache_size(AisaqPQReaderContext &ctx, uint64_t page_cache_size_bytes)
 {
-    uint64_t page_cache_size_bytes_local = page_cache_size_bytes;
-    if (!m_rearranged) {
-        page_cache_size_bytes_local = 0;
-    }
-    return ctx.set_page_cache_size(page_cache_size_bytes);
+    return ctx.set_page_cache_size(m_rearranged ? page_cache_size_bytes : 0);
 }
 
 /* public */

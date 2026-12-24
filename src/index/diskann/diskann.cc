@@ -110,6 +110,10 @@ class DiskANNIndexNode : public IndexNode {
 
     static bool
     StaticHasRawData(const knowhere::BaseConfig& config, const IndexVersion& version) {
+        const auto* disk_config = dynamic_cast<const DiskANNConfig*>(&config);
+        if (disk_config && disk_config->disk_pq_dims.value_or(0) != 0) {
+            return false;
+        }
         knowhere::MetricType metric_type = config.metric_type.has_value() ? config.metric_type.value() : "";
         const auto& base_metric = get_sub_metric_type(metric_type).value_or(metric_type);
         return IsMetricType(base_metric, metric::L2) || IsMetricType(base_metric, metric::COSINE);
@@ -135,6 +139,9 @@ class DiskANNIndexNode : public IndexNode {
 
     bool
     HasRawData(const std::string& metric_type) const override {
+        if (has_disk_pq_.load()) {
+            return false;
+        }
         const auto& base_metric = get_sub_metric_type(metric_type).value_or(metric_type);
         return IsMetricType(base_metric, metric::L2) || IsMetricType(base_metric, metric::COSINE);
     }
@@ -307,6 +314,7 @@ class DiskANNIndexNode : public IndexNode {
     std::string index_prefix_;
     mutable std::mutex preparation_lock_;
     std::atomic_bool is_prepared_;
+    std::atomic_bool has_disk_pq_{false};
     std::shared_ptr<milvus::FileManager> file_manager_;
     std::unique_ptr<diskann::SSDGraphIndex<DataType>> ssd_graph_index_;
     std::atomic_int64_t dim_;
@@ -460,6 +468,9 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
                                   milvus::OpContext* op_context) {
     assert(file_manager_ != nullptr);
     const auto& build_conf = static_cast<const DiskANNConfig&>(*cfg);
+    if (build_conf.disk_pq_dims.value_or(0) < 0) {
+        return Status::out_of_range_in_json;
+    }
     if (!CheckMetric(build_conf.metric_type.value())) {
         LOG_KNOWHERE_ERROR_ << "Invalid metric type: " << build_conf.metric_type.value();
         return Status::invalid_metric_type;
@@ -559,6 +570,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
     }
 
     cleanup_on_failure.dismiss();
+    has_disk_pq_.store(build_conf.disk_pq_dims.value_or(0) > 0);
     is_prepared_.store(false);
     return Status::success;
 }
@@ -722,12 +734,9 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
     search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
 
     // load diskann pq code and meta info
-    std::shared_ptr<AlignedFileReader> reader = nullptr;
-
-    reader = std::make_shared<LinuxAlignedFileReader>();
-
-    ssd_graph_index_ = std::make_unique<diskann::SSDGraphIndex<DataType>>(reader, diskann_metric);
     auto disk_ann_call = [&]() {
+        auto reader = std::make_shared<LinuxAlignedFileReader>();
+        ssd_graph_index_ = std::make_unique<diskann::SSDGraphIndex<DataType>>(reader, diskann_metric);
         int res = ssd_graph_index_->load(search_pool_->size(), index_prefix_.c_str(), std::move(navigation));
         if (res != 0) {
             throw diskann::ANNException("ssd_graph_index_->load returned non-zero value: " + std::to_string(res), -1);
@@ -845,6 +854,7 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
         }
     }
 
+    has_disk_pq_.store(ssd_graph_index_->has_disk_pq());
     is_prepared_.store(true);
     LOG_KNOWHERE_INFO_ << "End of diskann loading.";
     return Status::success;

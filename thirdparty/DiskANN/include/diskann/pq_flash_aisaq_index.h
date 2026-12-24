@@ -60,6 +60,8 @@ public:
                                                    std::vector<std::pair<uint32_t, uint32_t *>> &nbr_buffers,
                                                    std::vector<uint8_t *> *aisaq_buffers = nullptr);
 
+    void calc_dist_by_ids(const T *query, const int64_t *ids, int64_t n, float *distances) override;
+
     void aisaq_get_vector_by_ids(const int64_t *ids, const int64_t n,
                                  T *const output_data);
     bool aisaq_load_pq_cache(const std::string index_path,
@@ -70,7 +72,8 @@ public:
                     std::unique_ptr<PQNavigationStore> navigation);
     void use_medoids_data_as_centroids();
     
-    uint8_t *aisaq_pq_cache_lookup(uint32_t id);
+    // Public lookups own the returned code even if a new cache is published.
+    std::unique_ptr<uint8_t[]> aisaq_pq_cache_lookup(uint32_t id);
 
     void get_entry_point_medoid(uint32_t &best_medoid, float &best_dist,
                                 PQNavigationDistanceComputer &navigation,
@@ -110,7 +113,7 @@ public:
     uint8_t *_aisaq_node_cache_buf = nullptr;
     tsl::robin_map<uint32_t, uint8_t *> _aisaq_node_cache;
     /* AiSAQ pq vectors reader */
-    class AisaqPQReader *_aisaq_pq_vectors_reader = nullptr;
+    std::unique_ptr<class AisaqPQReader> _aisaq_pq_vectors_reader;
     /* AiSAQ static pq cache */
     uint8_t *_aisaq_pq_vectors_cache_buf = nullptr;
     tsl::robin_map<uint32_t, uint8_t *> _aisaq_pq_vectors_cache_map;
@@ -126,9 +129,9 @@ public:
     /* AiSAQ multiple entry points */
     std::unique_ptr<uint32_t[]> _aisaq_entry_points = nullptr;
     size_t _aisaq_num_entry_points = 0;
-    uint8_t *_aisaq_entry_points_pq_vectors_buff = nullptr;
+    std::unique_ptr<uint8_t[]> _aisaq_entry_points_pq_vectors_buff;
     /* medoids pq vectors */
-    uint8_t *_aisaq_medoids_pq_vectors_buff = nullptr; 
+    std::unique_ptr<uint8_t[]> _aisaq_medoids_pq_vectors_buff;
     
     bool _reorder_data_exists = false;
     
@@ -138,6 +141,11 @@ public:
     uint64_t pq_chunks() const {
       return static_cast<const PQNavigationStore &>(*this->navigation_).ChunkCount();
     }
+
+ private:
+    uint8_t *pq_cache_lookup_locked(uint32_t id);
+    std::atomic<bool> init_started_{false};
+    std::vector<int64_t> graph_ids(const int64_t *ids, int64_t n) const;
 };
 } // namespace diskann
 #endif /* PQ_FLASH_AISAQ_INDEX_H */
