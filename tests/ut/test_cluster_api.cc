@@ -69,14 +69,6 @@ class ConfigurableClusterNode : public LegacyClusterNode {
         return LegacyClusterNode::Assign(dataset);
     }
 
-    expected<DataSetPtr>
-    AssignWithDistance(const DataSet& dataset, const Config& cfg) override {
-        if (throw_on_extended_call) {
-            throw std::runtime_error("assignment failed");
-        }
-        return Assign(dataset, cfg);
-    }
-
     expected<CompactionResult>
     BuildCompactionPlan(const std::vector<uint64_t>& counts, const Config& cfg) override {
         if (throw_on_extended_call) {
@@ -95,17 +87,7 @@ class ConfigurableClusterNode : public LegacyClusterNode {
         return plan;
     }
 
-    Status
-    SetCentroids(const DataSet& dataset) override {
-        if (throw_on_set) {
-            throw std::runtime_error("centroid import failed");
-        }
-        input = &dataset;
-        return Status::success;
-    }
-
     int batch_size = 0;
-    bool throw_on_set = false;
     bool throw_on_extended_call = false;
 };
 }  // namespace
@@ -121,8 +103,6 @@ TEST_CASE("Cluster extensions preserve legacy assignment", "[cluster_api]") {
     REQUIRE(node->input == &input);
     REQUIRE(cluster.Assign(input).has_value());
     REQUIRE(cluster.BuildCompactionPlan({7, 3}, Json::object()).error() == Status::not_implemented);
-    REQUIRE(cluster.AssignWithDistance(input, Json::object()).error() == Status::not_implemented);
-    REQUIRE(cluster.SetCentroids(input) == Status::not_implemented);
 }
 
 TEST_CASE("Cluster extensions validate config before dispatch", "[cluster_api]") {
@@ -135,14 +115,6 @@ TEST_CASE("Cluster extensions validate config before dispatch", "[cluster_api]")
         REQUIRE(result.has_value());
         REQUIRE(result.value() == node->result);
         REQUIRE(node->batch_size == 17);
-        REQUIRE(node->input == &input);
-    }
-
-    SECTION("distance assignment receives config and dataset") {
-        auto result = cluster.AssignWithDistance(input, {{"batch_size", 19}});
-        REQUIRE(result.has_value());
-        REQUIRE(result.value() == node->result);
-        REQUIRE(node->batch_size == 19);
         REQUIRE(node->input == &input);
     }
 
@@ -169,7 +141,6 @@ TEST_CASE("Cluster extensions validate config before dispatch", "[cluster_api]")
     SECTION("invalid config never reaches the node") {
         REQUIRE(cluster.Assign(input, {{"batch_size", 0}}).error() == Status::out_of_range_in_json);
         REQUIRE(cluster.BuildCompactionPlan({7, 3}, {{"batch_size", 101}}).error() == Status::out_of_range_in_json);
-        REQUIRE(cluster.AssignWithDistance(input, {{"batch_size", 0}}).error() == Status::out_of_range_in_json);
         REQUIRE(node->batch_size == 0);
         REQUIRE(node->input == nullptr);
     }
@@ -177,19 +148,7 @@ TEST_CASE("Cluster extensions validate config before dispatch", "[cluster_api]")
     SECTION("extended facade methods contain implementation exceptions") {
         node->throw_on_extended_call = true;
         REQUIRE(cluster.BuildCompactionPlan({7, 3}, Json::object()).error() == Status::knowhere_inner_error);
-        REQUIRE(cluster.AssignWithDistance(input, Json::object()).error() == Status::knowhere_inner_error);
     }
-}
-
-TEST_CASE("SetCentroids forwards input and contains exceptions", "[cluster_api]") {
-    Cluster<ClusterNode> cluster = Cluster<ConfigurableClusterNode>::Create();
-    auto* node = static_cast<ConfigurableClusterNode*>(cluster.Node());
-    DataSet input;
-
-    REQUIRE(cluster.SetCentroids(input) == Status::success);
-    REQUIRE(node->input == &input);
-    node->throw_on_set = true;
-    REQUIRE(cluster.SetCentroids(input) == Status::knowhere_inner_error);
 }
 
 TEST_CASE("Search hints survive a DataSet metadata round trip", "[cluster_api]") {

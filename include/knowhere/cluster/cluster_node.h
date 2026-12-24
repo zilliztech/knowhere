@@ -39,14 +39,6 @@ class ClusterNode : public Object {
         return Assign(dataset);
     }
 
-    // Explicit extension: int64 IDS and float squared-L2 DISTANCE to the chosen
-    // centroid. Index-based assignment forwards the index search distance, which
-    // may be approximate, and need not select the exact nearest centroid.
-    virtual expected<DataSetPtr>
-    AssignWithDistance(const DataSet& /*dataset*/, const Config& /*cfg*/) {
-        return expected<DataSetPtr>::Err(Status::not_implemented, "AssignWithDistance not implemented");
-    }
-
     // Counts are indexed by centroid ID, avoiding an O(N) assignment array.
     // Returns an owned typed result; row bounds are soft for indivisible buckets.
     virtual expected<CompactionResult>
@@ -58,14 +50,6 @@ class ClusterNode : public Object {
     // (rows, dim, centroid_vector_list)
     virtual expected<DataSetPtr>
     GetCentroids() const = 0;
-
-    // Inject externally-computed centroids, bypassing Train. After success,
-    // Assign and GetCentroids behave as they do after Train.
-    virtual Status
-    SetCentroids(const DataSet& centroids) {
-        (void)centroids;
-        return Status::not_implemented;
-    }
 
     virtual std::unique_ptr<Config>
     CreateConfig() const = 0;

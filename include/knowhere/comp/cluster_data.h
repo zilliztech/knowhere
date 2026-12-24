@@ -14,10 +14,9 @@
 #include <vector>
 
 namespace knowhere {
-// In input row order. The backend owns all permutations; these IDs need not be dense.
+// Per-row cluster IDs aligned with input row order; IDs need not be dense.
 struct ClusterData {
-    std::vector<int64_t> cluster_ids;
-    std::vector<float> cluster_distances;
+    std::vector<int32_t> cluster_ids;
 };
 inline constexpr const char* kClusterDataField = "cluster_data";
 }  // namespace knowhere
