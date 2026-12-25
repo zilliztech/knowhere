@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <memory>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -339,6 +340,17 @@ struct ResultHandlerCompare : SIMDResultHandler<SL> {
     }
 };
 
+// Keep heap helpers and scratch allocation local to each SIMD level. Otherwise
+// the linker can select AVX512 versions of heap_pop, heap_replace_top or a
+// std::vector constructor for an AVX2 handler.
+template <class C, SIMDLevel SL>
+struct HeapComparator : C {};
+
+template <bool IsMax, SIMDLevel SL>
+using FloatHeapComparator = HeapComparator<
+        std::conditional_t<IsMax, CMax<float, int64_t>, CMin<float, int64_t>>,
+        SL>;
+
 /** Special version for k=1 */
 template <
         class C,
@@ -351,7 +363,7 @@ struct SingleResultHandler : ResultHandlerCompare<C, with_id_map, SL> {
     using RHC::normalizers;
     using typename RHC::simd16uint16;
 
-    std::vector<int16_t> idis;
+    std::unique_ptr<int16_t[]> idis;
     float* dis;
     int64_t* ids;
 
@@ -362,7 +374,7 @@ struct SingleResultHandler : ResultHandlerCompare<C, with_id_map, SL> {
             int64_t* ids_in,
             const IDSelector* sel_in)
             : RHC(nq_in, ntotal_in, sel_in),
-              idis(nq_in),
+              idis(new int16_t[nq_in]),
               dis(dis_in),
               ids(ids_in) {
         for (size_t i = 0; i < nq_in; i++) {
@@ -444,12 +456,13 @@ template <
 struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
     using T = typename C::T;
     using TI = typename C::TI;
+    using HeapC = HeapComparator<C, SL>;
     using RHC = ResultHandlerCompare<C, with_id_map, SL>;
     using RHC::normalizers;
     using typename RHC::simd16uint16;
 
-    std::vector<uint16_t> idis;
-    std::vector<TI> iids;
+    std::unique_ptr<uint16_t[]> idis;
+    std::unique_ptr<TI[]> iids;
     float* dis;
     int64_t* ids;
     size_t k;       // number of results to keep
@@ -464,11 +477,17 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
             const IDSelector* sel_in,
             const float* normalizers_in = nullptr)
             : RHC(nq_in, ntotal_in, sel_in),
-              idis(nq_in * k_in, threshold_idis(dis_in, normalizers_in)),
-              iids(nq_in * k_in, -1),
+              idis(new uint16_t[nq_in * k_in]),
+              iids(new TI[nq_in * k_in]),
               dis(dis_in),
               ids(ids_in),
-              k(k_in) {}
+              k(k_in) {
+        const uint16_t threshold = threshold_idis(dis_in, normalizers_in);
+        for (size_t i = 0; i < nq_in * k; ++i) {
+            idis[i] = threshold;
+            iids[i] = -1;
+        }
+    }
 
     static uint16_t threshold_idis(float* dis_in, const float* normalizers) {
         if (dis_in[0] == std::numeric_limits<float>::max()) {
@@ -494,8 +513,8 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
 
         this->adjust_with_origin(q, d0, d1);
 
-        T* heap_dis = idis.data() + q * k;
-        TI* heap_ids = iids.data() + q * k;
+        T* heap_dis = idis.get() + q * k;
+        TI* heap_ids = iids.get() + q * k;
 
         uint16_t cur_thresh =
                 heap_dis[0] < 65536 ? (uint16_t)(heap_dis[0]) : 0xffff;
@@ -521,7 +540,7 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
                     this->scan_cnt++;
                     T dis_for_j = d32tab[j];
                     if (C::cmp(heap_dis[0], dis_for_j)) {
-                        heap_replace_top<C>(
+                        heap_replace_top<HeapC>(
                                 k,
                                 heap_dis,
                                 heap_ids,
@@ -542,7 +561,7 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
                 T dis_for_j = d32tab[j];
                 if (C::cmp(heap_dis[0], dis_for_j)) {
                     int64_t idx = this->adjust_id(b, j);
-                    heap_replace_top<C>(
+                    heap_replace_top<HeapC>(
                             k,
                             heap_dis,
                             heap_ids,
@@ -558,9 +577,9 @@ struct HeapHandler : ResultHandlerCompare<C, with_id_map, SL> {
 
     void end() override {
         for (size_t q = 0; q < this->nq; q++) {
-            T* heap_dis_in = idis.data() + q * k;
-            TI* heap_ids_in = iids.data() + q * k;
-            heap_reorder<C>(k, heap_dis_in, heap_ids_in);
+            T* heap_dis_in = idis.get() + q * k;
+            TI* heap_ids_in = iids.get() + q * k;
+            heap_reorder<HeapC>(k, heap_dis_in, heap_ids_in);
             float* heap_dis = dis + q * k;
             int64_t* heap_ids = ids + q * k;
 
@@ -684,12 +703,9 @@ struct ReservoirHandler : ResultHandlerCompare<C, with_id_map, SL> {
     }
 
     void end() override {
-        using Cf = typename std::conditional<
-                C::is_max,
-                CMax<float, int64_t>,
-                CMin<float, int64_t>>::type;
+        using Cf = FloatHeapComparator<C::is_max, SL>;
 
-        std::vector<int> perm(reservoirs[0].n);
+        std::unique_ptr<int[]> perm(new int[reservoirs[0].n]);
         for (size_t q = 0; q < reservoirs.size(); q++) {
             ReservoirTopN<C>& res = reservoirs[q];
             size_t n = res.n;
@@ -710,7 +726,7 @@ struct ReservoirHandler : ResultHandlerCompare<C, with_id_map, SL> {
                 perm[i] = i;
             }
             // indirect sort of result arrays
-            std::sort(perm.begin(), perm.begin() + res.i, [&res](int i, int j) {
+            std::sort(perm.get(), perm.get() + res.i, [&res](int i, int j) {
                 return C::cmp(res.vals[j], res.vals[i]);
             });
             for (size_t i = 0; i < res.i; i++) {
