@@ -18,13 +18,15 @@
 
 namespace knowhere {
 
-// One query has one hint containing its candidate cluster IDs. Layout, row
-// ranges and graph seeds belong to the index.
+// Optional per-query candidate cluster IDs and topk / search_budget overrides.
+// Whether and how hints are consumed is decided by the index implementation.
 struct SearchHint {
-    std::vector<int64_t> clusters;
+    std::vector<int32_t> clusters;
+    uint32_t topk = 0;           // 0 = use batch config k
+    uint32_t search_budget = 0;  // 0 = use batch search config
 };
 // Entries align with query rows: nullopt preserves ordinary search, while an
-// explicit SearchHint with empty clusters has no candidates.
+// explicit SearchHint with empty clusters has no cluster candidates.
 using BatchSearchHints = std::vector<std::optional<SearchHint>>;
 
 // The single DataSet payload is std::shared_ptr<const BatchSearchHints>.

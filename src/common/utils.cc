@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 
 #include "faiss/cppcontrib/knowhere/IndexIVFFlat.h"
 #include "faiss/impl/FaissException.h"
@@ -122,11 +123,10 @@ CopyAndNormalizeDataset(const DataSetPtr dataset) {
 
     LOG_KNOWHERE_DEBUG_ << "vector normalize, rows " << rows << ", dim " << dim;
 
-    auto x_normalized = new DataType[rows * dim];
-    std::copy_n(data, rows * dim, x_normalized);
-    auto norms = NormalizeVecs<DataType>(x_normalized, rows, dim);
-    auto normalize_bs = GenDataSet(rows, dim, x_normalized);
-    normalize_bs->SetIsOwner(true);
+    auto x_normalized = std::make_unique_for_overwrite<DataType[]>(rows * dim);
+    std::copy_n(data, rows * dim, x_normalized.get());
+    auto norms = NormalizeVecs<DataType>(x_normalized.get(), rows, dim);
+    auto normalize_bs = GenResultDataSet(rows, dim, std::move(x_normalized));
     return std::make_tuple(normalize_bs, norms);
 }
 

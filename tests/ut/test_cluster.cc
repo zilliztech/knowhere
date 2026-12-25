@@ -11,12 +11,18 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <cmath>
+#include <future>
+#include <limits>
+#include <optional>
 #include <thread>
 #include <unordered_set>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "cluster/kmeans/compaction.h"
 #include "faiss/Clustering.h"
 #include "faiss/IndexFlat.h"
 #include "faiss/SuperKMeans.h"
@@ -343,4 +349,485 @@ TEST_CASE("FaissKmeans concurrent Assign calls are thread-safe and deterministic
         REQUIRE(ok[i] == 1);
         REQUIRE(outputs[i] == baseline);
     }
+}
+
+TEST_CASE("Owned centroid tensors release arrays with their element type", "[cluster_api]") {
+    using namespace knowhere;
+    struct Element {
+        unsigned* destructions;
+        ~Element() {
+            ++*destructions;
+        }
+    };
+    unsigned destructions = 0;
+    const auto make_tensor = [&](size_t count) {
+        auto values = std::make_unique<Element[]>(count);
+        for (size_t i = 0; i < count; ++i) {
+            values[i].destructions = &destructions;
+        }
+        return values;
+    };
+
+    SECTION("replacing a typed tensor releases the old array") {
+        auto result = GenResultDataSet(2, 2, make_tensor(4));
+        result->SetTensor(std::make_unique<char[]>(8));
+        REQUIRE(destructions == 4);
+    }
+    SECTION("retaining the same raw pointer preserves its typed deleter") {
+        auto result = GenResultDataSet(2, 2, make_tensor(4));
+        result->SetTensor(result->GetTensor());
+        REQUIRE(destructions == 0);
+        result.reset();
+        REQUIRE(destructions == 4);
+    }
+    SECTION("restoring ownership after a same-address raw reset keeps the original deleter") {
+        auto result = GenResultDataSet(2, 2, make_tensor(4));
+        const auto* original = result->GetTensor();
+        result->SetIsOwner(false);
+        result->SetTensor(original);
+        REQUIRE(result->GetTensor() == original);
+        REQUIRE(destructions == 0);
+        result->SetIsOwner(true);
+        result.reset();
+        REQUIRE(destructions == 4);
+    }
+    SECTION("owned chunk tables release each typed array with the original chunk count") {
+        auto result = std::make_shared<DataSet>();
+        auto chunks = std::make_unique<Element*[]>(2);
+        chunks[0] = make_tensor(2).release();
+        chunks[1] = make_tensor(3).release();
+        result->SetIsChunk(true);
+        result->SetNumChunk(2);
+        result->SetTensor(std::move(chunks));
+        result->SetNumChunk(1);
+        auto next = std::make_unique<Element*[]>(1);
+        next[0] = make_tensor(4).release();
+        result->SetTensor(std::move(next));
+        REQUIRE(destructions == 5);
+        result->SetTensor(result->GetTensor());
+        result.reset();
+        REQUIRE(destructions == 9);
+    }
+    SECTION("clearing a disowned table forgets the deleter before the address is reused") {
+        auto result = std::make_shared<DataSet>();
+        auto chunks = std::make_unique<char*[]>(2);
+        auto* table = chunks.get();
+        table[0] = new char[1]{'a'};
+        result->SetIsChunk(true);
+        result->SetNumChunk(1);
+        result->SetTensor(std::move(chunks));
+        result->SetIsOwner(false);
+        result->SetTensor(nullptr);
+        REQUIRE(result->GetTensor() == nullptr);
+        // Reuse the exact address with two owned children instead of one.
+        table[1] = new char[1]{'b'};
+        result->SetNumChunk(2);
+        result->SetTensor(table);
+        result->SetIsOwner(true);
+        REQUIRE(static_cast<char* const*>(result->GetTensor())[1][0] == 'b');
+    }
+    SECTION("new chunk metadata does not change destruction of the previous dense array") {
+        auto dense = std::make_unique<float[]>(2);
+        dense[0] = dense[1] = 1.0f;
+        auto result = GenResultDataSet(1, 2, std::move(dense));
+        auto chunks = std::make_unique<char*[]>(1);
+        chunks[0] = new char[2]{'a', 'b'};
+        result->SetIsChunk(true);
+        result->SetNumChunk(1);
+        result->SetTensor(std::move(chunks));
+        REQUIRE(static_cast<char* const*>(result->GetTensor())[0][1] == 'b');
+    }
+    SECTION("replacing a legacy chunk table preserves its previous buffers") {
+        auto first = std::make_unique<char*[]>(1);
+        first[0] = new char[1]{'a'};
+        auto* previous = first.get();
+        auto result = GenResultDataSet(1, 1, std::move(first));
+        result->SetIsChunk(true);
+        result->SetNumChunk(1);
+        auto next = std::make_unique<char*[]>(2);
+        next[0] = new char[1]{'b'};
+        next[1] = new char[1]{'c'};
+        result->SetNumChunk(2);
+        result->SetTensor(std::move(next));
+        REQUIRE(static_cast<char* const*>(result->GetTensor())[1][0] == 'c');
+        REQUIRE(previous[0][0] == 'a');
+        delete[] previous[0];
+        delete[] previous;
+    }
+    SECTION("disabling ownership transfers the live array to the caller") {
+        auto values = make_tensor(3);
+        auto* external = values.get();
+        auto result = GenResultDataSet(1, 3, std::move(values));
+        result->SetIsOwner(false);
+        result->SetTensor(nullptr);
+        result.reset();
+        REQUIRE(destructions == 0);
+        delete[] external;
+        REQUIRE(destructions == 3);
+    }
+    SECTION("generic Set with the same address or std::any pointer transfers ownership without double free") {
+        auto raw = std::make_unique<size_t[]>(2);
+        raw[0] = 7;
+        raw[1] = 9;
+        auto result = GenResultDataSet(1, 2, std::move(raw));
+        result->Set(meta::TENSOR, static_cast<const size_t*>(result->GetTensor()));
+        REQUIRE(result->Get<const size_t*>(meta::TENSOR)[1] == 9);
+        result.reset();
+
+        auto raw_any = std::make_unique<size_t[]>(2);
+        raw_any[0] = 11;
+        raw_any[1] = 13;
+        auto any_result = GenResultDataSet(1, 2, std::move(raw_any));
+        std::any wrapped = static_cast<const size_t*>(any_result->GetTensor());
+        any_result->Set(meta::TENSOR, std::move(wrapped));
+        REQUIRE(any_result->Get<const size_t*>(meta::TENSOR)[1] == 13);
+        any_result.reset();
+
+        auto transferable = DataSet::AllocateTensor(2 * sizeof(float));
+        auto* raw_transferable = transferable.get();
+        auto ds_transfer = GenDataSet(1, 2, std::move(transferable));
+        ds_transfer->SetTensor(ds_transfer->GetTensor());
+        REQUIRE(ds_transfer->GetTensor() == raw_transferable);
+        REQUIRE(ds_transfer->TakeBuildTensor().get() == raw_transferable);
+    }
+    SECTION("unique_ptr SetTensor installs its own deleter after disowned replacement") {
+        int other_destructions = 0;
+        struct OtherElement {
+            int* count = nullptr;
+            ~OtherElement() {
+                if (count) {
+                    ++(*count);
+                }
+            }
+        };
+        auto first = make_tensor(2);
+        auto* external = first.get();
+        auto result = GenResultDataSet(1, 2, std::move(first));
+        result->SetIsOwner(false);
+        delete[] external;
+        REQUIRE(destructions == 2);
+        auto next = std::make_unique<OtherElement[]>(2);
+        next[0].count = &other_destructions;
+        next[1].count = &other_destructions;
+        result->SetTensor(std::move(next));
+        result->SetIsOwner(true);
+        result.reset();
+        REQUIRE(destructions == 2);
+        REQUIRE(other_destructions == 2);
+    }
+}
+
+namespace {
+using namespace knowhere;
+
+template <typename DataType>
+void
+RunFaissKmeansExtensionSuite(const std::string& metric_name) {
+    constexpr int64_t dim = 8;
+    constexpr int64_t k = 4;
+    constexpr int64_t rows = 64;
+
+    std::vector<DataType> train_buf(rows * dim);
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t cluster_idx = r % k;
+        for (int64_t d = 0; d < dim; ++d) {
+            float val = (d == cluster_idx) ? (10.0f + static_cast<float>(cluster_idx))
+                                           : 0.1f * static_cast<float>((r + d) % 5 + 1);
+            train_buf[r * dim + d] = DataType(val);
+        }
+    }
+
+    auto cluster_res = ClusterFactory::Instance().Create<DataType>(ClusterEnum::CLUSTER_KMEANS);
+    REQUIRE(cluster_res.has_value());
+    auto cluster = std::move(cluster_res.value());
+
+    Json train_cfg = {
+        {"num_clusters", k},
+        {"num_iter", 8},
+        {"random_state", 42},
+        {"metric_type", metric_name},
+    };
+    auto train_ds = knowhere::GenDataSet(rows, dim, train_buf.data());
+    auto trained = cluster.Train(*train_ds, train_cfg);
+    REQUIRE(trained.has_value());
+    const auto* train_ids = static_cast<const uint32_t*>(trained.value()->GetTensor());
+
+    auto centroids_res = cluster.GetCentroids();
+    REQUIRE(centroids_res.has_value());
+    const auto& centroids = centroids_res.value();
+    REQUIRE(centroids->GetRows() == k);
+    REQUIRE(centroids->GetDim() == dim);
+
+    // Omitted metric_type in Assign(ds) and Assign(ds, {}) must inherit trained metric (L2/IP/COSINE).
+    for (bool with_empty_json : {false, true}) {
+        auto assigned_res = with_empty_json ? cluster.Assign(*train_ds, Json::object()) : cluster.Assign(*train_ds);
+        INFO(assigned_res.what());
+        REQUIRE(assigned_res.has_value());
+        const auto* assign_ids = static_cast<const uint32_t*>(assigned_res.value()->GetTensor());
+        for (int64_t r = 0; r < rows; ++r) {
+            REQUIRE(assign_ids[r] == train_ids[r]);
+        }
+    }
+
+    const std::string wrong_metric =
+        (metric_name == metric::L2) ? std::string(metric::COSINE) : std::string(metric::L2);
+    REQUIRE(cluster.Assign(*train_ds, {{"metric_type", wrong_metric}}).error() == Status::invalid_args);
+
+    std::vector<uint64_t> counts = {0, 18, 8, 30};
+    const uint64_t expected_total = 56;
+    Json plan_cfg = {
+        {"compaction_max_rows", 28},
+        {"compaction_min_rows_ratio", 0.5f},
+    };
+    auto wrong_cfg = plan_cfg;
+    wrong_cfg["metric_type"] = wrong_metric;
+    REQUIRE(cluster.BuildCompactionPlan(counts, wrong_cfg).error() == Status::invalid_args);
+    wrong_cfg["metric_type"] = "invalid";
+    REQUIRE(cluster.BuildCompactionPlan(counts, wrong_cfg).error() == Status::invalid_metric_type);
+    REQUIRE(cluster.BuildCompactionPlan({1, 2}, plan_cfg).error() == Status::invalid_args);
+    REQUIRE(cluster.BuildCompactionPlan({std::numeric_limits<uint64_t>::max(), 1, 0, 0}, plan_cfg).error() ==
+            Status::arithmetic_overflow);
+    auto full = cluster.BuildCompactionPlan({std::numeric_limits<uint64_t>::max() - 1, 1, 0, 0}, plan_cfg);
+    REQUIRE(full.has_value());
+    REQUIRE(full.value().row_count == std::numeric_limits<uint64_t>::max());
+    auto plan_res = cluster.BuildCompactionPlan(counts, plan_cfg);
+    REQUIRE(plan_res.has_value());
+    REQUIRE(plan_res.value().row_count == expected_total);
+    REQUIRE(plan_res.value().centroid_count == k);
+    std::unordered_set<uint32_t> seen;
+    uint64_t grouped_rows = 0;
+    bool saw_oversized_singleton = false;
+    bool saw_merged_pack = false;
+    for (size_t gi = 0; gi < plan_res.value().centroid_groups.size(); ++gi) {
+        const auto& grp = plan_res.value().centroid_groups[gi];
+        REQUIRE(grp.centroid_group_id == gi);
+        REQUIRE_FALSE(grp.centroids.empty());
+        if (grp.centroids == std::vector<uint32_t>{3}) {
+            saw_oversized_singleton = true;
+            REQUIRE(grp.rows == 30);
+        }
+        if (grp.centroids == std::vector<uint32_t>{1, 2}) {
+            saw_merged_pack = true;
+            REQUIRE(grp.rows == 26);
+        }
+        uint64_t grp_sum = 0;
+        for (uint32_t cid : grp.centroids) {
+            REQUIRE(cid != 0);
+            REQUIRE(counts[cid] > 0);
+            REQUIRE(seen.insert(cid).second);
+            grp_sum += counts[cid];
+        }
+        REQUIRE(grp.rows == grp_sum);
+        grouped_rows += grp.rows;
+    }
+    REQUIRE(grouped_rows == expected_total);
+    REQUIRE(saw_oversized_singleton);
+    REQUIRE(saw_merged_pack);
+}
+}  // namespace
+
+TEST_CASE("FaissKmeans supports typed global clustering extensions", "[cluster][cluster_api]") {
+    const std::string metric_name =
+        GENERATE(std::string(metric::L2), std::string(metric::COSINE), std::string(metric::IP));
+    CAPTURE(metric_name);
+    RunFaissKmeansExtensionSuite<fp32>(metric_name);
+    RunFaissKmeansExtensionSuite<fp16>(metric_name);
+    RunFaissKmeansExtensionSuite<bf16>(metric_name);
+}
+
+TEST_CASE(
+    "FaissKmeans rejects chunk/sparse/nonfinite inputs, falls back past 256-NN window, and serializes concurrent Train",
+    "[cluster][cluster_api]") {
+    using namespace knowhere;
+    auto cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+
+    // 1. Chunk, sparse, and NaN rejections.
+    std::vector<float> buf(16 * 4, 1.0f);
+    auto chunk_ds = GenDataSet(16, 4, buf.data());
+    chunk_ds->SetIsChunk(true);
+    REQUIRE(cluster.Train(*chunk_ds, {{"num_clusters", 2}}).error() == Status::invalid_args);
+
+    auto sparse_ds = GenDataSet(16, 4, buf.data());
+    sparse_ds->SetIsSparse(true);
+    REQUIRE(cluster.Train(*sparse_ds, {{"num_clusters", 2}}).error() == Status::invalid_args);
+
+    buf[3] = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(cluster.Train(*GenDataSet(16, 4, buf.data()), {{"num_clusters", 2}}).error() ==
+            Status::arithmetic_overflow);
+
+    // 2. >256 centroids BuildCompactionPlan fallback past oversized 256-NN window neighbors.
+    constexpr int64_t kMany = 260;
+    std::vector<float> distinct_rows(kMany * 2);
+    for (int64_t i = 0; i < kMany; ++i) {
+        distinct_rows[i * 2] = static_cast<float>(i * 10);
+        distinct_rows[i * 2 + 1] = 0.0f;
+    }
+    auto many_ds = GenDataSet(kMany, 2, distinct_rows.data());
+    REQUIRE(cluster
+                .Train(*many_ds,
+                       {{"num_clusters", kMany}, {"max_iter", 1}, {"random_state", 7}, {"metric_type", metric::L2}})
+                .has_value());
+    REQUIRE(cluster.Assign(*chunk_ds).error() == Status::invalid_args);
+    REQUIRE(cluster.Assign(*sparse_ds).error() == Status::invalid_args);
+
+    auto centroids_ds = cluster.GetCentroids().value();
+    const auto* centers = static_cast<const float*>(centroids_ds->GetTensor());
+    // Find the leftmost and rightmost trained centroids along x so they are >256 ranks apart.
+    size_t min_c = 0, max_c = 0;
+    for (size_t c = 1; c < static_cast<size_t>(kMany); ++c) {
+        if (centers[c * 2] < centers[min_c * 2]) {
+            min_c = c;
+        }
+        if (centers[c * 2] > centers[max_c * 2]) {
+            max_c = c;
+        }
+    }
+    // Every middle centroid has 90 rows (unmergeable with 60 when max_rows=100), while min_c (60)
+    // and max_c (30) are outside each other's 256-NN window and must still pack into 90 <= 100!
+    std::vector<uint64_t> window_counts(kMany, 90);
+    window_counts[min_c] = 60;
+    window_counts[max_c] = 30;
+    auto window_plan =
+        cluster.BuildCompactionPlan(window_counts, {{"compaction_max_rows", 100}, {"compaction_min_rows_ratio", 0.0f}});
+    REQUIRE(window_plan.has_value());
+    REQUIRE(window_plan.value().centroid_groups.size() == static_cast<size_t>(kMany - 1));
+
+    // 3. Concurrent streaming Train() calls + concurrent Assign() readers must not race or lose state.
+    auto stream_cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+    std::vector<float> s0(32 * 4, 0.0f);
+    std::vector<float> s1(32 * 4, 10.0f);
+    auto ds0 = GenDataSet(32, 4, s0.data());
+    auto ds1 = GenDataSet(32, 4, s1.data());
+    Json stream_cfg = {{"num_clusters", 1}, {"num_iter", 2}, {"num_build_thread", 0}, {"metric_type", metric::L2}};
+    auto invalid_threads = stream_cfg;
+    invalid_threads["num_build_thread"] = -4294967296LL;
+    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
+    invalid_threads["num_build_thread"] = uint64_t{1} << 63;
+    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
+    invalid_threads["num_build_thread"] = -1;
+    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::out_of_range_in_json);
+    REQUIRE(stream_cluster.Train(*ds0, stream_cfg).has_value());
+
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    auto train = [&](const DataSetPtr& batch) {
+        ready.wait();
+        return stream_cluster.Train(*batch, stream_cfg).has_value();
+    };
+    auto first = std::async(std::launch::async, train, ds0);
+    auto second = std::async(std::launch::async, train, ds1);
+    auto reader = std::async(std::launch::async, [&] {
+        ready.wait();
+        for (int i = 0; i < 10; ++i) {
+            auto ids = stream_cluster.Assign(*ds0);
+            auto centers = stream_cluster.GetCentroids();
+            auto plan = stream_cluster.BuildCompactionPlan({32}, {{"compaction_max_rows", 64}});
+            if (!ids.has_value() || !centers.has_value() || !plan.has_value() || centers.value()->GetRows() != 1 ||
+                centers.value()->GetDim() != 4 || plan.value().centroid_groups.size() != 1 ||
+                plan.value().centroid_groups.front().rows != 32) {
+                return false;
+            }
+            const auto* center = static_cast<const float*>(centers.value()->GetTensor());
+            if (!std::all_of(center, center + 4, [&](float v) { return v == center[0]; }) ||
+                !(center[0] >= 0.0f && center[0] <= 5.0f)) {
+                return false;
+            }
+        }
+        return true;
+    });
+    start.set_value();
+    REQUIRE(first.get());
+    REQUIRE(second.get());
+    REQUIRE(reader.get());
+    auto merged_c = stream_cluster.GetCentroids();
+    REQUIRE(merged_c.has_value());
+    const float c0 = static_cast<const float*>(merged_c.value()->GetTensor())[0];
+    // Three equal-sized batches (0, 0, 10) must average to 10/3 rather than losing one writer's update.
+    REQUIRE(c0 == Catch::Approx(10.0f / 3.0f).margin(1e-3f));
+
+    // Streaming metric mismatch without random_state is rejected, whereas explicit random_state or COSINE
+    // starts a fresh one-shot Train cleanly even with new k/dim.
+    REQUIRE(stream_cluster.Train(*ds0, {{"num_clusters", 1}, {"num_iter", 2}, {"metric_type", metric::IP}}).error() ==
+            Status::invalid_param_in_json);
+    REQUIRE(stream_cluster
+                .Train(*ds0, {{"num_clusters", 2}, {"num_iter", 2}, {"random_state", 11}, {"metric_type", metric::IP}})
+                .has_value());
+    REQUIRE(stream_cluster.Train(*ds0, {{"num_clusters", 3}, {"num_iter", 2}, {"metric_type", metric::COSINE}})
+                .has_value());
+}
+
+TEST_CASE("FaissKmeans uses L2 for assignment and compaction after centroid export", "[cluster][cluster_api]") {
+    using namespace knowhere;
+    const std::string metric_name =
+        GENERATE(std::string(metric::L2), std::string(metric::COSINE), std::string(metric::IP));
+    CAPTURE(metric_name);
+    // The first row is closest to the second in L2, but to the third by cosine or IP.
+    const std::vector<float> rows = {1.f, 0.f, 2.f, 2.f, 10.f, 1.f};
+    const std::vector<float> query = {1.5f, 0.25f};
+    auto cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+    auto trained = cluster.Train(*GenDataSet(3, 2, rows.data()),
+                                 {{"num_clusters", 3}, {"random_state", 7}, {"metric_type", metric_name}});
+    REQUIRE(trained.has_value());
+    const auto* ids = static_cast<const uint32_t*>(trained.value()->GetTensor());
+    REQUIRE(std::unordered_set<uint32_t>(ids, ids + 3).size() == 3);
+    auto exported = cluster.GetCentroids().value();
+    const auto* values = static_cast<const float*>(exported->GetTensor());
+    const double norm = metric_name == metric::COSINE ? std::sqrt(101.0) : 1.0;
+    REQUIRE(values[2 * ids[2]] == Catch::Approx(10.0 / norm));
+    REQUIRE(values[2 * ids[2] + 1] == Catch::Approx(1.0 / norm));
+
+    auto assigned = cluster.Assign(*GenDataSet(1, 2, query.data()));
+    REQUIRE(assigned.has_value());
+    REQUIRE(static_cast<const uint32_t*>(assigned.value()->GetTensor())[0] == ids[0]);
+    std::vector<uint64_t> counts(3, 4);
+    counts[ids[0]] = 6;
+    auto plan = cluster.BuildCompactionPlan(counts, {{"compaction_max_rows", 10}, {"compaction_min_rows_ratio", 0.0f}});
+    REQUIRE(plan.has_value());
+    REQUIRE(plan.value().centroid_groups.size() == 2);
+    for (const auto& group : plan.value().centroid_groups) {
+        if (group.rows == 4) {
+            REQUIRE(group.centroids == std::vector<uint32_t>{ids[2]});
+        } else {
+            REQUIRE(group.rows == 10);
+            REQUIRE(std::find(group.centroids.begin(), group.centroids.end(), ids[2]) == group.centroids.end());
+        }
+    }
+}
+
+TEST_CASE("FaissKmeans normalizes the unscaled mean on COSINE export", "[cluster][cluster_api]") {
+    using namespace knowhere;
+    auto cluster = ClusterFactory::Instance().Create<fp16>(ClusterEnum::CLUSTER_KMEANS).value();
+    Json cfg = {{"num_clusters", 1}, {"random_state", 3}, {"metric_type", metric::COSINE}};
+    const std::vector<fp16> rows = {fp16(6.f), fp16(0.f), fp16(0.f), fp16(8.f)};
+    REQUIRE(cluster.Train(*GenDataSet(2, 2, rows.data()), cfg).has_value());
+    auto exported = cluster.GetCentroids().value();
+    const auto* values = static_cast<const fp16*>(exported->GetTensor());
+    REQUIRE(float(values[0]) == Catch::Approx(0.6).margin(0.001));
+    REQUIRE(float(values[1]) == Catch::Approx(0.8).margin(0.001));
+
+    const std::vector<fp16> cancelling = {fp16(1.f), fp16(0.f), fp16(-1.f), fp16(0.f)};
+    REQUIRE(cluster.Train(*GenDataSet(2, 2, cancelling.data()), cfg).has_value());
+    auto zero = cluster.GetCentroids().value();
+    const auto* fallback = static_cast<const fp16*>(zero->GetTensor());
+    REQUIRE(float(fallback[0]) == 1.f);
+    REQUIRE(float(fallback[1]) == 0.f);
+}
+
+TEST_CASE("Compaction absorbs a tail into the nearest group with capacity", "[cluster][cluster_api]") {
+    using knowhere::kmeans_detail::GroupBin;
+    // The closest group (anchor 1) is full. Anchor 3 is nearer than 8.
+    std::vector<GroupBin> bins = {{6, 8, {8}}, {9, 1, {1}}, {7, 3, {3}}, {3, 0, {0}}};
+    auto distance = [](uint32_t lhs, uint32_t rhs) { return std::abs(double(lhs) - double(rhs)); };
+    knowhere::kmeans_detail::AbsorbUnderfilledBins(bins, 5, 10, distance);
+    REQUIRE(bins.size() == 3);
+    REQUIRE(bins[0].rows == 6);
+    REQUIRE(bins[1].rows == 9);
+    REQUIRE(bins[2].rows == 10);
+    REQUIRE(bins[2].members == std::vector<uint32_t>{3, 0});
+
+    bins = {{8, 1, {1}}, {3, 2, {2}}};
+    knowhere::kmeans_detail::AbsorbUnderfilledBins(bins, 5, 10, distance);
+    REQUIRE(bins.size() == 2);
+    REQUIRE(bins[1].members == std::vector<uint32_t>{2});
+    REQUIRE(bins[1].rows == 3);
 }
