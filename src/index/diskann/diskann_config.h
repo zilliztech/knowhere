@@ -12,22 +12,58 @@
 #ifndef DISKANN_CONFIG_H
 #define DISKANN_CONFIG_H
 
+#include <limits>
+
 #include "diskann_ssd_config.h"
 #include "navigation_config.h"
 
 namespace knowhere {
 class DiskANNConfig : public DiskANNSSDConfig {
  public:
+    CFG_INT search_list;
     CFG_STRING quant_type;
     std::unique_ptr<NavigationConfig> navigation;
 
     KNOWHERE_DECLARE_CONFIG(DiskANNConfig) {
+        KNOWHERE_CONFIG_DECLARE_FIELD(search_list)
+            .description("alias of search_list_size for search.")
+            .allow_empty_without_default()
+            .set_range(1, std::numeric_limits<CFG_INT::value_type>::max())
+            .for_search()
+            .for_range_search()
+            .for_iterator();
+        KNOWHERE_CONFIG_DECLARE_FIELD(beamwidth)
+            .description("the maximum number of IO requests each query will issue per iteration of search code.")
+            .allow_empty_without_default()
+            .set_range(1, 128)
+            .for_deserialize()
+            .for_search()
+            .for_range_search()
+            .for_iterator();
+        beamwidth.reset();
         KNOWHERE_CONFIG_DECLARE_FIELD(quant_type)
             .description("navigation codec: build defaults to PQ; load reads the stored type, optionally constrained")
             .allow_empty_without_default()
             .for_train()
             .for_deserialize()
             .for_static();
+    }
+
+    Status
+    CheckAndAdjust(PARAM_TYPE param_type, std::string* err_msg) override {
+        switch (param_type) {
+            case PARAM_TYPE::SEARCH:
+            case PARAM_TYPE::RANGE_SEARCH:
+            case PARAM_TYPE::ITERATOR: {
+                if (search_list.has_value()) {
+                    search_list_size = search_list;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        return DiskANNSSDConfig::CheckAndAdjust(param_type, err_msg);
     }
 
     Status

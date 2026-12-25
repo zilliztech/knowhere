@@ -49,7 +49,11 @@ class DiskANNIndexNode : public IndexNode {
  public:
     using DistType = float;
     DiskANNIndexNode(const int32_t& version, const Object& object)
-        : IndexNode(version), is_prepared_(false), dim_(-1), count_(-1) {
+        : IndexNode(version),
+          is_prepared_(false),
+          dim_(-1),
+          count_(-1),
+          default_beamwidth_(diskann::defaults::DEFAULT_DISKANN_BEAMWIDTH) {
         assert(typeid(object) == typeid(Pack<std::shared_ptr<milvus::FileManager>>));
         auto diskann_index_pack = dynamic_cast<const Pack<std::shared_ptr<milvus::FileManager>>*>(&object);
         assert(diskann_index_pack != nullptr);
@@ -311,6 +315,7 @@ class DiskANNIndexNode : public IndexNode {
     std::unique_ptr<diskann::SSDGraphIndex<DataType>> ssd_graph_index_;
     std::atomic_int64_t dim_;
     std::atomic_int64_t count_;
+    std::atomic<uint64_t> default_beamwidth_;
     std::shared_ptr<ThreadPool> search_pool_;
 };
 
@@ -845,6 +850,8 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
         }
     }
 
+    default_beamwidth_.store(
+        static_cast<uint64_t>(prep_conf.beamwidth.value_or(diskann::defaults::DEFAULT_DISKANN_BEAMWIDTH)));
     is_prepared_.store(true);
     LOG_KNOWHERE_INFO_ << "End of diskann loading.";
     return Status::success;
@@ -940,7 +947,8 @@ DiskANNIndexNode<DataType>::AnnIterator(const DataSetPtr dataset, std::unique_pt
 
     constexpr uint64_t k_lsearch_iterator = 32;
     auto lsearch = static_cast<uint64_t>(search_conf.search_list_size.value_or(k_lsearch_iterator));
-    auto beamwidth = static_cast<uint64_t>(search_conf.beamwidth.value());
+    auto beamwidth = search_conf.beamwidth.has_value() ? static_cast<uint64_t>(search_conf.beamwidth.value())
+                                                       : default_beamwidth_.load();
     auto filter_ratio = static_cast<float>(search_conf.filter_threshold.value());
 
     auto nq = dataset->GetRows();
@@ -984,7 +992,8 @@ DiskANNIndexNode<DataType>::Search(const DataSetPtr dataset, std::unique_ptr<Con
     }
     auto k = static_cast<uint64_t>(search_conf.k.value());
     auto lsearch = static_cast<uint64_t>(search_conf.search_list_size.value());
-    auto beamwidth = static_cast<uint64_t>(search_conf.beamwidth.value());
+    auto beamwidth = search_conf.beamwidth.has_value() ? static_cast<uint64_t>(search_conf.beamwidth.value())
+                                                       : default_beamwidth_.load();
     auto filter_ratio = static_cast<float>(search_conf.filter_threshold.value());
     auto nq = dataset->GetRows();
     auto dim = dataset->GetDim();
@@ -996,8 +1005,8 @@ DiskANNIndexNode<DataType>::Search(const DataSetPtr dataset, std::unique_ptr<Con
             return expected<DataSetPtr>::Err(Status::invalid_args, "nq must be 1");
         }
         feder_result = std::make_unique<feder::diskann::FederResult>();
-        feder_result->visit_info_.SetQueryConfig(search_conf.k.value(), search_conf.beamwidth.value(),
-                                                 search_conf.search_list_size.value(), search_conf.beamwidth.value());
+        feder_result->visit_info_.SetQueryConfig(search_conf.k.value(), search_conf.search_list_size.value(),
+                                                 static_cast<int32_t>(beamwidth), static_cast<int32_t>(beamwidth));
     }
 
     const auto navigation_setup = search_conf.navigation->QuerySetup();
