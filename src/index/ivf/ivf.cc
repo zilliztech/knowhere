@@ -578,11 +578,15 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
     auto data = dataset->GetTensor();
 
     // All numeric IVF variants share the same coarse-training selection.
-    // SuperKMeans requires d >= 2 * d_prime_min (default 32); retain Clustering
-    // below that hard limit, without imposing a minimum nlist. Binary IVF has
-    // a separate training path and does not consume this option.
-    const bool use_super_kmeans = !std::is_same_v<DataType, bin1> && base_cfg.use_super_kmeans.value() &&
-                                  dim >= 2 * faiss::SuperKMeansParameters{}.d_prime_min;
+    // Gate SuperKMeans on both Faiss's hard minimum dimension (2 * d_prime_min)
+    // and its applicability regime (dim >= 128, nlist >= 1024 for L2, nlist >= 4096
+    // for spherical IP/COSINE); otherwise fall back to BLAS-backed faiss::Clustering.
+    // Binary IVF has a separate training path and does not consume this option.
+    const bool allow_super_kmeans = !std::is_same_v<DataType, bin1> && base_cfg.use_super_kmeans.value() &&
+                                    dim >= 2 * faiss::SuperKMeansParameters{}.d_prime_min;
+    const auto resolve_super_kmeans = [&](size_t effective_nlist, bool spherical) {
+        return ShouldUseSuperKMeans(allow_super_kmeans, dim, effective_nlist, spherical);
+    };
 
     // faiss scann needs at least 16 rows since nbits=4
     constexpr int64_t SCANN_MIN_ROWS = 16;
@@ -609,7 +613,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         }
         // apply clustering config
         ApplyClusteringConfig(index->cp);
-        index->cp.use_super_kmeans = use_super_kmeans;
+        index->cp.use_super_kmeans = resolve_super_kmeans(nlist, index->cp.spherical);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -632,7 +636,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         }
         // apply clustering config
         ApplyClusteringConfig(index->cp);
-        index->cp.use_super_kmeans = use_super_kmeans;
+        index->cp.use_super_kmeans = resolve_super_kmeans(nlist, index->cp.spherical);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -664,7 +668,8 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
 
         // apply clustering config
         ApplyClusteringConfig(index->get_base_ivf_index()->cp);
-        index->get_base_ivf_index()->cp.use_super_kmeans = use_super_kmeans;
+        index->get_base_ivf_index()->cp.use_super_kmeans =
+            resolve_super_kmeans(nlist, index->get_base_ivf_index()->cp.spherical);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -691,7 +696,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         }
         // apply clustering config
         ApplyClusteringConfig(base_index->cp);
-        base_index->cp.use_super_kmeans = use_super_kmeans;
+        base_index->cp.use_super_kmeans = resolve_super_kmeans(nlist, base_index->cp.spherical);
         // create scann index, which does not base_index by default,
         //    but owns the refine index by default omg
         if (scann_cfg.with_raw_data.value()) {
@@ -727,7 +732,8 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
 
         // apply clustering config
         ApplyClusteringConfig(index->get_base_ivf_index()->cp);
-        index->get_base_ivf_index()->cp.use_super_kmeans = use_super_kmeans;
+        index->get_base_ivf_index()->cp.use_super_kmeans =
+            resolve_super_kmeans(nlist, index->get_base_ivf_index()->cp.spherical);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -775,7 +781,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         }
         // apply clustering config
         ApplyClusteringConfig(index->cp);
-        index->cp.use_super_kmeans = use_super_kmeans;
+        index->cp.use_super_kmeans = resolve_super_kmeans(nlist, index->cp.spherical);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -798,7 +804,8 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         index = std::move(result.value());
         // apply clustering config
         ApplyClusteringConfig(index->get_ivfrabitq_index()->cp);
-        index->get_ivfrabitq_index()->cp.use_super_kmeans = use_super_kmeans;
+        index->get_ivfrabitq_index()->cp.use_super_kmeans =
+            resolve_super_kmeans(nlist, index->get_ivfrabitq_index()->cp.spherical);
         // train
         index->train(rows, static_cast<const float*>(data));
     }
@@ -815,7 +822,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         auto* fs_idx = index->get_fastscan_index();
         if (fs_idx) {
             ApplyClusteringConfig(fs_idx->cp);
-            fs_idx->cp.use_super_kmeans = use_super_kmeans;
+            fs_idx->cp.use_super_kmeans = resolve_super_kmeans(nlist, fs_idx->cp.spherical);
         }
         index->train(rows, static_cast<const float*>(data));
     }

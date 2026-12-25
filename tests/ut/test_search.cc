@@ -35,6 +35,7 @@
 #include "faiss/cppcontrib/knowhere/utils/binary_distances.h"
 #include "faiss/invlists/InvertedLists.h"
 #include "hnswlib/hnswalg.h"
+#include "index/ivf/ivf_config.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
@@ -586,9 +587,37 @@ TEST_CASE("Test Mem Index With Float Vector", "[float metrics]") {
     }
 }
 
+TEST_CASE("Test IVF SuperKMeans threshold selection", "[float metrics][superkmeans]") {
+    // Explicit opt-out always disables SuperKMeans.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(false, 768, 4096, false));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(false, 768, 4096, true));
+
+    // Dimensions below kSuperKMeansMinDim fall back to Clustering regardless of nlist.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 16, 4096, false));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 32, 4096, false));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, knowhere::kSuperKMeansMinDim - 1, 4096, false));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, knowhere::kSuperKMeansMinDim - 1, 4096, true));
+
+    // L2 requires nlist >= kSuperKMeansMinNlistL2 (1024).
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 128, false));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, knowhere::kSuperKMeansMinNlistL2 - 1, false));
+    REQUIRE(
+        knowhere::ShouldUseSuperKMeans(true, knowhere::kSuperKMeansMinDim, knowhere::kSuperKMeansMinNlistL2, false));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 768, knowhere::kSuperKMeansMinNlistL2, false));
+
+    // Spherical (IP / COSINE) requires nlist >= kSuperKMeansMinNlistSpherical (4096).
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 128, true));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 1024, true));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, knowhere::kSuperKMeansMinNlistSpherical - 1, true));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, knowhere::kSuperKMeansMinDim, knowhere::kSuperKMeansMinNlistSpherical,
+                                           true));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 768, knowhere::kSuperKMeansMinNlistSpherical, true));
+}
+
 TEST_CASE("Test IVF SuperKMeans opt-out and low-dimensional fallback", "[float metrics][superkmeans]") {
     const auto name =
-        GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, knowhere::IndexEnum::INDEX_FAISS_SCANN);
+        GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                 knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, knowhere::IndexEnum::INDEX_FAISS_SCANN);
     const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
     constexpr int64_t nb = 256, nq = 4, topk = 5;
     int64_t dim = 32;
