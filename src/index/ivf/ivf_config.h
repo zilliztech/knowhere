@@ -13,6 +13,8 @@
 #define IVF_CONFIG_H
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
@@ -22,6 +24,23 @@
 #include "simd/hook.h"
 
 namespace knowhere {
+// Thresholds matching faiss::SuperKMeans's applicability contract (faiss/SuperKMeans.h):
+// below these regimes, random rotation + per-block ADSampling pruning cannot beat BLAS
+// Clustering, and for spherical (IP/COSINE) embeddings at small nlist high-dimensional
+// distance concentration breaks the chi-squared pruning assumption.
+inline constexpr int64_t kSuperKMeansMinDim = 128;
+inline constexpr size_t kSuperKMeansMinNlistL2 = 1024;
+inline constexpr size_t kSuperKMeansMinNlistSpherical = 4096;
+
+inline bool
+ShouldUseSuperKMeans(bool enabled, int64_t dim, size_t nlist, bool spherical) {
+    if (!enabled || dim < kSuperKMeansMinDim) {
+        return false;
+    }
+    const size_t min_nlist = spherical ? kSuperKMeansMinNlistSpherical : kSuperKMeansMinNlistL2;
+    return nlist >= min_nlist;
+}
+
 class IvfConfig : public BaseConfig {
  public:
     CFG_INT nlist;
@@ -50,8 +69,8 @@ class IvfConfig : public BaseConfig {
         KNOWHERE_CONFIG_DECLARE_FIELD(use_super_kmeans)
             .set_default(true)
             .description(
-                "use SuperKMeans for coarse quantizer training; fall back to Clustering below its minimum "
-                "dimension (32 by default)")
+                "use SuperKMeans for coarse quantizer training when dim >= 128 and nlist meets its regime "
+                "(>= 1024 for L2, >= 4096 for IP/COSINE); otherwise fall back to Clustering")
             .for_train();
         KNOWHERE_CONFIG_DECLARE_FIELD(ensure_topk_full)
             .set_default(true)
