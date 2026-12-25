@@ -35,7 +35,7 @@ class FairRWLock {
     UnLockRead() {
         std::unique_lock<std::mutex> lk(mtx_);
         if (--readers_ == 0 && !write_requests_.empty()) {
-            write_cv_.notify_one();
+            write_cv_.notify_all();
         }
     }
 
@@ -55,7 +55,7 @@ class FairRWLock {
         writer_ = false;
         write_requests_.pop();
         if (!write_requests_.empty()) {
-            write_cv_.notify_one();
+            write_cv_.notify_all();
         } else {
             read_cv_.notify_all();
         }

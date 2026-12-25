@@ -21,11 +21,15 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "faiss/cppcontrib/knowhere/impl/ResultHandler.h"
 #include "faiss/cppcontrib/knowhere/utils/distances_if.h"
 #include "faiss/impl/AuxIndexStructures.h"
 #include "faiss/utils/Heap.h"
+#include "faiss/utils/distances.h"
 #include "index/data_view_dense_index/refine_computer.h"
 #include "knowhere/binaryset.h"
 #include "knowhere/bitsetview_idselector.h"
@@ -40,6 +44,28 @@ namespace knowhere {
 using CMAX = faiss::CMax<float, idx_t>;
 using CMIN = faiss::CMin<float, idx_t>;
 struct RangeSearchResult;
+
+namespace detail {
+template <typename DataType>
+inline bool
+IsZeroNormVector(const DataType* x, int32_t d) {
+    if (x == nullptr || d <= 0) {
+        return false;
+    }
+    const float v0 = static_cast<float>(x[0]);
+    if (v0 * v0 > 0.0f) {
+        return false;
+    }
+    if constexpr (std::is_same_v<DataType, fp32>) {
+        return faiss::cppcontrib::knowhere::fvec_norm_L2sqr(x, d) == 0.0f;
+    } else if constexpr (std::is_same_v<DataType, fp16>) {
+        return faiss::cppcontrib::knowhere::fp16_vec_norm_L2sqr(x, d) == 0.0f;
+    } else if constexpr (std::is_same_v<DataType, bf16>) {
+        return faiss::cppcontrib::knowhere::bf16_vec_norm_L2sqr(x, d) == 0.0f;
+    }
+    return false;
+}
+}  // namespace detail
 /*
 DataViewIndexBase is is an index base class.
 This kind of index will not hold raw data by itself, and it will use ViewDataOp to access raw data.
@@ -80,7 +106,7 @@ class DataViewIndexBase {
             quant_data_ = nullptr;
         }
     }
-    virtual ~DataViewIndexBase(){};
+    virtual ~DataViewIndexBase() {};
 
     virtual void
     Train(idx_t n, const void* __restrict x, bool use_knowhere_build_pool) = 0;
@@ -172,7 +198,7 @@ class DataViewIndexBase {
     }
     idx_t
     Count() const {
-        return ntotal_.load();
+        return ntotal_.load(std::memory_order_acquire);
     }
     std::shared_ptr<QuantRefine>
     GetQuantData() const {
@@ -189,7 +215,7 @@ class DataViewIndexBase {
     MetricType metric_type_;
     ViewDataOp view_data_;
     bool is_cosine_;
-    int code_size_;
+    size_t code_size_;
     std::atomic<idx_t> ntotal_ = 0;
     RefineType refine_type_;
     std::shared_ptr<QuantRefine> quant_data_ = nullptr;
@@ -198,9 +224,18 @@ class DataViewIndexBase {
 
 class DataViewIndexFlat : public DataViewIndexBase {
  public:
+    struct PreparedAddBatch {
+        idx_t count = 0;
+        std::unique_ptr<uint8_t[]> quant_codes;
+        std::vector<float> norms;
+        std::vector<idx_t> zero_offsets;
+    };
+
     DataViewIndexFlat(idx_t d, DataFormatEnum data_type, MetricType metric_type, ViewDataOp view, bool is_cosine,
-                      RefineType refine_type, std::optional<int> build_thread_num = std::nullopt)
-        : DataViewIndexBase(d, data_type, metric_type, view, is_cosine, refine_type, build_thread_num) {
+                      RefineType refine_type, std::optional<int> build_thread_num = std::nullopt,
+                      bool track_zero_vectors = false)
+        : DataViewIndexBase(d, data_type, metric_type, view, is_cosine, refine_type, build_thread_num),
+          track_zero_vectors_(is_cosine && track_zero_vectors) {
         this->ntotal_.store(0);
     }
     void
@@ -221,14 +256,20 @@ class DataViewIndexFlat : public DataViewIndexBase {
                             })
                             .getTry();
             if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
+                throw std::runtime_error(std::string("faiss internal error," + task.exception().what()));
             }
         }
         return;
     }
 
-    void
-    Add(idx_t n, const void* x, const float* __restrict in_norms, bool use_knowhere_build_pool) override {
+    // Encodes quantized codes, norms, and optional zero-vector offsets outside any write lock.
+    PreparedAddBatch
+    PrepareAdd(idx_t n, const void* x, const float* __restrict in_norms, bool use_knowhere_build_pool) const {
+        PreparedAddBatch batch;
+        batch.count = n;
+        if (n <= 0) {
+            return batch;
+        }
         if (quant_data_ != nullptr) {
             auto build_pool_wrapper =
                 std::make_shared<ThreadPoolWrapper>(ThreadPool::GetGlobalBuildThreadPool(), use_knowhere_build_pool);
@@ -241,33 +282,148 @@ class DataViewIndexFlat : public DataViewIndexBase {
                                 } else {
                                     setter = std::make_unique<ThreadPool::ScopedBuildOmpSetter>();
                                 }
-                                std::vector<idx_t> ids(n);
-                                std::iota(ids.begin(), ids.end(), ntotal_.load());
-                                quant_data_->Add(x, ids.data(), n);
+                                batch.quant_codes = quant_data_->PrepareCodes(x, static_cast<size_t>(n));
                             })
                             .getTry();
             if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
+                throw std::runtime_error(std::string("faiss internal error," + task.exception().what()));
             }
         }
         if (is_cosine_) {
             if (in_norms == nullptr) {
-                std::vector<float> l2_norms;
-                if (data_type_ == DataFormatEnum::fp32) {
-                    l2_norms = GetL2Norms<fp32>((const fp32*)x, d_, n);
-                } else if (data_type_ == DataFormatEnum::fp16) {
-                    l2_norms = GetL2Norms<fp16>((const fp16*)x, d_, n);
-                } else {
-                    l2_norms = GetL2Norms<bf16>((const bf16*)x, d_, n);
+                batch.norms = ComputeL2Norms(x, n);
+            } else {
+                batch.norms.assign(in_norms, in_norms + n);
+            }
+            if (track_zero_vectors_) {
+                CollectZeroOffsets(x, n, batch.norms.data(), batch.zero_offsets);
+            }
+        }
+        return batch;
+    }
+
+    // Fast in-memory publication of a prepared batch (no thread-pool waits or O(N*d) encoding).
+    virtual void
+    CommitAdd(PreparedAddBatch&& batch) {
+        if (batch.count <= 0) {
+            return;
+        }
+        const idx_t base_id = ntotal_.load(std::memory_order_acquire);
+        if (quant_data_ != nullptr && batch.quant_codes != nullptr) {
+            quant_data_->AppendCodes(batch.quant_codes.get(), static_cast<size_t>(batch.count));
+        }
+        if (is_cosine_) {
+            std::unique_lock lock(norms_mutex_);
+            norms_.insert(norms_.end(), batch.norms.begin(), batch.norms.end());
+            if (!batch.zero_offsets.empty()) {
+                for (const idx_t off : batch.zero_offsets) {
+                    zero_vector_ids_.insert(base_id + off);
+                }
+                has_zero_vectors_.store(true, std::memory_order_release);
+            }
+        }
+        ntotal_.fetch_add(batch.count, std::memory_order_release);
+    }
+
+    void
+    Add(idx_t n, const void* x, const float* __restrict in_norms, bool use_knowhere_build_pool) override {
+        if (n <= 0) {
+            return;
+        }
+        const idx_t base_id = ntotal_.load(std::memory_order_acquire);
+        if (quant_data_ != nullptr) {
+            auto build_pool_wrapper =
+                std::make_shared<ThreadPoolWrapper>(ThreadPool::GetGlobalBuildThreadPool(), use_knowhere_build_pool);
+            auto task = build_pool_wrapper
+                            ->push([&] {
+                                std::unique_ptr<ThreadPool::ScopedBuildOmpSetter> setter;
+                                if (build_thread_num_.has_value()) {
+                                    setter =
+                                        std::make_unique<ThreadPool::ScopedBuildOmpSetter>(build_thread_num_.value());
+                                } else {
+                                    setter = std::make_unique<ThreadPool::ScopedBuildOmpSetter>();
+                                }
+                                quant_data_->Add(x, nullptr, static_cast<size_t>(n));
+                            })
+                            .getTry();
+            if (task.hasException()) {
+                throw std::runtime_error(std::string("faiss internal error," + task.exception().what()));
+            }
+        }
+        if (is_cosine_) {
+            std::vector<idx_t> zero_offsets;
+            if (in_norms == nullptr) {
+                auto l2_norms = ComputeL2Norms(x, n);
+                if (track_zero_vectors_) {
+                    CollectZeroOffsets(x, n, l2_norms.data(), zero_offsets);
                 }
                 std::unique_lock lock(norms_mutex_);
                 norms_.insert(norms_.end(), l2_norms.begin(), l2_norms.end());
+                if (!zero_offsets.empty()) {
+                    for (const idx_t off : zero_offsets) {
+                        zero_vector_ids_.insert(base_id + off);
+                    }
+                    has_zero_vectors_.store(true, std::memory_order_release);
+                }
             } else {
+                if (track_zero_vectors_) {
+                    CollectZeroOffsets(x, n, in_norms, zero_offsets);
+                }
                 std::unique_lock lock(norms_mutex_);
                 norms_.insert(norms_.end(), in_norms, in_norms + n);
+                if (!zero_offsets.empty()) {
+                    for (const idx_t off : zero_offsets) {
+                        zero_vector_ids_.insert(base_id + off);
+                    }
+                    has_zero_vectors_.store(true, std::memory_order_release);
+                }
             }
         }
-        ntotal_.fetch_add(n);
+        ntotal_.fetch_add(n, std::memory_order_release);
+    }
+
+    void
+    RollbackAdd(idx_t count) {
+        if (count < 0) {
+            return;
+        }
+        // Publish the rolled-back count first so concurrent readers never observe rows being truncated.
+        ntotal_.store(count, std::memory_order_release);
+        const auto target_count = static_cast<size_t>(count);
+        if (quant_data_ != nullptr) {
+            quant_data_->Truncate(target_count);
+        }
+        if (is_cosine_) {
+            std::unique_lock lock(norms_mutex_);
+            if (std::cmp_greater(norms_.size(), count)) {
+                norms_.resize(target_count);
+            }
+            if (!zero_vector_ids_.empty()) {
+                for (auto it = zero_vector_ids_.begin(); it != zero_vector_ids_.end();) {
+                    if (*it >= count) {
+                        it = zero_vector_ids_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                has_zero_vectors_.store(!zero_vector_ids_.empty(), std::memory_order_release);
+            }
+        }
+    }
+
+    bool
+    IsZeroVector(idx_t id) const {
+        if (!has_zero_vectors_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::shared_lock lock(norms_mutex_);
+        return zero_vector_ids_.find(id) != zero_vector_ids_.end();
+    }
+
+    size_t
+    SizeInBytes() const {
+        std::shared_lock lock(norms_mutex_);
+        return norms_.capacity() * sizeof(float) + (quant_data_ != nullptr ? quant_data_->SizeInBytes() : 0);
     }
 
     void
@@ -313,34 +469,64 @@ class DataViewIndexFlat : public DataViewIndexBase {
     float
     GetDataNorm(idx_t id) const {
         assert(id < ntotal_);
-        idx_t current_norms_size = 0;
         {
             std::shared_lock lock(norms_mutex_);
-            current_norms_size = norms_.size();
-        }
-        if (current_norms_size < id) {  // maybe cosine is false, get norm in place
-            auto data = view_data_(id);
-            if (data_type_ == DataFormatEnum::fp32) {
-                return GetL2Norm<fp32>((const fp32*)data, d_);
-            } else if (data_type_ == DataFormatEnum::fp16) {
-                return GetL2Norm<fp16>((const fp16*)data, d_);
-            } else {
-                return GetL2Norm<bf16>((const bf16*)data, d_);
+            if (id >= 0 && std::cmp_less(id, norms_.size())) {
+                return norms_[static_cast<size_t>(id)];
             }
+        }
+        auto data = view_data_(id);
+        if (data_type_ == DataFormatEnum::fp32) {
+            return GetL2Norm<fp32>((const fp32*)data, d_);
+        } else if (data_type_ == DataFormatEnum::fp16) {
+            return GetL2Norm<fp16>((const fp16*)data, d_);
         } else {
-            std::shared_lock lock(norms_mutex_);
-            return norms_[id];
+            return GetL2Norm<bf16>((const bf16*)data, d_);
         }
     }
 
  protected:
+    std::vector<float>
+    ComputeL2Norms(const void* x, idx_t n) const {
+        if (data_type_ == DataFormatEnum::fp32) {
+            return GetL2Norms<fp32>(static_cast<const fp32*>(x), d_, n);
+        } else if (data_type_ == DataFormatEnum::fp16) {
+            return GetL2Norms<fp16>(static_cast<const fp16*>(x), d_, n);
+        }
+        return GetL2Norms<bf16>(static_cast<const bf16*>(x), d_, n);
+    }
+
+    void
+    CollectZeroOffsets(const void* x, idx_t n, const float* norms, std::vector<idx_t>& zero_offsets) const {
+        for (idx_t i = 0; i < n; ++i) {
+            if (norms[i] != 1.0f) {
+                continue;
+            }
+            const auto row_off = static_cast<size_t>(i) * static_cast<size_t>(d_);
+            bool is_zero = false;
+            if (data_type_ == DataFormatEnum::fp32) {
+                is_zero = detail::IsZeroNormVector<fp32>(static_cast<const fp32*>(x) + row_off, d_);
+            } else if (data_type_ == DataFormatEnum::fp16) {
+                is_zero = detail::IsZeroNormVector<fp16>(static_cast<const fp16*>(x) + row_off, d_);
+            } else {
+                is_zero = detail::IsZeroNormVector<bf16>(static_cast<const bf16*>(x) + row_off, d_);
+            }
+            if (is_zero) {
+                zero_offsets.push_back(i);
+            }
+        }
+    }
+
     template <class SingleResultHandler, class SelectorHelper>
     void
     exhaustive_search_in_one_query_impl(const std::unique_ptr<faiss::DistanceComputer>& computer, size_t ny,
                                         SingleResultHandler& resi, const SelectorHelper& selector) const;
 
  protected:
+    bool track_zero_vectors_ = false;
     std::vector<float> norms_;  // vector norms will be populated if is_cosine_ == true
+    std::unordered_set<idx_t> zero_vector_ids_;
+    std::atomic<bool> has_zero_vectors_{false};
     mutable std::shared_mutex norms_mutex_;
 };
 
@@ -414,7 +600,9 @@ DataViewIndexFlat::DeserializeState(const BinarySet& binset) {
     if (!norms_.empty()) {
         std::memcpy(norms_.data(), binary->data.get() + sizeof(header), header.norms_count * sizeof(float));
     }
-    ntotal_.store(header.count);
+    zero_vector_ids_.clear();
+    has_zero_vectors_.store(false, std::memory_order_release);
+    ntotal_.store(header.count, std::memory_order_release);
     return Status::success;
 }
 
@@ -556,7 +744,6 @@ DataViewIndexFlat::SearchWithIds(const idx_t n, const void* __restrict x, const 
             }
             auto x_i = (const char*)x + code_size_ * i;
 
-            assert(base_n >= k);
             ComputeDistanceSubsetWithView(x_i, base_n, base_dist.get(), base_ids, use_quant, effective_view,
                                           op_context);
             if (is_cosine_) {
@@ -567,12 +754,20 @@ DataViewIndexFlat::SearchWithIds(const idx_t n, const void* __restrict x, const 
                     }
                 }
             }
-            if (metric_type_ == metric::L2) {
-                faiss::reorder_2_heaps<CMAX>(1, k, out_ids + i * k, out_dist + i * k, base_n, base_ids,
-                                             base_dist.get());
-            } else {
-                faiss::reorder_2_heaps<CMIN>(1, k, out_ids + i * k, out_dist + i * k, base_n, base_ids,
-                                             base_dist.get());
+            const idx_t effective_k = std::min(base_n, k);
+            if (effective_k > 0) {
+                if (metric_type_ == metric::L2) {
+                    faiss::reorder_2_heaps<CMAX>(1, effective_k, out_ids + i * k, out_dist + i * k, base_n, base_ids,
+                                                 base_dist.get());
+                } else {
+                    faiss::reorder_2_heaps<CMIN>(1, effective_k, out_ids + i * k, out_dist + i * k, base_n, base_ids,
+                                                 base_dist.get());
+                }
+            }
+            const float neutral = (metric_type_ == metric::L2) ? CMAX::neutral() : CMIN::neutral();
+            for (idx_t j = effective_k; j < k; ++j) {
+                out_ids[i * k + j] = -1;
+                out_dist[i * k + j] = neutral;
             }
         }));
     }
@@ -597,7 +792,9 @@ DataViewIndexFlat::CalcDistByIDs(const idx_t num_queries, const void* __restrict
             if (is_cosine_) {
                 std::shared_lock lock(norms_mutex_);
                 for (auto j = 0; j < num_ids; j++) {
-                    out_dist[idx * num_ids + j] /= norms_[ids[j]];
+                    if (ids[j] >= 0 && std::cmp_less(ids[j], norms_.size())) {
+                        out_dist[idx * num_ids + j] /= norms_[ids[j]];
+                    }
                 }
             }
         }));
