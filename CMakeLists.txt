@@ -15,12 +15,11 @@
 cmake_minimum_required(VERSION 3.26.4 FATAL_ERROR)
 project(knowhere CXX C)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/")
 include(GNUInstallDirs)
 include(ExternalProject)
 include(cmake/utils/utils.cmake)
-include(cmake/utils/compile_flags.cmake)
-include(cmake/utils/platform_check.cmake)
 
 # cardinal is an enterprise vector search engine and can only be enabled for
 # cloud environment
@@ -97,17 +96,37 @@ if(WITH_CCACHE)
   find_program(CCACHE_FOUND ccache)
   if(CCACHE_FOUND)
     message(STATUS "Using ccache: ${CCACHE_FOUND}")
-    set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE ${CCACHE_FOUND})
-    set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK ${CCACHE_FOUND})
-    # let ccache preserve C++ comments, because some of them may be meaningful
-    # to the compiler
-    set(ENV{CCACHE_COMMENTS} "1")
+    # Enable ccache sloppiness for precompiled headers (CMake target_precompile_headers);
+    # without these flags ccache marks PCH-using TUs as uncacheable.
+    if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+      set(CMAKE_CXX_COMPILER_LAUNCHER
+          "${CMAKE_COMMAND}" "-E" "env"
+          "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
+          "CCACHE_COMMENTS=1"
+          "CCACHE_COMPRESS=1"
+          "CCACHE_COMPRESSLEVEL=5"
+          "${CCACHE_FOUND}")
+    endif()
+    if(NOT CMAKE_C_COMPILER_LAUNCHER)
+      set(CMAKE_C_COMPILER_LAUNCHER
+          "${CMAKE_COMMAND}" "-E" "env"
+          "CCACHE_COMMENTS=1"
+          "CCACHE_COMPRESS=1"
+          "CCACHE_COMPRESSLEVEL=5"
+          "${CCACHE_FOUND}")
+    endif()
+  endif()
+endif()
 
-    # Set ccache environment variables
-    set(ENV{CCACHE_DIR} "$ENV{HOME}/.ccache")
-    set(ENV{CCACHE_MAXSIZE} "2G")
-    set(ENV{CCACHE_COMPRESS} "1")
-    set(ENV(CCACHE_COMPRESSLEVEL) "5")
+if(NOT APPLE)
+  find_program(MOLD_LINKER mold)
+  find_program(LLD_LINKER ld.lld)
+  if(MOLD_LINKER)
+    message(STATUS "Using mold linker: ${MOLD_LINKER}")
+    add_link_options("-fuse-ld=mold" "-Wl,--allow-shlib-undefined")
+  elseif(LLD_LINKER)
+    message(STATUS "Using lld linker: ${LLD_LINKER}")
+    add_link_options("-fuse-ld=lld" "-Wl,--allow-shlib-undefined")
   endif()
 endif()
 
