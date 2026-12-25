@@ -9,9 +9,13 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <numeric>
+#include <thread>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
@@ -25,6 +29,8 @@
 #include "knowhere/comp/knowhere_check.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/utils.h"
+#include "simd/hook.h"
+#include "test_countdown_latch.h"
 #include "utils.h"
 
 TEST_CASE("Test Build Search Concurrency", "[Concurrency]") {
@@ -503,5 +509,382 @@ TEST_CASE("Test IVFFLAT_CC ensure topk with restrictive bitset", "[ivfflat_cc]")
     }
     for (const bool is_found : found) {
         CHECK(is_found);
+    }
+}
+
+TEST_CASE("Growing EmbList Add validates inputs before mutating IdMap and offsets", "[ivf][emblist][validate_add]") {
+    using namespace knowhere;
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    constexpr int64_t kDim = 16;
+    constexpr int64_t kNb = 128;
+    const BuildOptions kGrowingOpts{.growing = true};
+
+    auto make_ivf_cfg = [=](const std::string& metric_type) {
+        return Json{{meta::METRIC_TYPE, metric_type}, {meta::DIM, kDim},       {meta::TOPK, 1},
+                    {indexparam::NLIST, 4},           {indexparam::NPROBE, 4}, {indexparam::SSIZE, 48}};
+    };
+    auto make_dvr_cfg = [=](const std::string& metric_type) {
+        return Json{{meta::METRIC_TYPE, metric_type}, {meta::DIM, kDim},       {meta::TOPK, 1},
+                    {indexparam::NLIST, 4},           {indexparam::NPROBE, 4}, {indexparam::SUB_DIM, 2},
+                    {indexparam::REFINE_RATIO, 2.0f}};
+    };
+    auto make_index = [&](const std::string& index_type, bool use_view_pack, const float* raw) {
+        ViewDataOp view = [raw](size_t id) -> const void* { return raw == nullptr ? nullptr : raw + id * kDim; };
+        return use_view_pack ? IndexFactory::Instance().Create<fp32>(index_type, version, Pack(view)).value()
+                             : IndexFactory::Instance().Create<fp32>(index_type, version).value();
+    };
+    auto make_emb_ds = [](int64_t rows, int64_t dim, const float* data, const std::vector<size_t>* lims,
+                          const std::vector<int32_t>* doc_ids = nullptr, size_t out_count = 0) {
+        auto ds = GenDataSet(rows, dim, data);
+        if (lims != nullptr && lims->size() >= 2) {
+            const auto num_el = static_cast<int64_t>(lims->size() - 1);
+            ds->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(lims->data()));
+            ds->Set(meta::EMB_LIST_COUNT, num_el);
+            ds->Set(meta::NQ, num_el);
+        }
+        if (doc_ids != nullptr) {
+            const auto logical_count = out_count == 0 ? doc_ids->size() : out_count;
+            ds->SetIdMapData(
+                IdMapData::FromIds(doc_ids->empty() ? nullptr : doc_ids->data(), doc_ids->size(), logical_count));
+        }
+        return ds;
+    };
+
+    auto run_growing_emblist_retry = [&](const std::string& index_type, const Json& cfg, bool use_view_pack) {
+        constexpr int64_t append_n = 2;
+        auto all_ds = GenDataSet(kNb + append_n, kDim, 707);
+        const auto* raw = static_cast<const float*>(all_ds->GetTensor());
+        auto index = make_index(index_type, use_view_pack, raw);
+
+        std::vector<size_t> build_lims = {0, 64, 128};
+        std::vector<int32_t> build_doc_ids = {0, 1};
+        auto build_ds = make_emb_ds(kNb, kDim, raw, &build_lims, &build_doc_ids);
+        REQUIRE(index.Build(build_ds, cfg, false, kGrowingOpts) == Status::success);
+        REQUIRE(index.Count() == kNb);
+        REQUIRE(index.LogicalCount().value() == 2);
+        REQUIRE(index.ValidCount().value() == 2);
+
+        std::vector<size_t> append_lims = {128, 130};
+        std::vector<int32_t> append_doc_ids = {0};
+
+        // Wrong dim must fail BEFORE mutating IdMap or emb_list_offset_.
+        auto bad_append_ds = make_emb_ds(append_n, kDim - 1, raw + kNb * kDim, &append_lims, &append_doc_ids);
+        REQUIRE(index.Add(bad_append_ds, cfg, false) == Status::invalid_args);
+        REQUIRE(index.Count() == kNb);
+        REQUIRE(index.LogicalCount().value() == 2);
+        REQUIRE(index.ValidCount().value() == 2);
+
+        // Missing lims must return emb_list_inner_error without throwing or mutating IdMap.
+        auto missing_lims_ds = make_emb_ds(append_n, kDim, raw + kNb * kDim, nullptr, &append_doc_ids);
+        REQUIRE(index.Add(missing_lims_ds, cfg, false) == Status::emb_list_inner_error);
+        REQUIRE(index.Count() == kNb);
+        REQUIRE(index.LogicalCount().value() == 2);
+        REQUIRE(index.ValidCount().value() == 2);
+
+        // IdMapData valid count mismatch with EMB_LIST_COUNT must fail before mutating IdMap.
+        std::vector<int32_t> wrong_doc_ids = {0, 1};
+        auto bad_idmap_ds = make_emb_ds(append_n, kDim, raw + kNb * kDim, &append_lims, &wrong_doc_ids);
+        REQUIRE(index.Add(bad_idmap_ds, cfg, false) == Status::invalid_args);
+        REQUIRE(index.Count() == kNb);
+        REQUIRE(index.LogicalCount().value() == 2);
+        REQUIRE(index.ValidCount().value() == 2);
+
+        // Malformed IdMapData (out-of-range id) must fail before mutating backend vectors or IdMap.
+        std::vector<int32_t> out_of_range_ids = {2};
+        auto malformed_idmap_ds = make_emb_ds(append_n, kDim, raw + kNb * kDim, &append_lims, &out_of_range_ids, 1);
+        REQUIRE(index.Add(malformed_idmap_ds, cfg, false) == Status::invalid_args);
+        REQUIRE(index.Count() == kNb);
+        REQUIRE(index.LogicalCount().value() == 2);
+        REQUIRE(index.ValidCount().value() == 2);
+
+        // Retry with fixed dim and the same append_lims [128, 130] must succeed cleanly.
+        auto good_append_ds = make_emb_ds(append_n, kDim, raw + kNb * kDim, &append_lims, &append_doc_ids);
+        REQUIRE(index.Add(good_append_ds, cfg, false) == Status::success);
+        REQUIRE(index.Count() == kNb + append_n);
+        REQUIRE(index.LogicalCount().value() == 3);
+        REQUIRE(index.ValidCount().value() == 3);
+
+        std::vector<size_t> query_lims = {0, 1};
+        auto q129 = make_emb_ds(1, kDim, raw + (kNb + 1) * kDim, &query_lims);
+        auto res = index.Search(q129, cfg, nullptr);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetIds()[0] == 2);
+    };
+
+    SECTION("IVF_FLAT_CC growing EmbList preserves IdMap and offset on dim mismatch") {
+        run_growing_emblist_retry(IndexEnum::INDEX_FAISS_IVFFLAT_CC, make_ivf_cfg(metric::MAX_SIM_L2), false);
+    }
+
+    SECTION("SCANN_DVR growing EmbList preserves IdMap and offset on dim mismatch") {
+        if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+            return;
+        }
+        run_growing_emblist_retry(IndexEnum::INDEX_FAISS_SCANN_DVR, make_dvr_cfg(metric::MAX_SIM_L2), true);
+    }
+
+    SECTION("All-null growing Build followed by all-null Add succeeds for IVF_FLAT_CC and SCANN_DVR") {
+        std::vector<int32_t> empty_ids;
+        auto run_all_null = [&](const std::string& index_type, const Json& cfg, bool use_view_pack) {
+            auto index = make_index(index_type, use_view_pack, nullptr);
+            auto build_null = make_emb_ds(0, kDim, nullptr, nullptr, &empty_ids, 4);
+            REQUIRE(index.Build(build_null, cfg, false, kGrowingOpts) == Status::success);
+            REQUIRE(index.LogicalCount().value() == 4);
+            REQUIRE(index.ValidCount().value() == 0);
+
+            auto add_null = make_emb_ds(0, kDim, nullptr, nullptr, &empty_ids, 3);
+            REQUIRE(index.Add(add_null, cfg, false) == Status::success);
+            REQUIRE(index.LogicalCount().value() == 7);
+            REQUIRE(index.ValidCount().value() == 0);
+        };
+
+        run_all_null(IndexEnum::INDEX_FAISS_IVFFLAT_CC, make_ivf_cfg(metric::L2), false);
+        run_all_null(IndexEnum::INDEX_FAISS_IVFFLAT_CC, make_ivf_cfg(metric::MAX_SIM_L2), false);
+        if (faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+            run_all_null(IndexEnum::INDEX_FAISS_SCANN_DVR, make_dvr_cfg(metric::L2), true);
+            run_all_null(IndexEnum::INDEX_FAISS_SCANN_DVR, make_dvr_cfg(metric::MAX_SIM_L2), true);
+        }
+
+        // Non-empty growing EmbList Build -> all-null EmbList Add -> non-null EmbList Add preserves public list ids.
+        constexpr int64_t append_n = 2;
+        auto all_ds = GenDataSet(kNb + append_n, kDim, 713);
+        const auto* raw = static_cast<const float*>(all_ds->GetTensor());
+
+        auto run_emblist_all_null_middle_batch = [&](const std::string& index_type, const Json& cfg,
+                                                     bool use_view_pack) {
+            auto index = make_index(index_type, use_view_pack, raw);
+            std::vector<size_t> build_lims = {0, 64, 128};
+            std::vector<int32_t> build_doc_ids = {0, 1};
+            auto build_ds = make_emb_ds(kNb, kDim, raw, &build_lims, &build_doc_ids);
+            REQUIRE(index.Build(build_ds, cfg, false, kGrowingOpts) == Status::success);
+
+            // Missing lims with a non-zero valid count must still be rejected before mutating IdMap.
+            std::vector<int32_t> bad_valid_ids = {0};
+            auto bad_zero_row_add = make_emb_ds(0, kDim, nullptr, nullptr, &bad_valid_ids, 1);
+            REQUIRE(index.Add(bad_zero_row_add, cfg, false) == Status::emb_list_inner_error);
+            REQUIRE(index.LogicalCount().value() == 2);
+            REQUIRE(index.ValidCount().value() == 2);
+
+            // All-null EmbList Add (0 vectors, 0 valid docs, 3 null docs) must succeed and advance LogicalCount.
+            auto all_null_add = make_emb_ds(0, kDim, nullptr, nullptr, &empty_ids, 3);
+            REQUIRE(index.Add(all_null_add, cfg, false) == Status::success);
+            REQUIRE(index.Count() == kNb);
+            REQUIRE(index.LogicalCount().value() == 5);
+            REQUIRE(index.ValidCount().value() == 2);
+
+            // Next valid doc at local offset 1 of 2 maps to public doc id 5 + 1 = 6.
+            std::vector<size_t> append_lims = {128, 130};
+            std::vector<int32_t> append_doc_ids = {1};
+            auto next_add = make_emb_ds(append_n, kDim, raw + kNb * kDim, &append_lims, &append_doc_ids, 2);
+            REQUIRE(index.Add(next_add, cfg, false) == Status::success);
+            REQUIRE(index.Count() == kNb + append_n);
+            REQUIRE(index.LogicalCount().value() == 7);
+            REQUIRE(index.ValidCount().value() == 3);
+
+            std::vector<size_t> q_lims = {0, 1};
+            auto q = make_emb_ds(1, kDim, raw + (kNb + 1) * kDim, &q_lims);
+            auto res = index.Search(q, cfg, nullptr);
+            REQUIRE(res.has_value());
+            REQUIRE(res.value()->GetIds()[0] == 6);
+        };
+
+        run_emblist_all_null_middle_batch(IndexEnum::INDEX_FAISS_IVFFLAT_CC, make_ivf_cfg(metric::MAX_SIM_L2), false);
+        if (faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+            run_emblist_all_null_middle_batch(IndexEnum::INDEX_FAISS_SCANN_DVR, make_dvr_cfg(metric::MAX_SIM_L2), true);
+        }
+    }
+
+    SECTION("Rejected Build does not mutate IdMap or clobber existing EmbList state") {
+        auto data = GenDataSet(kNb, kDim, 709);
+        const auto* raw = static_cast<const float*>(data->GetTensor());
+        std::vector<int32_t> doc_ids = {0, 1};
+
+        // Missing lims on EmbList Build must fail before mutating IdMap.
+        {
+            auto index = make_index(IndexEnum::INDEX_FAISS_IVFFLAT_CC, false, raw);
+            const auto cfg = make_ivf_cfg(metric::MAX_SIM_L2);
+            auto bad_build = make_emb_ds(kNb, kDim, raw, nullptr, &doc_ids);
+            REQUIRE(index.Build(bad_build, cfg, false, kGrowingOpts) == Status::emb_list_inner_error);
+            REQUIRE(index.LogicalCount().value() == 0);
+            REQUIRE(index.ValidCount().value() == 0);
+
+            std::vector<size_t> good_lims = {0, 64, 128};
+            auto good_build = make_emb_ds(kNb, kDim, raw, &good_lims, &doc_ids);
+            REQUIRE(index.Build(good_build, cfg, false, kGrowingOpts) == Status::success);
+            REQUIRE(index.LogicalCount().value() == 2);
+            REQUIRE(index.ValidCount().value() == 2);
+        }
+
+        // Duplicate Build on SCANN_DVR with different grouping must not overwrite existing EmbList or IdMap.
+        if (faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+            auto index = make_index(IndexEnum::INDEX_FAISS_SCANN_DVR, true, raw);
+            const auto cfg = make_dvr_cfg(metric::MAX_SIM_L2);
+            std::vector<size_t> lims1 = {0, 64, 128};
+            REQUIRE(index.Build(make_emb_ds(kNb, kDim, raw, &lims1, &doc_ids), cfg, false, kGrowingOpts) ==
+                    Status::success);
+
+            std::vector<size_t> lims2 = {0, 32, 128};
+            REQUIRE(index.Build(make_emb_ds(kNb, kDim, raw, &lims2, &doc_ids), cfg, false, kGrowingOpts) ==
+                    Status::not_implemented);
+            REQUIRE(index.LogicalCount().value() == 2);
+            REQUIRE(index.ValidCount().value() == 2);
+
+            // Vector 40 must still belong to doc 0 (from [0, 64, 128]), not doc 1.
+            std::vector<size_t> q_lims = {0, 1};
+            auto res = index.Search(make_emb_ds(1, kDim, raw + 40 * kDim, &q_lims), cfg, nullptr);
+            REQUIRE(res.has_value());
+            REQUIRE(res.value()->GetIds()[0] == 0);
+
+            // Non-EmbList zero-row Add with dim=0 on node directly must succeed.
+            auto empty_ds = GenDataSet(0, 0, nullptr);
+            auto plain_cfg = index.Node()->CreateConfig();
+            Json plain_json = {
+                {meta::METRIC_TYPE, metric::L2}, {meta::DIM, kDim}, {indexparam::NLIST, 4}, {indexparam::SUB_DIM, 2}};
+            REQUIRE(Config::FormatAndCheck(*plain_cfg, plain_json) == Status::success);
+            REQUIRE(Config::Load(*plain_cfg, plain_json, knowhere::TRAIN) == Status::success);
+            REQUIRE(index.Node()->Add(empty_ds, std::move(plain_cfg), false) == Status::success);
+        }
+    }
+
+    SECTION("Plain Add dim mismatch rejects without modifying index count and supports retry") {
+        constexpr int64_t append_n = 2;
+        auto all_ds = GenDataSet(kNb + append_n, kDim, 711);
+        const auto* raw = static_cast<const float*>(all_ds->GetTensor());
+
+        auto run_plain_retry = [&](const std::string& index_type, const Json& cfg, bool use_view_pack) {
+            auto index = make_index(index_type, use_view_pack, raw);
+            REQUIRE(index.Build(GenDataSet(kNb, kDim, raw), cfg, false) == Status::success);
+            REQUIRE(index.Add(GenDataSet(append_n, kDim - 1, raw + kNb * kDim), cfg, false) == Status::invalid_args);
+            REQUIRE(index.Count() == kNb);
+            REQUIRE(index.Add(GenDataSet(append_n, kDim, raw + kNb * kDim), cfg, false) == Status::success);
+            REQUIRE(index.Count() == kNb + append_n);
+        };
+
+        run_plain_retry(IndexEnum::INDEX_FAISS_IVFFLAT_CC, make_ivf_cfg(metric::L2), false);
+        if (faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+            run_plain_retry(IndexEnum::INDEX_FAISS_SCANN_DVR, make_dvr_cfg(metric::L2), true);
+        }
+    }
+
+    SECTION("SCANN_DVR failed Train leaves index untrained for EmbList Add and retry") {
+        if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+            return;
+        }
+        auto data = GenDataSet(kNb, kDim, 715);
+        const auto* raw = static_cast<const float*>(data->GetTensor());
+        auto index = make_index(IndexEnum::INDEX_FAISS_SCANN_DVR, true, raw);
+        const auto cfg = make_dvr_cfg(metric::L2);
+        const auto el_cfg = make_dvr_cfg(metric::MAX_SIM_L2);
+
+        // SCANN requires at least 16 rows to train; a failed first Train must not leave refine_offset_index_ published.
+        REQUIRE(index.Train(GenDataSet(8, kDim, raw), cfg, false) == Status::faiss_inner_error);
+
+        // EmbList Add must reject with index_not_trained without mutating IdMap.
+        std::vector<size_t> add_lims = {0, 2};
+        std::vector<int32_t> add_ids = {0};
+        REQUIRE(index.Add(make_emb_ds(2, kDim, raw, &add_lims, &add_ids), el_cfg, false) == Status::index_not_trained);
+        REQUIRE(index.LogicalCount().value() == 0);
+        REQUIRE(index.ValidCount().value() == 0);
+
+        // Plain Add must also observe index_not_trained.
+        REQUIRE(index.Add(GenDataSet(2, kDim, raw), cfg, false) == Status::index_not_trained);
+
+        // Retrying Build with valid data on the same instance must succeed.
+        REQUIRE(index.Build(data, cfg, false) == Status::success);
+        REQUIRE(index.Count() == kNb);
+        auto res = index.Search(GenDataSet(1, kDim, raw + 7 * kDim), cfg, nullptr);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetIds()[0] == 7);
+    }
+
+    SECTION("Concurrent EmbList search and retrieval during Add") {
+        const bool dvr = GENERATE(false, true);
+        if (dvr && !faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+            return;
+        }
+        constexpr int64_t append_batches = 24;
+        constexpr int64_t batch_vecs = 2;
+        constexpr int64_t total_nb = kNb + append_batches * batch_vecs;
+        auto all_ds = GenDataSet(total_nb, kDim, 717);
+        const auto* raw = static_cast<const float*>(all_ds->GetTensor());
+        auto index = make_index(dvr ? IndexEnum::INDEX_FAISS_SCANN_DVR : IndexEnum::INDEX_FAISS_IVFFLAT_CC, dvr, raw);
+        const auto cfg = dvr ? make_dvr_cfg(metric::MAX_SIM_L2) : make_ivf_cfg(metric::MAX_SIM_L2);
+
+        std::vector<size_t> build_lims = {0, 64, 128};
+        std::vector<int32_t> build_doc_ids = {0, 1};
+        REQUIRE(index.Build(make_emb_ds(kNb, kDim, raw, &build_lims, &build_doc_ids), cfg, false, kGrowingOpts) ==
+                Status::success);
+
+        // Regression for FairRWLock reader-reentrancy deadlock and concurrent PrepareBitset/GetEmbListByIds reads
+        // while AddEmbList reallocates emb_list_offset_.
+        std::atomic<bool> writer_done{false};
+        std::atomic<bool> search_ok{true};
+
+        // Pin the public prefix before any append. A zero filter count must still keep its id boundary.
+        const uint8_t visible = 0;
+        auto prefix = index.Node()->PrepareBitset(BitsetView(&visible, 2));
+        REQUIRE(prefix.has_value());
+        REQUIRE(prefix.value().bitset.count() == 0);
+        REQUIRE_FALSE(prefix.value().bitset.empty());
+
+        knowhere::test::CountdownLatch ready(3);
+        std::vector<std::thread> readers;
+        for (int r = 0; r < 2; ++r) {
+            readers.emplace_back([&, r]() {
+                std::vector<size_t> q_lims = {0, 1};
+                // Reader 0 queries a future vector. Reader 1 excludes the exact match in list 0.
+                auto q = make_emb_ds(1, kDim, r == 0 ? raw + (total_nb - 1) * kDim : raw, &q_lims);
+                const uint8_t bits = r == 0 ? 0 : 1;
+                const BitsetView filter(&bits, 2);
+                const int64_t id = r;
+                auto ids = GenIdsDataSet(1, &id);
+                int search_iters = 0;
+                ready.arrive_and_wait();
+                while (!writer_done.load(std::memory_order_acquire) || search_iters < 20) {
+                    if (!dvr) {
+                        auto lists = index.GetEmbListByIds(ids, metric::MAX_SIM_L2);
+                        const auto* offsets =
+                            lists.has_value() ? lists.value()->Get<const size_t*>(meta::EMB_LIST_OFFSET) : nullptr;
+                        if (!offsets || lists.value()->GetRows() != 1 || offsets[1] != 64 ||
+                            !lists.value()->GetTensor() ||
+                            std::memcmp(lists.value()->GetTensor(), raw + r * 64 * kDim, 64 * kDim * sizeof(float))) {
+                            search_ok.store(false, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    auto res = index.Search(q, cfg, filter);
+                    if (!res.has_value() || res.value()->GetIds()[0] < r || res.value()->GetIds()[0] >= 2) {
+                        search_ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                    ++search_iters;
+                }
+            });
+        }
+
+        Status add_status = Status::success;
+        std::vector<int32_t> append_doc_ids = {0};
+        ready.arrive_and_wait();
+        for (int64_t b = 0; b < append_batches; ++b) {
+            const size_t start = static_cast<size_t>(kNb + b * batch_vecs);
+            std::vector<size_t> append_lims = {start, start + static_cast<size_t>(batch_vecs)};
+            auto append_ds = make_emb_ds(batch_vecs, kDim, raw + start * kDim, &append_lims, &append_doc_ids);
+            add_status = index.Add(append_ds, cfg, false);
+            if (add_status != Status::success) {
+                break;
+            }
+        }
+        writer_done.store(true, std::memory_order_release);
+        for (auto& t : readers) {
+            t.join();
+        }
+        REQUIRE(add_status == Status::success);
+        REQUIRE(search_ok.load());
+        REQUIRE(index.Count() == total_nb);
+        REQUIRE(prefix.value().bitset.test(kNb));
+
+        std::vector<size_t> q_lims = {0, 1};
+        auto res = index.Search(make_emb_ds(1, kDim, raw + (total_nb - 1) * kDim, &q_lims), cfg, nullptr);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetIds()[0] == 2 + append_batches - 1);
     }
 }

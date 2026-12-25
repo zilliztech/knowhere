@@ -44,6 +44,7 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         view_data_op_ = data_view_index_pack->GetPack();
         base_index_ = std::make_unique<BaseIndexNode>(version, nullptr);
         base_index_lock_ = std::make_unique<FairRWLock>();
+        emb_list_lock_ = std::make_unique<FairRWLock>();
     }
 
     Status
@@ -63,6 +64,13 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
     expected<DataSetPtr>
     GetVectorByIds(const DataSetPtr dataset, milvus::OpContext* op_context) const override {
         return expected<DataSetPtr>::Err(Status::not_implemented, "Data View Index not maintain raw data.");
+    }
+
+    expected<DataSetPtr>
+    GetEmbListByIds(const DataSetPtr dataset, const std::string& metric_type,
+                    milvus::OpContext* op_context) const override {
+        FairReadLockGuard guard(*emb_list_lock_);
+        return IndexNode::GetEmbListByIds(dataset, metric_type, op_context);
     }
 
     Status
@@ -121,6 +129,16 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
     bool
     NeedBitsetExactCount() const override {
         return base_index_ != nullptr && base_index_->NeedBitsetExactCount();
+    }
+
+    expected<PreparedBitset>
+    PrepareBitset(BitsetView bitset) const override {
+        if (emb_list_offset_ == nullptr || bitset.num_bits() == 0) {
+            return IndexNode::PrepareBitset(bitset);
+        }
+        // CalcBitsetCount walks the list offsets, which AddEmbList may reallocate.
+        FairReadLockGuard guard(*emb_list_lock_);
+        return IndexNode::PrepareBitset(bitset);
     }
 
     void
@@ -342,13 +360,17 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         IndexNode::IteratorPtr base_workspace_ = nullptr;
         std::unique_ptr<faiss::DistanceComputer> refine_computer_ = nullptr;
     };
-    bool is_cosine_;
+    bool is_cosine_ = false;
     ViewDataOp view_data_op_;
     std::shared_ptr<DataViewIndexFlat>
         refine_offset_index_;                // a data view flat index to maintain raw data without extra memory
     std::unique_ptr<IndexNode> base_index_;  // base_index will hold data codes in memory, datatype is fp32
-    std::unique_ptr<FairRWLock>
-        base_index_lock_;  // base_index_lock_ protect all concurrent writes/reads access of base_index_
+    // Lock hierarchy: emb_list_lock_ -> base_index_lock_.
+    // FairRWLock is FIFO and non-reentrant, and SearchEmbList() re-enters Search()
+    // via TokenANNEmbListStrategy. Keeping emb_list_lock_ separate from base_index_lock_
+    // prevents reader-reentrancy deadlocks when a writer queues between the two reads.
+    std::unique_ptr<FairRWLock> base_index_lock_;  // protects concurrent reads/writes to base_index_
+    std::unique_ptr<FairRWLock> emb_list_lock_;    // protects emb_list_offset_ and AddEmbList() vs SearchEmbList()
 };
 
 namespace {
@@ -382,8 +404,14 @@ template <typename DataType, typename BaseIndexNode>
 Status
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
                                                              bool use_knowhere_build_pool) {
+    if (this->refine_offset_index_ != nullptr) {
+        return Status::not_implemented;
+    }
+    if (dataset == nullptr || cfg == nullptr || dataset->GetRows() <= 0 || dataset->GetTensor() == nullptr) {
+        return Status::invalid_args;
+    }
     BaseConfig& base_cfg = static_cast<BaseConfig&>(*cfg);
-    this->is_cosine_ = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::COSINE);
+    const bool is_cosine = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::COSINE);
     auto dim = dataset->GetDim();
     auto train_rows = dataset->GetRows();
     auto data = dataset->GetTensor();
@@ -394,7 +422,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr da
     }
     auto refine_type = static_cast<RefineType>(refine_type_opt.value());
     // construct refiner
-    auto refine_metric = is_cosine_ ? metric::IP : base_cfg.metric_type.value();
+    auto refine_metric = is_cosine ? metric::IP : base_cfg.metric_type.value();
     // construct quant index and train:
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::TRAIN, dim);
     auto base_index_dim = dynamic_cast<BaseConfig*>(cfg.get())->dim.value();
@@ -402,27 +430,49 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr da
 
     LOG_KNOWHERE_DEBUG_ << "Generate Base Index with dim: " << base_index_dim << std::endl;
     auto [fp32_train_ds, _] =
-        ConvertToBaseIndexFp32DataSet<DataType>(dataset, this->is_cosine_, 0, train_rows, base_index_dim);
-    refine_offset_index_ = std::make_unique<DataViewIndexFlat>(
-        dim, datatype_v<DataType>, refine_metric, this->view_data_op_, is_cosine_, refine_type, build_thread_num);
+        ConvertToBaseIndexFp32DataSet<DataType>(dataset, is_cosine, 0, train_rows, base_index_dim);
+    if (fp32_train_ds == nullptr) {
+        return Status::invalid_args;
+    }
+    // Stage the refiner locally and publish refine_offset_index_ / is_cosine_ only
+    // after both refiner training and base_index_->Train() succeed. Leaving
+    // refine_offset_index_ non-null on a failed first Train() would permanently block
+    // retries and cause Add() to treat the node as trained.
+    auto prepared_refiner = std::make_shared<DataViewIndexFlat>(
+        dim, datatype_v<DataType>, refine_metric, this->view_data_op_, is_cosine, refine_type, build_thread_num);
     try {
-        refine_offset_index_->Train(train_rows, data, use_knowhere_build_pool);
+        prepared_refiner->Train(train_rows, data, use_knowhere_build_pool);
     } catch (const std::exception& e) {
         LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
         return Status::internal_error;
     }
-    return base_index_->Train(fp32_train_ds, cfg,
-                              use_knowhere_build_pool);  // train not need base_index_lock_, all add and search will
-                                                         // fail if train not called before
+    RETURN_IF_ERROR(base_index_->Train(fp32_train_ds, cfg,
+                                       use_knowhere_build_pool));  // train not need base_index_lock_, all add and
+                                                                   // search will fail if train not called before
+    this->is_cosine_ = is_cosine;
+    this->refine_offset_index_ = std::move(prepared_refiner);
+    return Status::success;
 }
 
 template <typename DataType, typename BaseIndexNode>
 Status
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Add(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
                                                            bool use_knowhere_build_pool) {
+    if (this->base_index_ == nullptr || this->refine_offset_index_ == nullptr) {
+        return Status::index_not_trained;
+    }
+    if (dataset == nullptr || cfg == nullptr || dataset->GetRows() < 0) {
+        return Status::invalid_args;
+    }
     auto rows = dataset->GetRows();
+    if (rows == 0) {
+        return Status::success;
+    }
     auto dim = dataset->GetDim();
     auto data = (const DataType*)dataset->GetTensor();
+    if (dim != this->refine_offset_index_->Dim() || data == nullptr) {
+        return Status::invalid_args;
+    }
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::TRAIN, dim);
     Status add_stat;
     for (auto blk_i = 0; blk_i < rows; blk_i += kBatchSize) {
@@ -452,36 +502,12 @@ Status
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AddEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
                                                                   const size_t* lims, size_t num_rows,
                                                                   bool use_knowhere_build_pool) {
-    if (emb_list_offset_ == nullptr || emb_list_offset_->offset.empty()) {
-        LOG_KNOWHERE_WARNING_ << "emb_list offset is empty, should call BuildEmbList first";
-        return Status::emb_list_inner_error;
+    if (this->base_index_ == nullptr || this->refine_offset_index_ == nullptr) {
+        return Status::index_not_trained;
     }
-
-    auto& config = static_cast<BaseConfig&>(*cfg);
-    auto original_metric_type = config.metric_type.value();
-    auto el_metric_type_or = get_el_metric_type(original_metric_type);
-    if (!el_metric_type_or.has_value()) {
-        LOG_KNOWHERE_WARNING_ << "Invalid metric type for emb_list: " << original_metric_type;
-        return Status::emb_list_inner_error;
-    }
-    auto el_metric_type = el_metric_type_or.value();
-    auto sub_metric_type_or = get_sub_metric_type(original_metric_type);
-    if (!sub_metric_type_or.has_value()) {
-        LOG_KNOWHERE_WARNING_ << "Invalid sub metric type for emb_list: " << original_metric_type;
-        return Status::emb_list_inner_error;
-    }
-    auto sub_metric_type = sub_metric_type_or.value();
-    config.metric_type = sub_metric_type;
-
-    {
-        FairWriteLockGuard guard(*this->base_index_lock_);
-        RETURN_IF_ERROR(this->AppendEmbListOffsetAndIdMap(lims, num_rows, GetEmbListCount(dataset)));
-    }
-
-    if (num_rows == 0) {
-        return Status::success;
-    }
-    return Add(dataset, std::move(cfg), use_knowhere_build_pool);
+    // Lock order: emb_list_lock_ (write) here -> base_index_lock_ (write inside Add).
+    return this->AddEmbListWithLock(*this->emb_list_lock_, dataset, std::move(cfg), lims, num_rows,
+                                    use_knowhere_build_pool);
 }
 
 template <typename DataType, typename BaseIndexNode>
@@ -544,7 +570,8 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::SearchEmbList(const DataS
                                                                      std::unique_ptr<Config> cfg,
                                                                      const BitsetView& bitset,
                                                                      milvus::OpContext* op_context) const {
-    FairReadLockGuard guard(*this->base_index_lock_);
+    // Lock order: emb_list_lock_ (read) here -> base_index_lock_ (read) inside Search().
+    FairReadLockGuard guard(*this->emb_list_lock_);
     return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
 }
 
