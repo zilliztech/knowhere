@@ -24,6 +24,7 @@
 #include "catch2/generators/catch_generators.hpp"
 #include "faiss/IndexIVFPQFastScan.h"
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
+#include "faiss/cppcontrib/knowhere/IndexIVFFlat.h"
 #include "faiss/cppcontrib/knowhere/IndexIVFPQFastScan.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
 #ifndef _MSC_VER
@@ -35,6 +36,8 @@
 #include "faiss/cppcontrib/knowhere/utils/binary_distances.h"
 #include "faiss/invlists/InvertedLists.h"
 #include "hnswlib/hnswalg.h"
+#include "index/clustering_config.h"
+#include "io/memory_io.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
@@ -43,6 +46,7 @@
 #include "knowhere/context.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/log.h"
+#include "knowhere/thread_pool.h"
 #include "simd/hook.h"
 #include "utils.h"
 
@@ -625,6 +629,115 @@ TEST_CASE("Test IVF SuperKMeans opt-out and low-dimensional fallback", "[float m
     REQUIRE(results.has_value());
     REQUIRE(results.value()->GetRows() == nq);
     REQUIRE(results.value()->GetDim() == topk);
+}
+
+TEST_CASE("CPU IVF coarse quantizer honors kmeans training options", "[ivf][kmeans_controls]") {
+    const auto name = GENERATE(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, knowhere::IndexEnum::INDEX_FAISS_IVFSQ8);
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    constexpr int64_t rows = 256, dim = 64, nlist = 4, nq = 4, topk = 3;
+    const auto dataset = GenDataSet(rows, dim, kSeed);
+    const auto queries = GenDataSet(nq, dim, kSeed + 1);
+    knowhere::Json json{{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                        {knowhere::meta::NUM_BUILD_THREAD, 1},
+                        {knowhere::meta::TOPK, topk},
+                        {knowhere::indexparam::NLIST, nlist},
+                        {knowhere::indexparam::NPROBE, nlist}};
+
+    faiss::cppcontrib::knowhere::IndexFlat quantizer(dim, faiss::METRIC_L2);
+    faiss::cppcontrib::knowhere::IndexIVFFlat reference(&quantizer, dim, nlist, faiss::METRIC_L2);
+    knowhere::ApplyClusteringConfig(reference.cp);
+    SECTION("Omitted controls keep legacy training and Faiss defaults") {
+        reference.cp.use_super_kmeans = true;
+    }
+    SECTION("Omitted controls keep legacy opt-out and Faiss defaults") {
+        json[knowhere::indexparam::USE_SUPER_KMEANS] = false;
+    }
+    SECTION("E-means with an omitted iteration count uses the Faiss epoch default") {
+        json[knowhere::indexparam::USE_SUPER_KMEANS] = false;
+        json[knowhere::indexparam::KMEANS_ALGO] = "emeans";
+        reference.cp.use_emeans = true;
+    }
+    SECTION("Explicit algorithm and iteration count") {
+        const std::string algo = GENERATE("kmeans", "superkmeans", "emeans");
+        json[knowhere::indexparam::USE_SUPER_KMEANS] = false;
+        json[knowhere::indexparam::KMEANS_ALGO] = algo;
+        json[knowhere::indexparam::KMEANS_N_ITERS] = 2;
+        reference.cp.use_super_kmeans = algo == "superkmeans";
+        reference.cp.use_emeans = algo == "emeans";
+        if (reference.cp.use_emeans) {
+            reference.cp.emeans_nepochs = 2;
+        } else {
+            reference.cp.niter = 2;
+        }
+    }
+
+    CAPTURE(name, json);
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version);
+    REQUIRE(index.has_value());
+    REQUIRE(index.value().Build(dataset, json) == knowhere::Status::success);
+    knowhere::BinarySet serialized;
+    REQUIRE(index.value().Serialize(serialized) == knowhere::Status::success);
+    const auto binary = serialized.GetByName(index.value().Type());
+    REQUIRE(binary != nullptr);
+    knowhere::MemoryIOReader reader(binary->data.get(), binary->size);
+    std::unique_ptr<faiss::Index> restored(faiss::cppcontrib::knowhere::read_index(&reader));
+    const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(restored.get());
+    REQUIRE(ivf != nullptr);
+    REQUIRE(ivf->quantizer->ntotal == nlist);
+
+    {
+        knowhere::ThreadPool::ScopedBuildOmpSetter omp_setter(1);
+        reference.train(rows, static_cast<const float*>(dataset->GetTensor()));
+    }
+    std::vector<float> centroids(nlist * dim);
+    ivf->quantizer->reconstruct_n(0, nlist, centroids.data());
+    for (size_t i = 0; i < centroids.size(); ++i) {
+        REQUIRE(centroids[i] == Catch::Approx(quantizer.get_xb()[i]).margin(1e-5));
+    }
+
+    const auto before = index.value().Search(queries, json, nullptr);
+    REQUIRE(before.has_value());
+    REQUIRE(index.value().Deserialize(serialized, json) == knowhere::Status::success);
+    const auto after = index.value().Search(queries, json, nullptr);
+    REQUIRE(after.has_value());
+    REQUIRE(std::equal(before.value()->GetIds(), before.value()->GetIds() + nq * topk, after.value()->GetIds()));
+}
+
+TEST_CASE("CPU IVF rejects unsupported coarse quantizer settings", "[ivf][kmeans_controls]") {
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    const auto name = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT;
+    knowhere::Json json{{knowhere::meta::METRIC_TYPE, knowhere::metric::L2}, {knowhere::indexparam::NLIST, 4}};
+    auto expected = knowhere::Status::invalid_args;
+    SECTION("Legacy SuperKMeans enabled") {
+        json[knowhere::indexparam::KMEANS_ALGO] = GENERATE("kmeans", "emeans");
+    }
+    SECTION("Unsupported algorithm") {
+        json[knowhere::indexparam::KMEANS_ALGO] = "unknown";
+    }
+    SECTION("Explicit SuperKMeans below the minimum dimension") {
+        json[knowhere::meta::DIM] = 16;
+        json[knowhere::indexparam::KMEANS_ALGO] = "superkmeans";
+    }
+    SECTION("Zero iterations") {
+        json[knowhere::indexparam::KMEANS_N_ITERS] = 0;
+        expected = knowhere::Status::out_of_range_in_json;
+    }
+    SECTION("Iteration count outside a 32-bit integer") {
+        json[knowhere::indexparam::KMEANS_N_ITERS] = GENERATE(-(INT64_C(1) << 32) + 1, INT64_C(1) << 32);
+        expected = knowhere::Status::out_of_range_in_json;
+    }
+
+    CAPTURE(json);
+    std::string message;
+    REQUIRE(knowhere::IndexStaticFaced<knowhere::fp32>::ConfigCheck(name, version, json, message) == expected);
+    REQUIRE_FALSE(message.empty());
+
+    // Build uses the actual dataset dimension even when the config omits it.
+    const auto dim = json.value(knowhere::meta::DIM, 64);
+    json.erase(knowhere::meta::DIM);
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version);
+    REQUIRE(index.has_value());
+    REQUIRE(index.value().Build(GenDataSet(256, dim, kSeed), json) == expected);
 }
 
 TEST_CASE("Test IVFPQFastScan early termination dispatch", "[ivfpq_fastscan][early_termination]") {
