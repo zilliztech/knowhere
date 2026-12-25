@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <new>
 #include <queue>
 #include <unordered_set>
 #include <utility>
@@ -22,6 +23,7 @@
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
 #include "io/memory_io.h"
+#include "knowhere/comp/rw_lock.h"
 #include "knowhere/context.h"
 #include "knowhere/log.h"
 #include "knowhere/range_util.h"
@@ -514,6 +516,102 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
 
     emb_list_offset_ = emb_list_strategy_->GetEmbListOffset();
     return Status::success;
+}
+
+Status
+IndexNode::AddEmbListWithLock(FairRWLock& lock, const DataSetPtr& dataset, std::shared_ptr<Config> cfg,
+                              const size_t* lims, size_t num_rows, bool use_knowhere_build_pool) {
+    if (!dataset || !cfg || !std::cmp_equal(dataset->GetRows(), num_rows)) {
+        return Status::invalid_args;
+    }
+    auto& config = static_cast<BaseConfig&>(*cfg);
+    if (!lims || !config.metric_type.has_value()) {
+        return Status::emb_list_inner_error;
+    }
+    auto metric = ParseEmbListMetric(config);
+    if (!metric.has_value()) {
+        return metric.error();
+    }
+    const auto num_el = dataset->Get<int64_t>(meta::EMB_LIST_COUNT);
+    if (num_el <= 0) {
+        return Status::invalid_args;
+    }
+    const auto append_el_count = static_cast<size_t>(num_el);
+
+    FairWriteLockGuard guard(lock);
+    if (emb_list_strategy_ && emb_list_strategy_->Type() != meta::EMB_LIST_STRATEGY_TOKENANN) {
+        return Status::not_implemented;
+    }
+    if (!emb_list_offset_ || emb_list_offset_->offset.empty()) {
+        return Status::emb_list_inner_error;
+    }
+    if (id_map_.type() == IdMap::Type::SEALED) {
+        return Status::invalid_args;  // Sealed readers do not take the EmbList lock.
+    }
+    const auto& offsets = emb_list_offset_->offset;
+    const auto old_vector_count = offsets.back();
+    if (num_rows > std::numeric_limits<size_t>::max() - old_vector_count ||
+        append_el_count > offsets.max_size() - offsets.size()) {
+        return Status::invalid_args;
+    }
+    const auto new_vector_count = old_vector_count + num_rows;
+    if (lims[0] != old_vector_count || lims[append_el_count] != new_vector_count ||
+        !std::is_sorted(lims, lims + append_el_count + 1)) {
+        return Status::emb_list_inner_error;
+    }
+    if (emb_list_strategy_ && emb_list_strategy_->NeedsBaseIndexIDMap()) {
+        const auto new_el_count = emb_list_offset_->num_el() + append_el_count;
+        if (id_map_.IsEnabled()) {
+            if (new_el_count > id_map_.InCount()) {
+                return Status::invalid_args;
+            }
+        } else if (new_el_count - 1 > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            return Status::invalid_args;
+        }
+        const auto size = id_map_.InToOutIds(IdMap::Domain::EMB_LIST).size();
+        if (size != old_vector_count && size != new_vector_count) {
+            return Status::invalid_args;
+        }
+    }
+
+    if (num_rows > 0) {
+        config.metric_type = metric.value().sub_metric_type;
+        RETURN_IF_ERROR(Add(dataset, std::move(cfg), use_knowhere_build_pool));
+    }
+    RETURN_IF_ERROR(AppendEmbListOffsetAndIdMap(lims, num_rows, append_el_count));
+    return Status::success;
+}
+
+Status
+IndexNode::AppendEmbListOffsetAndIdMap(const size_t* lims, size_t append_row_count, size_t append_el_count) {
+    auto& offsets = emb_list_offset_->offset;
+    const auto old_el_count = emb_list_offset_->num_el();
+    try {
+        offsets.insert(offsets.end(), lims + 1, lims + append_el_count + 1);
+        if (append_row_count == 0 || !emb_list_strategy_ || !emb_list_strategy_->NeedsBaseIndexIDMap() ||
+            id_map_.InToOutIds(IdMap::Domain::EMB_LIST).size() == offsets.back()) {
+            return Status::success;
+        }
+        if (id_map_.type() == IdMap::Type::DISABLED) {
+            // Plain indexes use fixed storage. Prepared bitsets retain the previous array.
+            id_map_.FinalizeEmbListIds(offsets.data(), emb_list_offset_->num_el());
+        } else {
+            // AppendEmbListIds takes batch-relative offsets.
+            std::vector<size_t> local_lims(append_el_count + 1);
+            for (size_t i = 1; i <= append_el_count; ++i) {
+                local_lims[i] = lims[i] - lims[0];
+            }
+            id_map_.AppendEmbListIds(old_el_count, local_lims.data(), append_el_count);
+        }
+        return Status::success;
+    } catch (const std::bad_alloc&) {
+        offsets.resize(old_el_count + 1);
+        return Status::malloc_error;
+    } catch (const std::exception& e) {
+        offsets.resize(old_el_count + 1);
+        LOG_KNOWHERE_WARNING_ << "Invalid EmbList id map: " << e.what();
+        return Status::invalid_args;
+    }
 }
 
 IndexNode::EmbListMetaHeader

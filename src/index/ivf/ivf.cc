@@ -67,6 +67,9 @@ struct IndexDispatch<faiss::cppcontrib::knowhere::IndexIVFFlat> {
 
 template <typename DataType, typename IndexType>
 class IvfIndexNode : public IndexNode {
+    static constexpr bool kSupportsEmbList = std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexIVFFlat> ||
+                                             std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexIVFFlatCC>;
+
  public:
     IvfIndexNode(const int32_t version, const Object& object) : IndexNode(version), index_(nullptr) {
         static_assert(std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexIVFFlat> ||
@@ -94,8 +97,7 @@ class IvfIndexNode : public IndexNode {
     Status
     BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, const size_t* lims, size_t num_rows,
                  size_t num_el, bool use_knowhere_build_pool, milvus::OpContext* op_context) override {
-        if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexIVFFlat> ||
-                      std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexIVFFlatCC>) {
+        if constexpr (kSupportsEmbList) {
             return IndexNode::BuildEmbList(dataset, std::move(cfg), lims, num_rows, num_el, use_knowhere_build_pool,
                                            op_context);
         }
@@ -113,6 +115,35 @@ class IvfIndexNode : public IndexNode {
     expected<DataSetPtr>
     Search(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset,
            milvus::OpContext* op_context) const override;
+
+    expected<PreparedBitset>
+    PrepareBitset(BitsetView bitset) const override {
+        if constexpr (kSupportsEmbList) {
+            if (bitset.num_bits() != 0 && IsGrowingEmbList()) {
+                FairReadLockGuard guard(*this->base_index_lock_);
+                auto prepared = IndexNode::PrepareBitset(bitset);
+                if (prepared.has_value() && prepared.value().bitset.has_out_ids()) {
+                    // An append can occur between filter preparation and EmbList search.
+                    prepared.value().bitset.set_require_id_boundary(true);
+                }
+                return prepared;
+            }
+        }
+        return IndexNode::PrepareBitset(bitset);
+    }
+
+    expected<DataSetPtr>
+    GetEmbListByIds(const DataSetPtr dataset, const std::string& metric_type,
+                    milvus::OpContext* op_context) const override {
+        if constexpr (kSupportsEmbList) {
+            if (IsGrowingEmbList()) {
+                FairReadLockGuard guard(*this->base_index_lock_);
+                return IndexNode::GetEmbListByIds(dataset, metric_type, op_context);
+            }
+        }
+        return IndexNode::GetEmbListByIds(dataset, metric_type, op_context);
+    }
+
     expected<DataSetPtr>
     SearchEmbList(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset,
                   milvus::OpContext* op_context) const override;
@@ -865,41 +896,15 @@ template <typename DataType, typename IndexType>
 Status
 IvfIndexNode<DataType, IndexType>::AddEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, const size_t* lims,
                                               size_t num_rows, bool use_knowhere_build_pool) {
+    if constexpr (!kSupportsEmbList) {
+        return Status::not_implemented;
+    }
     if (!this->index_) {
         LOG_KNOWHERE_ERROR_ << "Can not add data to empty IVF index.";
         return Status::empty_index;
     }
-
-    if (emb_list_offset_ == nullptr || emb_list_offset_->offset.empty()) {
-        LOG_KNOWHERE_WARNING_ << "emb_list offset is empty, should call BuildEmbList first";
-        return Status::emb_list_inner_error;
-    }
-
-    auto& config = static_cast<BaseConfig&>(*cfg);
-    auto original_metric_type = config.metric_type.value();
-    auto el_metric_type_or = get_el_metric_type(original_metric_type);
-    if (!el_metric_type_or.has_value()) {
-        LOG_KNOWHERE_WARNING_ << "Invalid metric type for emb_list: " << original_metric_type;
-        return Status::emb_list_inner_error;
-    }
-    auto el_metric_type = el_metric_type_or.value();
-    auto sub_metric_type_or = get_sub_metric_type(original_metric_type);
-    if (!sub_metric_type_or.has_value()) {
-        LOG_KNOWHERE_WARNING_ << "Invalid sub metric type for emb_list: " << original_metric_type;
-        return Status::emb_list_inner_error;
-    }
-    auto sub_metric_type = sub_metric_type_or.value();
-    config.metric_type = sub_metric_type;
-
-    {
-        FairWriteLockGuard guard(*this->base_index_lock_);
-        RETURN_IF_ERROR(this->AppendEmbListOffsetAndIdMap(lims, num_rows, GetEmbListCount(dataset)));
-    }
-
-    if (num_rows == 0) {
-        return Status::success;
-    }
-    return Add(dataset, std::move(cfg), use_knowhere_build_pool);
+    return this->AddEmbListWithLock(*this->base_index_lock_, dataset, std::move(cfg), lims, num_rows,
+                                    use_knowhere_build_pool);
 }
 
 template <typename DataType, typename IndexType>
@@ -1192,7 +1197,12 @@ template <typename DataType, typename IndexType>
 expected<DataSetPtr>
 IvfIndexNode<DataType, IndexType>::SearchEmbList(const DataSetPtr dataset, std::unique_ptr<Config> cfg,
                                                  const BitsetView& bitset, milvus::OpContext* op_context) const {
-    FairReadLockGuard guard(*this->base_index_lock_);
+    if constexpr (kSupportsEmbList) {
+        if (IsGrowingEmbList()) {
+            FairReadLockGuard guard(*this->base_index_lock_);
+            return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
+        }
+    }
     return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
 }
 

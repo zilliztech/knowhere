@@ -9,9 +9,12 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <thread>
+#include <vector>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
@@ -23,8 +26,12 @@
 #include "knowhere/bitsetview_idselector.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/knowhere_check.h"
+#include "knowhere/comp/rw_lock.h"
 #include "knowhere/index/index_factory.h"
+#include "knowhere/object.h"
 #include "knowhere/utils.h"
+#include "simd/hook.h"
+#include "test_countdown_latch.h"
 #include "utils.h"
 
 TEST_CASE("Test Build Search Concurrency", "[Concurrency]") {
@@ -504,4 +511,231 @@ TEST_CASE("Test IVFFLAT_CC ensure topk with restrictive bitset", "[ivfflat_cc]")
     for (const bool is_found : found) {
         CHECK(is_found);
     }
+}
+
+TEST_CASE("FairRWLock wakes queued writers and readers", "[Concurrency][rw_lock]") {
+    knowhere::FairRWLock lock;
+    knowhere::test::CountdownLatch ready(8);
+    std::vector<std::thread> workers;
+    constexpr int rounds = 100;
+    int writes = 0;
+    std::atomic<int> reads{0};
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&] {
+            ready.arrive_and_wait();
+            for (int j = 0; j < rounds; ++j) {
+                knowhere::FairWriteLockGuard guard(lock);
+                ++writes;
+                std::this_thread::yield();
+            }
+        });
+        workers.emplace_back([&] {
+            ready.arrive_and_wait();
+            for (int j = 0; j < rounds; ++j) {
+                knowhere::FairReadLockGuard guard(lock);
+                ++reads;
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    REQUIRE(writes == 4 * rounds);
+    REQUIRE(reads.load() == 4 * rounds);
+}
+
+TEST_CASE("Growing EmbList searches keep their filter while lists are appended", "[Concurrency][emblist]") {
+    using namespace knowhere;
+    const auto type = GENERATE(as<std::string>{}, IndexEnum::INDEX_FAISS_IVFFLAT_CC, IndexEnum::INDEX_FAISS_SCANN_DVR);
+    const bool nullable = GENERATE(false, true);
+    CAPTURE(type, nullable);
+    const bool dvr = type == IndexEnum::INDEX_FAISS_SCANN_DVR;
+    if (dvr && !faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+
+    constexpr int dim = 16;
+    constexpr int list_size = 64;
+    constexpr int batches = 12;
+    constexpr int rows = batches * 2 * list_size;
+    // Keep the backing vectors and absolute offsets stable for every batch and DVR callback.
+    auto data = GenEmbListDataSet(rows, dim, 717, list_size);
+    auto parts = SplitEmbListDataSet<fp32>(data, batches, list_size);
+    const auto* raw = static_cast<const float*>(data->GetTensor());
+    ViewDataOp view = [raw](size_t id) { return raw + id * dim; };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto created = IndexFactory::Instance().Create<fp32>(type, version, Pack(view));
+    REQUIRE(created.has_value());
+    auto index = std::move(created.value());
+    Json json = {{meta::METRIC_TYPE, metric::MAX_SIM_L2},
+                 {meta::DIM, dim},
+                 {meta::TOPK, 1},
+                 {indexparam::NLIST, 1},
+                 {indexparam::NPROBE, 1},
+                 {meta::NUM_BUILD_THREAD, 1}};
+    if (dvr) {
+        json[indexparam::SUB_DIM] = 2;
+        json[indexparam::REFINE_RATIO] = 4.0f;
+    } else {
+        json[indexparam::SSIZE] = 48;
+    }
+    const int32_t ids[] = {1, 3};
+    const size_t public_count = nullable ? 4 : 2;
+    if (nullable) {
+        for (auto& part : parts) {
+            part->SetIdMapData(IdMapData::FromIds(ids, 2, public_count));
+        }
+    }
+    REQUIRE(index.Build(parts.front(), json, false, BuildOptions{.growing = true}) == Status::success);
+    REQUIRE(index.Node()->GetIdMap().type() == (nullable ? IdMap::Type::GROWING : IdMap::Type::DISABLED));
+
+    const uint8_t visible = 0;
+    auto prefix = index.Node()->PrepareBitset(BitsetView(&visible, public_count));
+    REQUIRE(prefix.has_value());
+    REQUIRE(prefix.value().bitset.count() == 0);
+    REQUIRE_FALSE(prefix.value().bitset.empty());
+
+    const size_t query_lims[] = {0, 1};
+    auto query = knowhere::GenDataSet(1, dim, raw + (rows - 1) * dim);
+    query->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(query_lims));
+    query->Set(meta::EMB_LIST_COUNT, int64_t{1});
+    const int64_t first = nullable ? 1 : 0;
+    const int64_t second = nullable ? 3 : 1;
+    knowhere::test::CountdownLatch start(3);
+    auto read = [&](uint8_t bits, int64_t expected_id) {
+        const BitsetView filter(&bits, public_count);
+        auto selected = GenIdsDataSet(1, &expected_id);
+        start.arrive_and_wait();
+        for (int i = 0; i < 20; ++i) {
+            auto result = index.Search(query, json, filter);
+            if (!result.has_value() || result.value()->GetIds()[0] != expected_id) {
+                return false;
+            }
+            auto lists = index.GetEmbListByIds(selected, metric::MAX_SIM_L2);
+            if (dvr) {
+                if (lists.has_value() || lists.error() != Status::not_implemented) {
+                    return false;
+                }
+            } else {
+                const auto* lims =
+                    lists.has_value() ? lists.value()->Get<const size_t*>(meta::EMB_LIST_OFFSET) : nullptr;
+                if (!lims || lists.value()->GetRows() != 1 || lims[1] != list_size) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    auto reader1 = std::async(std::launch::async, read, 1 << second, first);
+    auto reader2 = std::async(std::launch::async, read, 1 << first, second);
+    start.arrive_and_wait();
+    for (size_t i = 1; i < parts.size(); ++i) {
+        REQUIRE(index.Add(parts[i], json, false) == Status::success);
+    }
+    REQUIRE(reader1.get());
+    REQUIRE(reader2.get());
+    REQUIRE(index.Count() == rows);
+
+    // Replay prepare -> append -> search without preparing a fresh filter. The exact match is in the last list.
+    if (dvr) {
+        json[indexparam::RETRIEVAL_ANN_RATIO] = 1.0f;
+        json[indexparam::REFINE_RATIO] = static_cast<float>(rows);
+    }
+    auto cfg = index.Node()->CreateConfig();
+    REQUIRE(Config::FormatAndCheck(*cfg, json) == Status::success);
+    cfg->CaptureRawJson(json);
+    REQUIRE(Config::Load(*cfg, json, SEARCH) == Status::success);
+    auto bounded = index.Node()->SearchEmbListIfNeed(query, std::move(cfg), prefix.value().bitset);
+    REQUIRE(bounded.has_value());
+    const auto id = bounded.value()->GetIds()[0];
+    REQUIRE((id == first || id == second));
+    auto unfiltered = index.Search(query, json, nullptr);
+    REQUIRE(unfiltered.has_value());
+    REQUIRE(unfiltered.value()->GetIds()[0] == static_cast<int64_t>(batches * public_count - 1));
+}
+
+TEST_CASE("IVF_FLAT_CC rejects invalid EmbList offsets before adding vectors", "[ivf][emblist]") {
+    using namespace knowhere;
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto created = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_IVFFLAT_CC, version);
+    REQUIRE(created.has_value());
+    auto index = std::move(created.value());
+    const Json json = {
+        {meta::METRIC_TYPE, metric::MAX_SIM_L2}, {meta::DIM, 16}, {indexparam::NLIST, 1}, {indexparam::SSIZE, 48}};
+    auto data = GenEmbListDataSet(256, 16, 42, 64);
+    auto parts = SplitEmbListDataSet<fp32>(data, 2, 64);
+    REQUIRE(index.Build(parts[0], json, false) == Status::success);
+    const int64_t ids[] = {0, 1, 2, 3};
+    auto check_offsets = [&](int64_t count) {
+        REQUIRE(index.Count() == count * 64);
+        auto result = index.GetEmbListByIds(GenIdsDataSet(4, ids), metric::MAX_SIM_L2);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetRows() == count);
+        const auto* offsets = result.value()->Get<const size_t*>(meta::EMB_LIST_OFFSET);
+        REQUIRE(offsets != nullptr);
+        for (int64_t i = 0; i <= count; ++i) {
+            REQUIRE(offsets[i] == static_cast<size_t>(i * 64));
+        }
+    };
+    parts[1]->Set(meta::EMB_LIST_COUNT, int64_t{0});
+    REQUIRE(index.Add(parts[1], json, false) == Status::invalid_args);
+    check_offsets(2);
+    parts[1]->Set(meta::EMB_LIST_COUNT, int64_t{2});
+    const auto* valid = parts[1]->Get<const size_t*>(meta::EMB_LIST_OFFSET);
+    const size_t invalid[][3] = {{127, 192, 256}, {128, 127, 256}, {128, 192, 255}};
+    for (const auto& lims : invalid) {
+        parts[1]->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(lims));
+        REQUIRE(index.Add(parts[1], json, false) == Status::emb_list_inner_error);
+        check_offsets(2);
+    }
+    parts[1]->Set(meta::EMB_LIST_OFFSET, valid);
+    REQUIRE(index.Add(parts[1], json, false) == Status::success);
+    check_offsets(4);
+}
+
+TEST_CASE("Growing IVF_FLAT_CC rejects EmbList batches with too few valid IDs", "[ivf][emblist]") {
+    using namespace knowhere;
+    const bool empty_lists = GENERATE(false, true);
+    CAPTURE(empty_lists);
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto created = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_IVFFLAT_CC, version);
+    REQUIRE(created.has_value());
+    auto index = std::move(created.value());
+    const Json json = {
+        {meta::METRIC_TYPE, metric::MAX_SIM_L2}, {meta::DIM, 16}, {indexparam::NLIST, 1}, {indexparam::SSIZE, 48}};
+    auto data = GenEmbListDataSet(256, 16, 42, 64);
+    auto parts = SplitEmbListDataSet<fp32>(data, 2, 64);
+    const int32_t ids[] = {1, 3};
+    parts[0]->SetIdMapData(IdMapData::FromIds(ids, 2, 4));
+    REQUIRE(index.Build(parts[0], json, false, BuildOptions{.growing = true}) == Status::success);
+    REQUIRE(index.Count() == 128);
+
+    const size_t empty_lims[] = {128, 128, 128};
+    if (empty_lists) {
+        parts[1]->SetRows(0);
+        parts[1]->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(empty_lims));
+    }
+    parts[1]->SetIdMapData(IdMapData::FromIds(ids, 1, 2));
+    REQUIRE(index.Add(parts[1], json, false) == Status::invalid_args);
+    REQUIRE(index.Count() == 128);
+}
+
+TEST_CASE("Plain HNSW TokenANN treats an all-visible EmbList bitmap as empty", "[hnsw][emblist]") {
+    using namespace knowhere;
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto created = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_HNSW, version);
+    REQUIRE(created.has_value());
+    auto index = std::move(created.value());
+    const Json json = {{meta::METRIC_TYPE, metric::MAX_SIM_L2},
+                       {meta::DIM, 16},
+                       {indexparam::HNSW_M, 16},
+                       {indexparam::EFCONSTRUCTION, 96}};
+    auto data = GenEmbListDataSet(128, 16, 42, 64);
+    REQUIRE(index.Build(data, json, false) == Status::success);
+
+    const uint8_t visible = 0;
+    auto prepared = index.Node()->PrepareBitset(BitsetView(&visible, 2));
+    REQUIRE(prepared.has_value());
+    REQUIRE(prepared.value().bitset.has_out_ids());
+    REQUIRE(prepared.value().bitset.empty());
 }
