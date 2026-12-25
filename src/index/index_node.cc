@@ -22,6 +22,7 @@
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
 #include "io/memory_io.h"
+#include "knowhere/comp/rw_lock.h"
 #include "knowhere/context.h"
 #include "knowhere/log.h"
 #include "knowhere/range_util.h"
@@ -456,6 +457,268 @@ IndexNode::GetEmbListByStorageIds(const DataSetPtr dataset, const std::string& m
 
 // NOLINTEND(google-default-arguments)
 
+namespace {
+
+// Validates incoming nullable IdMapData without mutating IdMap, returning the
+// valid entry count or Status::invalid_args on malformed data.
+expected<size_t>
+TryValidateIncomingIdMap(const IdMapData& data, size_t base_out_count) {
+    try {
+        return IdMap::ValidateIncomingData(data, base_out_count);
+    } catch (const std::exception& e) {
+        LOG_KNOWHERE_WARNING_ << "invalid emb_list id map data: " << e.what();
+        return expected<size_t>::Err(Status::invalid_args, e.what());
+    }
+}
+
+Status
+TryAddIdMapData(IdMap& id_map, const IdMapData& data) {
+    try {
+        id_map.AddFromData(data);
+    } catch (const std::exception& e) {
+        LOG_KNOWHERE_WARNING_ << "invalid emb_list id map data: " << e.what();
+        return Status::invalid_args;
+    }
+    return Status::success;
+}
+
+Status
+ValidateEmbListOffsets(const std::shared_ptr<EmbListOffset>& emb_list_offset, const size_t* lims,
+                       size_t append_row_count, size_t append_el_count) {
+    if (emb_list_offset == nullptr || emb_list_offset->offset.empty()) {
+        LOG_KNOWHERE_WARNING_ << "emb_list offset is empty, should call BuildEmbList first";
+        return Status::emb_list_inner_error;
+    }
+    if (lims == nullptr) {
+        LOG_KNOWHERE_WARNING_ << "Could not find emb list offset from dataset, but metric type is emb_list";
+        return Status::emb_list_inner_error;
+    }
+    if (append_el_count == 0) {
+        LOG_KNOWHERE_WARNING_ << "emb list offsets and a positive list count are required";
+        return Status::invalid_args;
+    }
+    const auto old_vector_count = emb_list_offset->offset.back();
+    if (append_row_count > std::numeric_limits<size_t>::max() - old_vector_count) {
+        LOG_KNOWHERE_WARNING_ << "emb list vector count overflow";
+        return Status::invalid_args;
+    }
+    const auto new_vector_count = old_vector_count + append_row_count;
+    if (lims[0] != old_vector_count) {
+        LOG_KNOWHERE_WARNING_ << "emb list offset is not continuous";
+        return Status::emb_list_inner_error;
+    }
+    for (size_t i = 1; i <= append_el_count; ++i) {
+        if (lims[i] < lims[i - 1]) {
+            LOG_KNOWHERE_WARNING_ << "emb list offset is not increasing";
+            return Status::emb_list_inner_error;
+        }
+    }
+    if (lims[append_el_count] != new_vector_count) {
+        LOG_KNOWHERE_WARNING_ << "emb list offset should end with the total_cnt of the whole index";
+        return Status::emb_list_inner_error;
+    }
+    return Status::success;
+}
+
+}  // namespace
+
+Status
+IndexNode::ValidateEmbListAppend(const DataSetPtr& dataset, const size_t* lims, size_t append_row_count,
+                                 size_t append_el_count) const {
+    RETURN_IF_ERROR(ValidateEmbListOffsets(emb_list_offset_, lims, append_row_count, append_el_count));
+    const auto old_el_count = emb_list_offset_->num_el();
+    const auto old_vector_count = emb_list_offset_->offset.back();
+
+    const auto& id_map = GetIdMap();
+    const auto has_id_map_data = dataset != nullptr && dataset->HasIdMapData();
+    if (!has_id_map_data) {
+        if (id_map.IsEnabled()) {
+            LOG_KNOWHERE_WARNING_ << "mapped id map requires id map data for every build/add batch";
+            return Status::invalid_args;
+        }
+    } else {
+        if (id_map.IsEnabled()) {
+            if (id_map.type() != IdMap::Type::GROWING) {
+                LOG_KNOWHERE_WARNING_ << "emb_list append requires growing id map storage";
+                return Status::invalid_args;
+            }
+            if (old_vector_count > 0 && !id_map.HasVectorMap()) {
+                LOG_KNOWHERE_WARNING_ << "cannot append id map data to a plain index";
+                return Status::invalid_args;
+            }
+            if (id_map.InCount() != old_el_count) {
+                LOG_KNOWHERE_WARNING_ << "emb_list id map valid count (" << id_map.InCount()
+                                      << ") does not match existing list count (" << old_el_count << ")";
+                return Status::invalid_args;
+            }
+        } else if (old_vector_count > 0 || old_el_count > 0) {
+            LOG_KNOWHERE_WARNING_ << "cannot append id map data to a plain index";
+            return Status::invalid_args;
+        }
+        const auto base_out_count = id_map.IsEnabled() ? id_map.OutCount() : 0;
+        auto valid_or = TryValidateIncomingIdMap(dataset->GetIdMapData(), base_out_count);
+        if (!valid_or.has_value()) {
+            return valid_or.error();
+        }
+        if (valid_or.value() != append_el_count) {
+            LOG_KNOWHERE_WARNING_ << "emb_list id map valid count (" << valid_or.value()
+                                  << ") does not match EMB_LIST_COUNT (" << append_el_count << ")";
+            return Status::invalid_args;
+        }
+    }
+
+    if (emb_list_strategy_ != nullptr && emb_list_strategy_->NeedsBaseIndexIDMap()) {
+        const auto& ebl_ids = id_map.InToOutIds(IdMap::Domain::EMB_LIST);
+        if (ebl_ids.size() != old_vector_count) {
+            LOG_KNOWHERE_WARNING_ << "invalid emb_list external id map size: " << ebl_ids.size()
+                                  << ", expected: " << old_vector_count;
+            return Status::invalid_args;
+        }
+        if (append_row_count > 0 && id_map.type() != IdMap::Type::GROWING &&
+            !(has_id_map_data && !id_map.IsEnabled() && old_vector_count == 0)) {
+            LOG_KNOWHERE_WARNING_ << "emb_list append requires growing id map storage";
+            return Status::invalid_args;
+        }
+    }
+    return Status::success;
+}
+
+Status
+IndexNode::AppendEmbListOffsetAndIdMap(const size_t* lims, size_t append_row_count, size_t append_el_count) {
+    RETURN_IF_ERROR(ValidateEmbListOffsets(emb_list_offset_, lims, append_row_count, append_el_count));
+    const auto old_el_count = emb_list_offset_->num_el();
+    const auto old_vector_count = emb_list_offset_->offset.back();
+    const auto new_vector_count = old_vector_count + append_row_count;
+
+    auto& offsets = emb_list_offset_->offset;
+    if (offsets.size() + append_el_count > offsets.capacity()) {
+        offsets.reserve(offsets.size() + std::max(offsets.size(), append_el_count));
+    }
+
+    auto& id_map = GetIdMap();
+    if (emb_list_strategy_ != nullptr && emb_list_strategy_->NeedsBaseIndexIDMap()) {
+        const auto& ebl_ids = id_map.InToOutIds(IdMap::Domain::EMB_LIST);
+        if (ebl_ids.size() != old_vector_count && ebl_ids.size() != new_vector_count) {
+            LOG_KNOWHERE_WARNING_ << "invalid emb_list external id map size: " << ebl_ids.size()
+                                  << ", expected: " << old_vector_count << " or " << new_vector_count;
+            return Status::invalid_args;
+        }
+        if (append_row_count > 0 && ebl_ids.size() == old_vector_count) {
+            try {
+                // Extend the vector -> public-list map for this append batch.
+                id_map.AppendEmbListIds(static_cast<int64_t>(old_el_count), lims,
+                                        static_cast<int64_t>(append_el_count));
+            } catch (const std::exception& e) {
+                LOG_KNOWHERE_WARNING_ << "invalid emb_list external id map: " << e.what();
+                return Status::invalid_args;
+            }
+        }
+    }
+    offsets.insert(offsets.end(), lims + 1, lims + append_el_count + 1);
+    return Status::success;
+}
+
+Status
+IndexNode::AddEmbListIfNeed(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) {
+    if (cfg == nullptr) {
+        return Status::invalid_args;
+    }
+    auto& config = static_cast<BaseConfig&>(*cfg);
+    if (!config.metric_type.has_value() || !get_el_metric_type(config.metric_type.value()).has_value()) {
+        if (emb_list_offset_ != nullptr) {
+            return Status::invalid_args;
+        }
+        return Add(dataset, std::move(cfg), use_knowhere_build_pool);
+    }
+    if (dataset == nullptr) {
+        LOG_KNOWHERE_WARNING_ << "Dataset is nullptr, but metric type is emb_list, need emb_list_offset from dataset";
+        return Status::emb_list_inner_error;
+    }
+    if (dataset->GetRows() < 0) {
+        return Status::invalid_args;
+    }
+    const size_t* lims = dataset->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+    if (lims == nullptr) {
+        // All-null growing EmbList batch (rows == 0, no EMB_LIST_OFFSET, 0 valid
+        // lists in IdMapData) advances nullable IdMap without touching vectors,
+        // symmetric with all-null Build.
+        if (dataset->GetRows() == 0 && dataset->HasIdMapData()) {
+            auto& id_map = GetIdMap();
+            const auto base_out_count = id_map.IsEnabled() ? id_map.OutCount() : 0;
+            auto valid_or = TryValidateIncomingIdMap(dataset->GetIdMapData(), base_out_count);
+            if (!valid_or.has_value()) {
+                return valid_or.error();
+            }
+            if (valid_or.value() == 0) {
+                if (id_map.IsEnabled() && id_map.type() != IdMap::Type::GROWING) {
+                    return Status::invalid_args;
+                }
+                if (!id_map.IsEnabled() && Count() == 0) {
+                    SetIdMapType(IdMap::Type::GROWING);
+                }
+                if (!id_map.IsEnabled() || (Count() > 0 && !id_map.HasVectorMap())) {
+                    return Status::invalid_args;
+                }
+                return TryAddIdMapData(id_map, dataset->GetIdMapData());
+            }
+        }
+        LOG_KNOWHERE_WARNING_ << "Could not find emb list offset from dataset, but metric type is emb_list";
+        return Status::emb_list_inner_error;
+    }
+    return AddEmbList(dataset, std::move(cfg), lims, static_cast<size_t>(dataset->GetRows()), use_knowhere_build_pool);
+}
+
+Status
+IndexNode::AddEmbListWithLock(FairRWLock& lock, const DataSetPtr& dataset, std::shared_ptr<Config> cfg,
+                              const size_t* lims, size_t num_rows, bool use_knowhere_build_pool) {
+    if (dataset == nullptr || cfg == nullptr || std::cmp_not_equal(dataset->GetRows(), num_rows)) {
+        return Status::invalid_args;
+    }
+    if (num_rows > 0 && (dataset->GetDim() != Dim() || dataset->GetTensor() == nullptr)) {
+        return Status::invalid_args;
+    }
+
+    auto& config = static_cast<BaseConfig&>(*cfg);
+    if (!config.metric_type.has_value()) {
+        return Status::emb_list_inner_error;
+    }
+    auto metric_info_or = ParseEmbListMetric(config);
+    if (!metric_info_or.has_value()) {
+        return metric_info_or.error();
+    }
+    const auto num_el = dataset->Get<int64_t>(meta::EMB_LIST_COUNT);
+    if (num_el <= 0) {
+        LOG_KNOWHERE_WARNING_ << "emb_list dataset must provide a positive EMB_LIST_COUNT";
+        return Status::invalid_args;
+    }
+    const auto append_el_count = static_cast<size_t>(num_el);
+    config.metric_type = metric_info_or.value().sub_metric_type;
+
+    // Hold the node's EmbList write lock across validate -> Add -> metadata commit
+    // so concurrent SearchEmbList() never observes vectors without matching offsets
+    // or IdMap entries, and a failed Add() leaves both untouched for retry.
+    FairWriteLockGuard guard(lock);
+    RETURN_IF_ERROR(ValidateEmbListAppend(dataset, lims, num_rows, append_el_count));
+    // Reserve offset capacity before backend Add() so AppendEmbListOffsetAndIdMap
+    // cannot throw while appending offsets.
+    auto& offsets = emb_list_offset_->offset;
+    if (offsets.size() + append_el_count > offsets.capacity()) {
+        offsets.reserve(offsets.size() + std::max(offsets.size(), append_el_count));
+    }
+    const auto old_vector_count = offsets.back();
+    if (num_rows > 0) {
+        RETURN_IF_ERROR(Add(dataset, std::move(cfg), use_knowhere_build_pool));
+    }
+    auto& id_map = GetIdMap();
+    if (dataset->HasIdMapData()) {
+        if (!id_map.IsEnabled() && old_vector_count == 0) {
+            SetIdMapType(IdMap::Type::GROWING);
+        }
+        RETURN_IF_ERROR(TryAddIdMapData(id_map, dataset->GetIdMapData()));
+    }
+    return AppendEmbListOffsetAndIdMap(lims, num_rows, append_el_count);
+}
+
 Status
 IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, const size_t* lims, size_t num_rows,
                         size_t num_el, bool use_knowhere_build_pool, milvus::OpContext* op_context) {
@@ -465,8 +728,24 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
     if (!metric_info_or.has_value()) {
         return metric_info_or.error();
     }
-    el_metric_type_ = metric_info_or.value().el_metric_type;
+    auto el_metric_type = metric_info_or.value().el_metric_type;
     auto sub_metric_type = metric_info_or.value().sub_metric_type;
+
+    // For nullable EmbList builds, verify valid list count matches EMB_LIST_COUNT
+    // before running expensive backend Build().
+    if (dataset != nullptr && dataset->HasIdMapData()) {
+        const auto& id_map = GetIdMap();
+        const auto base_out_count = id_map.type() == IdMap::Type::GROWING ? id_map.OutCount() : 0;
+        auto valid_or = TryValidateIncomingIdMap(dataset->GetIdMapData(), base_out_count);
+        if (!valid_or.has_value()) {
+            return valid_or.error();
+        }
+        if (valid_or.value() != num_el) {
+            LOG_KNOWHERE_WARNING_ << "emb_list id map valid count (" << valid_or.value()
+                                  << ") does not match EMB_LIST_COUNT (" << num_el << ")";
+            return Status::invalid_args;
+        }
+    }
 
     EmbListOffset doc_offset(lims, num_rows, num_el);
 
@@ -484,16 +763,16 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
         return build_data_or.error();
     }
 
-    emb_list_strategy_ = std::move(strategy);
     config.metric_type = sub_metric_type;
 
-    LOG_KNOWHERE_INFO_ << "Build EmbList-Index with strategy: " << strategy_type << ", metric type: " << el_metric_type_
+    LOG_KNOWHERE_INFO_ << "Build EmbList-Index with strategy: " << strategy_type << ", metric type: " << el_metric_type
                        << ", sub metric type: " << sub_metric_type;
     if (build_data_or.value().has_value()) {
         RETURN_IF_ERROR(Build(build_data_or.value().value(), cfg, use_knowhere_build_pool, op_context));
     }
 
-    if (emb_list_strategy_->NeedsRawVectorStorage()) {
+    std::shared_ptr<::faiss::IndexFlat> prepared_raw_index;
+    if (strategy->NeedsRawVectorStorage()) {
         auto original_dim = dataset->GetDim();
         auto total_vectors = dataset->GetRows();
         const float* raw_data = static_cast<const float*>(dataset->GetTensor());
@@ -505,14 +784,19 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
 
         auto raw_index = std::make_unique<faiss::cppcontrib::knowhere::IndexFlat>(original_dim, faiss_metric);
         raw_index->add(total_vectors, raw_data);
-        emb_list_raw_index_ = emb_list_strategy_->PrepareRawIndex(std::move(raw_index), sub_metric_type);
+        prepared_raw_index = strategy->PrepareRawIndex(std::move(raw_index), sub_metric_type);
 
         LOG_KNOWHERE_INFO_ << "Created raw vector storage: " << total_vectors << " vectors, dim=" << original_dim;
     }
 
-    RETURN_IF_ERROR(emb_list_strategy_->OnBuildComplete(dataset, doc_offset, config));
+    RETURN_IF_ERROR(strategy->OnBuildComplete(dataset, doc_offset, config));
 
-    emb_list_offset_ = emb_list_strategy_->GetEmbListOffset();
+    // Publish EmbList metadata atomically only after Build() and OnBuildComplete()
+    // succeed so a failed or rejected rebuild never clobbers an existing index.
+    el_metric_type_ = std::move(el_metric_type);
+    emb_list_raw_index_ = std::move(prepared_raw_index);
+    emb_list_offset_ = strategy->GetEmbListOffset();
+    emb_list_strategy_ = std::move(strategy);
     return Status::success;
 }
 

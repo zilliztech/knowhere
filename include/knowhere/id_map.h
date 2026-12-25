@@ -142,6 +142,32 @@ class IdMap {
         mmap_configured_ = true;
     }
 
+    // Validates incoming IdMapData without mutating IdMap, returning the valid count.
+    static size_t
+    ValidateIncomingData(const IdMapData& data, size_t base_out_count = 0) {
+        switch (data.format) {
+            case IdMapData::Format::IDS:
+                return ParseIdsData(data, base_out_count);
+            case IdMapData::Format::PACKED_BITMAP:
+                if (data.out_count == 0) {
+                    return 0;
+                }
+                CheckPublicDomain(base_out_count, data.out_count);
+                return CountPackedBitmap(data.valid_bitmap, data.out_count);
+            case IdMapData::Format::BOOL_ARRAY:
+                if (data.out_count == 0) {
+                    return 0;
+                }
+                if (data.valid_data == nullptr) {
+                    throw std::runtime_error("id map valid data is null");
+                }
+                CheckPublicDomain(base_out_count, data.out_count);
+                return static_cast<size_t>(std::count(data.valid_data, data.valid_data + data.out_count, true));
+            default:
+                throw std::runtime_error("unsupported id map data format");
+        }
+    }
+
     void
     AddFromData(const IdMapData& data) {
         if (!IsEnabled()) {
@@ -149,36 +175,14 @@ class IdMap {
         }
         switch (data.format) {
             case IdMapData::Format::IDS: {
-                if (data.out_count == 0) {
-                    if (data.in_count != 0) {
-                        throw std::runtime_error("id map ids have empty public domain");
-                    }
-                    return;
-                }
-                if (data.in_count != 0 && data.out_ids == nullptr) {
-                    throw std::runtime_error("id map ids are null");
-                }
-
                 const auto old_out_count = type_ == Type::GROWING ? OutCount() : 0;
                 const auto old_valid_count = type_ == Type::GROWING ? InCount() : 0;
                 const auto in_id_begin = type_ == Type::GROWING ? old_valid_count : 0;
-                CheckPublicDomain(old_out_count, data.out_count);
-
-                std::vector<int32_t> ids(data.in_count);
-                std::vector<uint8_t> bitmap(BitmapByteSize(data.out_count), 0);
-                for (size_t i = 0; i < data.in_count; ++i) {
-                    if (data.out_ids[i] < 0) {
-                        throw std::runtime_error("id map id is negative");
-                    }
-                    const auto local_out_id = static_cast<size_t>(data.out_ids[i]);
-                    if (local_out_id >= data.out_count) {
-                        throw std::runtime_error("id map id is out of range");
-                    }
-                    if (PackedBit(bitmap.data(), local_out_id)) {
-                        throw std::runtime_error("id map ids contain duplicate public id");
-                    }
-                    ids[i] = static_cast<int32_t>(old_out_count + local_out_id);
-                    SetPackedBit(bitmap, local_out_id);
+                std::vector<int32_t> ids;
+                std::vector<uint8_t> bitmap;
+                ParseIdsData(data, old_out_count, &ids, &bitmap);
+                if (data.out_count == 0) {
+                    return;
                 }
 
                 if (type_ == Type::GROWING) {
@@ -428,16 +432,15 @@ class IdMap {
             throw std::runtime_error("emb_list offsets are null");
         }
 
-        const auto append_count = ebl_offsets[list_count];
-
-        std::vector<int32_t> ids(append_count, kInvalidId);
+        // Only differences matter, so callers can pass absolute or batch-local offsets.
+        if (!std::is_sorted(ebl_offsets, ebl_offsets + list_count + 1)) {
+            throw std::runtime_error("emb_list append offsets are inconsistent");
+        }
+        std::vector<int32_t> ids;
+        ids.reserve(ebl_offsets[list_count] - ebl_offsets[0]);
         const auto list_id_begin = static_cast<size_t>(ebl_id_begin);
         for (size_t ebl_id = 0; ebl_id < list_count; ++ebl_id) {
-            if (ebl_offsets[ebl_id + 1] < ebl_offsets[ebl_id] || ebl_offsets[ebl_id + 1] > append_count) {
-                throw std::runtime_error("emb_list append offsets are inconsistent");
-            }
-            const auto out_id = ListOutId(list_id_begin + ebl_id);
-            std::fill(ids.begin() + ebl_offsets[ebl_id], ids.begin() + ebl_offsets[ebl_id + 1], out_id);
+            ids.insert(ids.end(), ebl_offsets[ebl_id + 1] - ebl_offsets[ebl_id], ListOutId(list_id_begin + ebl_id));
         }
         in_to_out_ebl_ids_.Append(ids.data(), ids.size());
     }
@@ -666,6 +669,45 @@ class IdMap {
     static void
     SetPackedBit(std::vector<uint8_t>& bitmap, size_t bit) {
         bitmap[bit >> 3] |= static_cast<uint8_t>(1U << (bit & 7));
+    }
+
+    // Validates IdMapData::Format::IDS and optionally materializes shifted public ids and bitmap.
+    static size_t
+    ParseIdsData(const IdMapData& data, size_t base_out_count, std::vector<int32_t>* out_ids = nullptr,
+                 std::vector<uint8_t>* out_bitmap = nullptr) {
+        if (data.out_count == 0) {
+            if (data.in_count != 0) {
+                throw std::runtime_error("id map ids have empty public domain");
+            }
+            return 0;
+        }
+        if (data.in_count != 0 && data.out_ids == nullptr) {
+            throw std::runtime_error("id map ids are null");
+        }
+        CheckPublicDomain(base_out_count, data.out_count);
+        std::vector<uint8_t> local_bitmap;
+        auto& bitmap = out_bitmap != nullptr ? *out_bitmap : local_bitmap;
+        bitmap.assign(BitmapByteSize(data.out_count), 0);
+        if (out_ids != nullptr) {
+            out_ids->resize(data.in_count);
+        }
+        for (size_t i = 0; i < data.in_count; ++i) {
+            if (data.out_ids[i] < 0) {
+                throw std::runtime_error("id map id is negative");
+            }
+            const auto local_out_id = static_cast<size_t>(data.out_ids[i]);
+            if (local_out_id >= data.out_count) {
+                throw std::runtime_error("id map id is out of range");
+            }
+            if (PackedBit(bitmap.data(), local_out_id)) {
+                throw std::runtime_error("id map ids contain duplicate public id");
+            }
+            if (out_ids != nullptr) {
+                (*out_ids)[i] = static_cast<int32_t>(base_out_count + local_out_id);
+            }
+            SetPackedBit(bitmap, local_out_id);
+        }
+        return data.in_count;
     }
 
     static void

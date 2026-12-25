@@ -183,11 +183,13 @@ UsesElementIdSpace(const DataSetPtr& dataset, const BaseConfig& config) {
     const auto has_emb_list_layout =
         (dataset != nullptr && dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET) != nullptr) ||
         config.emb_list_offset_file_path.has_value();
-    return has_emb_list_layout && !get_el_metric_type(config.metric_type.value()).has_value();
+    const auto is_el_metric =
+        config.metric_type.has_value() && get_el_metric_type(config.metric_type.value()).has_value();
+    return has_emb_list_layout && !is_el_metric;
 }
 
 inline bool
-AddDatasetIdMapData(const DataSetPtr& dataset, const BaseConfig& config, IdMap& id_map, int64_t indexed_count) {
+AddDatasetIdMapData(const DataSetPtr& dataset, bool uses_element_id_space, IdMap& id_map, int64_t indexed_count) {
     const auto has_id_map_data = dataset != nullptr && dataset->HasIdMapData();
     if (!has_id_map_data) {
         if (id_map.IsEnabled()) {
@@ -203,7 +205,7 @@ AddDatasetIdMapData(const DataSetPtr& dataset, const BaseConfig& config, IdMap& 
     }
 
     try {
-        if (UsesElementIdSpace(dataset, config)) {
+        if (uses_element_id_space) {
             // An ordinary metric over EmbList input builds a flat vector
             // index.  The attached nullable metadata describes outer lists,
             // but null/empty lists contribute no vectors, so flattened vector
@@ -225,6 +227,50 @@ AddDatasetIdMapData(const DataSetPtr& dataset, const BaseConfig& config, IdMap& 
         ThrowInvalidIdMapData(e.what());
     }
     return true;
+}
+
+// Read-only IdMap/option validation executed before backend Build so invalid
+// mapping inputs fail fast without mutating IdMap or running expensive training.
+inline Status
+ValidateBuildMappingInput(const IndexNode* node, const DataSetPtr& dataset, const BaseConfig& config,
+                          const BuildOptions& options) {
+    const auto has_id_map_data = dataset != nullptr && dataset->HasIdMapData();
+    const auto& id_map = node->GetIdMap();
+    if (!has_id_map_data) {
+        if (id_map.IsEnabled()) {
+            ThrowInvalidIdMapData("mapped id map requires id map data for every build/add batch");
+        }
+        return Status::success;
+    }
+    if (dataset->GetRows() < 0) {
+        return Status::invalid_args;
+    }
+    const bool file_only = config.data_path.has_value() && dataset->GetTensor() == nullptr;
+    if (!file_only && dataset->GetRows() == 0 && node->Count() > 0) {
+        return Status::not_implemented;
+    }
+    RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap, options.growing || id_map.type() == IdMap::Type::GROWING));
+    if (UsesElementIdSpace(dataset, config)) {
+        const auto vector_count = dataset->GetRows();
+        if (vector_count < 0 || static_cast<uint64_t>(vector_count) > std::numeric_limits<int32_t>::max()) {
+            ThrowInvalidIdMapData("element id map count overflows int32");
+        }
+        return Status::success;
+    }
+    try {
+        const auto base_out_count = id_map.type() == IdMap::Type::GROWING ? id_map.OutCount() : 0;
+        (void)IdMap::ValidateIncomingData(dataset->GetIdMapData(), base_out_count);
+    } catch (const std::exception& e) {
+        ThrowInvalidIdMapData(e.what());
+    }
+    return Status::success;
+}
+
+inline Status
+CommitBuildIdMap(IndexNode* node, const DataSetPtr& dataset, bool uses_element_id_space, const BuildOptions& options) {
+    RETURN_IF_ERROR(PrepareBuildMapping(node, dataset, options));
+    AddDatasetIdMapData(dataset, uses_element_id_space, node->GetIdMap(), 0);
+    return node->FinalizeIdMap();
 }
 
 // Owns prepared filter state for lazy iterator calls.
@@ -398,12 +444,12 @@ Index<T>::BuildAsync(const DataSetPtr dataset, const Json& json, const std::chro
                 auto release_reservation = folly::makeGuard([&] { this->node->ReleaseBuildReservation(); });
                 auto cfg = this->node->CreateConfig();
                 RETURN_IF_ERROR(LoadConfig(cfg.get(), json, knowhere::TRAIN, "Build"));
-                RETURN_IF_ERROR(PrepareBuildMapping(node, dataset, options));
-                auto& id_map = this->node->GetIdMap();
-                const auto has_id_map = AddDatasetIdMapData(dataset, *cfg, id_map, 0);
-                if (has_id_map && dataset != nullptr && dataset->GetRows() == 0) {
+                RETURN_IF_ERROR(ValidateBuildMappingInput(node, dataset, *cfg, options));
+                // Capture before BulidAsyncEmbListIfNeed(), which mutates cfg->metric_type for EmbList.
+                const auto uses_element_id_space = UsesElementIdSpace(dataset, *cfg);
+                if (dataset != nullptr && dataset->HasIdMapData() && dataset->GetRows() == 0) {
                     // All-null nullable build produces id-map metadata only.
-                    return this->node->FinalizeIdMap();
+                    return CommitBuildIdMap(node, dataset, uses_element_id_space, options);
                 }
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
@@ -411,7 +457,8 @@ Index<T>::BuildAsync(const DataSetPtr dataset, const Json& json, const std::chro
                 auto res =
                     this->node->BulidAsyncEmbListIfNeed(dataset, std::move(cfg), interrupt.get(), op_context.get());
                 if (res == Status::success) {
-                    res = this->node->FinalizeIdMap();
+                    // Publish IdMap only after backend build succeeds so rejected/failed builds never dirty metadata.
+                    res = CommitBuildIdMap(node, dataset, uses_element_id_space, options);
                 }
                 auto time = rc.ElapseFromBegin("done");
                 time *= 0.000001;  // convert to s
@@ -420,7 +467,8 @@ Index<T>::BuildAsync(const DataSetPtr dataset, const Json& json, const std::chro
                 auto res =
                     this->node->BulidAsyncEmbListIfNeed(dataset, std::move(cfg), interrupt.get(), op_context.get());
                 if (res == Status::success) {
-                    res = this->node->FinalizeIdMap();
+                    // Publish IdMap only after backend build succeeds so rejected/failed builds never dirty metadata.
+                    res = CommitBuildIdMap(node, dataset, uses_element_id_space, options);
                 }
 #endif
                 return res;
@@ -456,19 +504,20 @@ Index<T>::Build(const DataSetPtr dataset, const Json& json, bool use_knowhere_bu
         auto release_reservation = folly::makeGuard([&] { this->node->ReleaseBuildReservation(); });
         auto cfg = this->node->CreateConfig();
         RETURN_IF_ERROR(LoadConfig(cfg.get(), json, knowhere::TRAIN, "Build"));
-        RETURN_IF_ERROR(PrepareBuildMapping(node, dataset, options));
-        auto& id_map = this->node->GetIdMap();
-        const auto has_id_map = AddDatasetIdMapData(dataset, *cfg, id_map, 0);
-        if (has_id_map && dataset != nullptr && dataset->GetRows() == 0) {
+        RETURN_IF_ERROR(ValidateBuildMappingInput(node, dataset, *cfg, options));
+        // Capture before BuildEmbListIfNeed(), which mutates cfg->metric_type for EmbList.
+        const auto uses_element_id_space = UsesElementIdSpace(dataset, *cfg);
+        if (dataset != nullptr && dataset->HasIdMapData() && dataset->GetRows() == 0) {
             // All-null nullable build produces id-map metadata only.
-            return this->node->FinalizeIdMap();
+            return CommitBuildIdMap(node, dataset, uses_element_id_space, options);
         }
 
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Build index", 2);
         auto res = this->node->BuildEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool, op_context);
         if (res == Status::success) {
-            res = this->node->FinalizeIdMap();
+            // Publish IdMap only after backend build succeeds so rejected/failed builds never dirty metadata.
+            res = CommitBuildIdMap(node, dataset, uses_element_id_space, options);
         }
         auto time = rc.ElapseFromBegin("done");
         time *= 0.000001;  // convert to s
@@ -476,7 +525,8 @@ Index<T>::Build(const DataSetPtr dataset, const Json& json, bool use_knowhere_bu
 #else
         auto res = this->node->BuildEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool, op_context);
         if (res == Status::success) {
-            res = this->node->FinalizeIdMap();
+            // Publish IdMap only after backend build succeeds so rejected/failed builds never dirty metadata.
+            res = CommitBuildIdMap(node, dataset, uses_element_id_space, options);
         }
 #endif
         return res;
@@ -507,14 +557,26 @@ Index<T>::Add(const DataSetPtr dataset, const Json& json, bool use_knowhere_buil
         auto cfg = this->node->CreateConfig();
         std::string msg;
         RETURN_IF_ERROR(LoadConfig(cfg.get(), json, knowhere::TRAIN, "Add", &msg));
+        if (dataset != nullptr && dataset->GetRows() < 0) {
+            return Status::invalid_args;
+        }
+        // EmbList growing Add commits IdMap inside AddEmbListIfNeed()/AddEmbList()
+        // under the node's EmbList write lock only after vector Add() succeeds, so
+        // rejected or failed batches never leave IdMap and emb_list_offset_ out of sync.
+        const auto is_emb_list_metric =
+            cfg->metric_type.has_value() && get_el_metric_type(cfg->metric_type.value()).has_value();
+        if (is_emb_list_metric) {
+            return this->node->AddEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool);
+        }
         auto& id_map = this->node->GetIdMap();
+        if (!id_map.InToOutIds(IdMap::Domain::EMB_LIST).empty() || id_map.type() == IdMap::Type::SEALED) {
+            return Status::invalid_args;
+        }
         if (dataset != nullptr && dataset->HasIdMapData() && !id_map.IsEnabled() && node->Count() == 0) {
             node->SetIdMapType(IdMap::Type::GROWING);
         }
-        AddDatasetIdMapData(dataset, *cfg, id_map, this->node->Count());
-        const auto is_emb_list =
-            dataset != nullptr && dataset->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET) != nullptr;
-        if (dataset != nullptr && dataset->GetRows() == 0 && !is_emb_list) {
+        AddDatasetIdMapData(dataset, UsesElementIdSpace(dataset, *cfg), id_map, this->node->Count());
+        if (dataset != nullptr && dataset->GetRows() == 0) {
             return Status::success;
         }
         return this->node->AddEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool);

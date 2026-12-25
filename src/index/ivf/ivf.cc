@@ -91,6 +91,16 @@ class IvfIndexNode : public IndexNode {
         return true;
     }
 
+    expected<PreparedBitset>
+    PrepareBitset(BitsetView bitset) const override {
+        if (emb_list_offset_ == nullptr || bitset.num_bits() == 0) {
+            return IndexNode::PrepareBitset(bitset);
+        }
+        // CalcBitsetCount walks the list offsets, which AddEmbList may reallocate.
+        FairReadLockGuard guard(*base_index_lock_);
+        return IndexNode::PrepareBitset(bitset);
+    }
+
     Status
     BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, const size_t* lims, size_t num_rows,
                  size_t num_el, bool use_knowhere_build_pool, milvus::OpContext* op_context) override {
@@ -133,6 +143,12 @@ class IvfIndexNode : public IndexNode {
                 bool use_knowhere_search_pool, milvus::OpContext* op_context) const override;
     expected<DataSetPtr>
     GetVectorByIds(const DataSetPtr dataset, milvus::OpContext* op_context) const override;
+    expected<DataSetPtr>
+    GetEmbListByIds(const DataSetPtr dataset, const std::string& metric_type,
+                    milvus::OpContext* op_context) const override {
+        FairReadLockGuard guard(*base_index_lock_);
+        return IndexNode::GetEmbListByIds(dataset, metric_type, op_context);
+    }
     std::optional<size_t>
     GetQueryCodeSize(const DataSetPtr dataset) const override {
         // only support fp32
@@ -832,8 +848,17 @@ IvfIndexNode<DataType, IndexType>::Add(const DataSetPtr dataset, std::shared_ptr
         LOG_KNOWHERE_ERROR_ << "Can not add data to empty IVF index.";
         return Status::empty_index;
     }
+    if (dataset == nullptr || cfg == nullptr || dataset->GetRows() < 0) {
+        return Status::invalid_args;
+    }
     auto data = dataset->GetTensor();
     auto rows = dataset->GetRows();
+    if (rows == 0) {
+        return Status::success;
+    }
+    if (dataset->GetDim() != Dim() || data == nullptr) {
+        return Status::invalid_args;
+    }
     const BaseConfig& base_cfg = static_cast<const IvfConfig&>(*cfg);
     // use build_pool_ to make sure the OMP threads spawded by index_->add
     // can inherit the low nice value of threads in build_pool_.
@@ -869,37 +894,8 @@ IvfIndexNode<DataType, IndexType>::AddEmbList(const DataSetPtr dataset, std::sha
         LOG_KNOWHERE_ERROR_ << "Can not add data to empty IVF index.";
         return Status::empty_index;
     }
-
-    if (emb_list_offset_ == nullptr || emb_list_offset_->offset.empty()) {
-        LOG_KNOWHERE_WARNING_ << "emb_list offset is empty, should call BuildEmbList first";
-        return Status::emb_list_inner_error;
-    }
-
-    auto& config = static_cast<BaseConfig&>(*cfg);
-    auto original_metric_type = config.metric_type.value();
-    auto el_metric_type_or = get_el_metric_type(original_metric_type);
-    if (!el_metric_type_or.has_value()) {
-        LOG_KNOWHERE_WARNING_ << "Invalid metric type for emb_list: " << original_metric_type;
-        return Status::emb_list_inner_error;
-    }
-    auto el_metric_type = el_metric_type_or.value();
-    auto sub_metric_type_or = get_sub_metric_type(original_metric_type);
-    if (!sub_metric_type_or.has_value()) {
-        LOG_KNOWHERE_WARNING_ << "Invalid sub metric type for emb_list: " << original_metric_type;
-        return Status::emb_list_inner_error;
-    }
-    auto sub_metric_type = sub_metric_type_or.value();
-    config.metric_type = sub_metric_type;
-
-    {
-        FairWriteLockGuard guard(*this->base_index_lock_);
-        RETURN_IF_ERROR(this->AppendEmbListOffsetAndIdMap(lims, num_rows, GetEmbListCount(dataset)));
-    }
-
-    if (num_rows == 0) {
-        return Status::success;
-    }
-    return Add(dataset, std::move(cfg), use_knowhere_build_pool);
+    return this->AddEmbListWithLock(*this->base_index_lock_, dataset, std::move(cfg), lims, num_rows,
+                                    use_knowhere_build_pool);
 }
 
 template <typename DataType, typename IndexType>
