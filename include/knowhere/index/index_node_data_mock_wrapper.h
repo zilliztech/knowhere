@@ -149,6 +149,15 @@ class IndexNodeDataMockWrapper : public IndexNode {
         return index_node_->NeedBitsetExactCount();
     }
 
+    bool
+    SupportsFilterStrategy(FilterStrategy strategy) const override {
+        if (strategy == FilterStrategy::Pre) {
+            return true;
+        }
+        return index_node_ != nullptr && index_node_->CanPrepareDeferredFilter() &&
+               index_node_->SupportsFilterStrategy(strategy);
+    }
+
     IdMap&
     GetIdMap() override {
         return index_node_->GetIdMap();

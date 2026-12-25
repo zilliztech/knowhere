@@ -267,6 +267,26 @@ class BitsetView {
         return out_id >= num_bits_ || (bits_[out_id >> 3] & (0x1 << (out_id & 0x7)));
     }
 
+    // Returns true when a backend id is excluded by mandatory bits or falls
+    // outside the candidate evaluator's row domain in deferred (!is_bitmap()) mode.
+    bool
+    test_mandatory(int64_t index) const noexcept {
+        assert(!is_bitmap());
+        assert(!has_out_ids());
+        assert(id_offset_ == 0);
+        if (index < 0) {
+            return true;
+        }
+        const auto id = static_cast<size_t>(index);
+        if (id >= candidate_evaluator_->row_count) {
+            return true;
+        }
+        if (num_bits_ == 0) {
+            return false;
+        }
+        return id >= num_bits_ || (bits_[id >> 3] & (uint8_t{1} << (id & 0x7))) != 0;
+    }
+
     float
     filter_ratio() const {
         auto current_size = size();
