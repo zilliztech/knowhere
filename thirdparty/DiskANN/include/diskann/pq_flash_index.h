@@ -35,11 +35,6 @@
 #define FULL_PRECISION_REORDER_MULTIPLIER 3
 
 namespace diskann {
-  // Raw IP uses squared L2 on augmented unit vectors. PQ uses negative IP.
-  inline float ip_score(float distance, bool disk_pq) {
-    return disk_pq ? -distance : 1.0f - distance / 2.0f;
-  }
-
   class ThreadSafeStateController {
    public:
     enum class Status {
@@ -181,9 +176,6 @@ namespace diskann {
 
     void pop_pq_retset();
 
-    float to_backup_dist(float dist) const;
-    bool disk_pq = false;
-
     void move_full_retset_to_backup();
 
     void move_last_full_retset_to_backup();
@@ -234,8 +226,9 @@ namespace diskann {
 
   class PQDataGetter {
    public:
-    virtual void gather(unsigned *ids, _u64 count, _u64 chunks, _u8 *out) = 0;
-    virtual _u64 get_origin_id(_u64 id) = 0;
+	virtual _u8* get_pq_data()=0;
+	virtual _u64 get_origin_id(_u64 id)=0;
+	virtual void release_pq_data(size_t offset=0, size_t size=0)=0;
 	virtual ~PQDataGetter() {}
   };
 
@@ -268,7 +261,7 @@ namespace diskann {
         knowhere::BitsetView                             bitset_view = nullptr,
         const float                                      filter_ratio = -1.0f);
 
-    virtual void calc_dist_by_ids(const T *query, const int64_t *ids, const int64_t n,
+    void calc_dist_by_ids(const T *query, const int64_t *ids, const int64_t n,
                           float *const output_dists);
 
     void get_vector_by_ids(const int64_t *ids, const int64_t n,
@@ -298,13 +291,16 @@ namespace diskann {
 
     // for async cache making task
     void destroy_cache_async_task();
-    bool has_disk_pq() const { return use_disk_index_pq; }
 
-    void gather(unsigned *ids, _u64 count, _u64 chunks, _u8 *out) override {
-      aggregate_coords(ids, count, data.get(), chunks, out);
+    virtual _u8* get_pq_data() override {
+    	return data.get();
     }
 
-    _u64 get_origin_id(_u64 id) override { return id; }
+    virtual _u64 get_origin_id(_u64 id) override {
+    	return id;
+    }
+
+    virtual void release_pq_data(size_t offset=0, size_t size=0) override {}
 
   protected:
     void use_medoids_data_as_centroids();
@@ -366,7 +362,6 @@ namespace diskann {
 
     // used only for cosine search to re-scale the caculated distance.
     std::unique_ptr<float[]> base_norms = nullptr;
-    bool cosine_coords_normalized = false;
 
     // data info
     bool long_node = false;
@@ -404,7 +399,7 @@ namespace diskann {
     DISTFUN<float> dist_cmp_float;
 
     float dist_cmp_wrap(const T *x, const T *y, size_t d, int32_t u) {
-      if (metric == Metric::COSINE && !cosine_coords_normalized) {
+      if (metric == Metric::COSINE) {
         return dist_cmp(x, y, d) / base_norms[u];
       } else {
         return dist_cmp(x, y, d);
@@ -413,7 +408,7 @@ namespace diskann {
 
     float dist_cmp_float_wrap(const float *x, const float *y, size_t d,
                               int32_t u) {
-      if (metric == Metric::COSINE && !cosine_coords_normalized) {
+      if (metric == Metric::COSINE) {
         return dist_cmp_float(x, y, d) / base_norms[u];
       } else {
         return dist_cmp_float(x, y, d);
@@ -424,17 +419,6 @@ namespace diskann {
     bool              use_disk_index_pq = false;
     _u64              disk_pq_n_chunks = 0;
     FixedChunkPQTable disk_pq_table;
-
-    // Disk PQ computes negative IP directly. Keep it through ranking:
-    // converting to 2*(1-dot) first rounds small nonzero dots to zero.
-    float node_distance(const T *query, const float *query_float, T *coords, _u64 id) {
-      if (!use_disk_index_pq)
-        return dist_cmp_wrap(query, coords, aligned_dim, id);
-      auto *code = reinterpret_cast<_u8 *>(coords);
-      if (metric == Metric::INNER_PRODUCT || metric == Metric::COSINE)
-        return disk_pq_table.inner_product(query_float, code);
-      return disk_pq_table.l2_distance(query_float, code);
-    }
 
     // medoid/start info
 

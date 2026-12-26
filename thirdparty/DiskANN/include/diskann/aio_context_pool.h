@@ -100,16 +100,19 @@ class AioContextPool {
         auto replacement = create_context();
         lk.lock();
         --replacing_;
-        ctx_cv_.notify_all();
         if (replacement) {
           ctx_bak_.push_back(replacement);
           ctx_q_.push_back(replacement);
+          if (ctx_bak_.size() + replacing_ < num_ctx_)
+            ctx_cv_.notify_one();
           break;
         }
-        if (!ctx_q_.empty())
+        if (!ctx_q_.empty() || stop_)
           break;
-        if (ctx_bak_.empty())
+        if (ctx_bak_.empty()) {
+          ctx_cv_.notify_all();
           throw diskann::ANNException("Cannot replace AIO context", -1);
+        }
         // Other contexts are checked out. Wait for a return instead of
         // repeatedly calling io_setup under sustained quota pressure.
       }

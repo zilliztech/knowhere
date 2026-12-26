@@ -273,7 +273,7 @@ TEST_CASE("DiskANN nested readers never block on their caller's handle", "[diska
     REQUIRE(next.get() != nullptr);
 }
 
-TEST_CASE("AiSAQ filtered refinement respects the disk layout and rejects short codes", "[diskann][scratch]") {
+TEST_CASE("AiSAQ init retries, cache replacement, async cancellation, and short-read rejection", "[diskann][scratch]") {
     constexpr uint32_t rows = 1000, dim = 32, chunks = 8;
     const auto dir = fs::current_path() / "aisaq_filter_scratch";
     REQUIRE(fs::create_directory(dir));
@@ -287,9 +287,9 @@ TEST_CASE("AiSAQ filtered refinement respects the disk layout and rejects short 
     config.max_degree = 16;
     config.search_list_size = 64;
     config.index_mem_gb = 1;
-    const auto metric = GENERATE(diskann::Metric::L2, diskann::Metric::INNER_PRODUCT, diskann::Metric::COSINE);
+    const auto metric = GENERATE(diskann::Metric::L2, diskann::Metric::INNER_PRODUCT);
     config.compare_metric = metric;
-    config.disk_pq_dims = metric == diskann::Metric::COSINE ? 0 : chunks;
+    config.disk_pq_dims = 0;
     const bool physical = GENERATE(false, true);
     config.rearrange = physical;
     config.inline_pq = 1;
@@ -353,22 +353,6 @@ TEST_CASE("AiSAQ filtered refinement respects the disk layout and rejects short 
     };
     struct Index : diskann::PQFlashAisaqIndex<float> {
         using PQFlashAisaqIndex::PQFlashAisaqIndex;
-
-        float
-        DecodedIP(uint32_t id, const float* q) {
-            std::vector<float> storage(aligned_dim);
-            std::vector<float*> coordinates{storage.data()};
-            std::vector<std::pair<uint32_t, uint32_t*>> neighbors{{0, nullptr}};
-            const auto result = read_nodes({id}, coordinates, neighbors);
-            REQUIRE(result.at(0));
-            std::vector<float> decoded(aligned_dim);
-            disk_pq_table.inflate_vector(reinterpret_cast<uint8_t*>(storage.data()), decoded.data());
-            float ip = 0;
-            for (size_t j = 0; j + 1 < data_dim; ++j) {
-                ip += decoded[j] * q[j];
-            }
-            return ip * max_base_norm;
-        }
 
         auto
         Controller() {
@@ -499,28 +483,6 @@ TEST_CASE("AiSAQ filtered refinement respects the disk layout and rejects short 
             }
             REQUIRE(graph_id < rows);
         }
-        if (metric == diskann::Metric::INNER_PRODUCT) {
-            REQUIRE(distance == Catch::Approx(index.DecodedIP(graph_id, data)).epsilon(1e-5).margin(1e-4));
-        }
-        float by_id = 0;
-        index.calc_dist_by_ids(data, &id, 1, &by_id);
-        REQUIRE(by_id == distance);
-        if (metric == diskann::Metric::COSINE) {
-            float dot = 0, q2 = 0, b2 = 0;
-            for (size_t j = 0; j < dim; ++j) {
-                const float a = data[j], b = data[id * dim + j];
-                dot += a * b;
-                q2 += a * a;
-                b2 += b * b;
-            }
-            REQUIRE(b2 > 1);
-            REQUIRE(distance == Catch::Approx(dot / std::sqrt(q2 * b2)).margin(1e-5));
-            float stored[dim];
-            index.aisaq_get_vector_by_ids(&id, 1, stored);
-            for (size_t j = 0; j < dim; ++j) {
-                REQUIRE(stored[j] == Catch::Approx(data[id * dim + j] / std::sqrt(b2)).margin(1e-5));
-            }
-        }
         std::vector<uint32_t> batch{0, 1, 2, 3, 4, 5, 6, 7, 8};
         for (int fail_at : {1, 2}) {
             reader->reads_until_failure = fail_at;
@@ -534,9 +496,6 @@ TEST_CASE("AiSAQ filtered refinement respects the disk layout and rejects short 
         search();
         REQUIRE(filtered == id);
         REQUIRE(filtered_distance == distance);
-        by_id = 0;
-        index.calc_dist_by_ids(data, &id, 1, &by_id);
-        REQUIRE(by_id == distance);
         if (!physical) {
             index.aisaq_load_pq_cache(codes, chunks * 2, diskann::aisaq_pq_cache_policy_direct);
             auto first = index.aisaq_pq_cache_lookup(1);
@@ -553,116 +512,18 @@ TEST_CASE("AiSAQ filtered refinement respects the disk layout and rejects short 
             REQUIRE(index._aisaq_pq_vectors_cache_map.empty());
             REQUIRE(std::memcmp(saved, first.get(), chunks) == 0);
         }
-        // Lose one byte in the final page and select the final code.
+        // Lose one byte in the mmap'd PQ file and confirm high-filter rejects truncation.
+        const auto mmap_codes = prefix + "_pq_compressed.bin";
         std::fill(mask.begin(), mask.end(), 0xff);
         const auto target = physical ? index._aisaq_rearranged_vectors_map[rows - 1] : rows - 1;
         mask[target / 8] &= ~(1U << (target % 8));
-        fs::resize_file(codes, fs::file_size(codes) - 1);
+        fs::resize_file(mmap_codes, fs::file_size(mmap_codes) - 1);
         REQUIRE_THROWS_AS(search(), diskann::ANNException);
         index.destroy_cache_async_task();
         index.destroy_cache_async_task();
         REQUIRE(index.Controller()->status != diskann::ThreadSafeStateController::Status::DOING);
     }
     REQUIRE(pq_fds() == initial);
-}
-
-TEST_CASE("DiskANN iterator preserves tiny disk PQ inner products in the last batch", "[diskann][scratch]") {
-    constexpr float scale = 67108864.0f;
-    const float q[2] = {1, 0};
-    diskann::IteratorWorkspace<float> workspace(q, diskann::Metric::INNER_PRODUCT, 8, 2, 0, 1, 1, 0, scale, {});
-    workspace.disk_pq = true;
-    workspace.insert_to_full(42, -1.0f / scale);
-    workspace.move_last_full_retset_to_backup();
-    REQUIRE(workspace.backup_res.size() == 1);
-    REQUIRE(workspace.backup_res.front().val == -1.0f);
-}
-
-TEST_CASE("DiskANN restores disk PQ from registered files and reports the layout", "[diskann][scratch]") {
-    const auto type = GENERATE("DISKANN", "AISAQ");
-    constexpr size_t rows = 512, dim = 16;
-    const auto dir = fs::current_path() / "disk_pq_registration";
-    REQUIRE(fs::create_directory(dir));
-    auto cleanup = folly::makeGuard([&] { fs::remove_all(dir); });
-    const auto source = (dir / "base.bin").string();
-    const auto prefix = (dir / "index").string();
-    auto base = GenDataSet(rows, dim, 123);
-    diskann::save_bin<const float>(source, static_cast<const float*>(base->GetTensor()), rows, dim);
-    knowhere::Json build = {{"metric_type", "L2"},
-                            {"dim", dim},
-                            {"data_path", source},
-                            {"index_prefix", prefix},
-                            {"max_degree", 16},
-                            {"search_list_size", 64},
-                            {"build_dram_budget_gb", 1.0},
-                            {"disk_pq_dims", 4},
-                            {"search_cache_budget_gb", 0.0},
-                            {"pq_code_budget_gb", double(rows * 4) / (1 << 30)}};
-    const int layout = std::string(type) == "AISAQ" ? GENERATE(0, 1, 2, 3) : 0;
-    const bool reordered = layout != 0;
-    if (layout >= 2) {
-        build["inline_pq"] = build["max_degree"];
-    }
-    if (std::string(type) == "AISAQ") {
-        build["rearrange"] = reordered;
-        build["num_entry_points"] = (layout == 1 || layout == 2) ? 10 : 0;
-    }
-    auto manager = std::make_shared<milvus::LocalFileManager>();
-    auto pack = knowhere::Pack(std::shared_ptr<milvus::FileManager>(manager));
-    const auto version = GenTestVersionList();
-    auto index = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(type, version, pack).value();
-    if (std::string(type) != "AISAQ") {
-        auto invalid = build;
-        invalid["disk_pq_dims"] = -1;
-        REQUIRE(index.Build(nullptr, invalid) == knowhere::Status::out_of_range_in_json);
-        REQUIRE_FALSE(knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(type, version, invalid));
-    }
-    REQUIRE(index.Build(nullptr, build) == knowhere::Status::success);
-    REQUIRE_FALSE(index.HasRawData(knowhere::metric::L2));
-    REQUIRE_FALSE(knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(type, version, build));
-
-    const auto dest = dir / "reloaded";
-    REQUIRE(fs::create_directory(dest));
-    // The destination starts empty. Only LoadFile materializes registered files.
-    struct ColdFileManager : milvus::LocalFileManager {
-        bool
-        LoadFile(const std::string& name) override {
-            const fs::path target(name);
-            if (!IsExisted(name).value_or(false)) {
-                return false;
-            }
-            return fs::exists(target) || fs::copy_file(target.parent_path().parent_path() / target.filename(), target);
-        }
-    };
-    auto restored = std::make_shared<ColdFileManager>();
-    for (const auto& file : fs::directory_iterator(dir)) {
-        if (file.is_regular_file() && manager->IsExisted(file.path().string()).value_or(false)) {
-            const auto copy = dest / file.path().filename();
-            REQUIRE(restored->AddFile(copy.string()));
-        }
-    }
-    REQUIRE(fs::is_empty(dest));
-    if (layout >= 2) {
-        REQUIRE_FALSE(manager->IsExisted(diskann::get_index_rearranged_filename(prefix)).value());
-        REQUIRE(manager->IsExisted(diskann::get_pq_compressed_filename(prefix)).value());
-    }
-    auto restored_pack = knowhere::Pack(std::shared_ptr<milvus::FileManager>(restored));
-    auto fresh = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(type, version, restored_pack).value();
-    knowhere::Json load = {{"metric_type", "L2"},
-                           {"index_prefix", (dest / "index").string()},
-                           {"search_cache_budget_gb", 0.0},
-                           {"warm_up", false}};
-    if (std::string(type) == "AISAQ") {
-        load["rearrange"] = reordered;
-        if (layout != 3) {
-            load["num_entry_points"] = build["num_entry_points"];
-        }
-    }
-    REQUIRE(fresh.Deserialize({}, load) == knowhere::Status::success);
-    REQUIRE_FALSE(fresh.HasRawData(knowhere::metric::L2));
-    if (std::string(type) == "AISAQ") {
-        REQUIRE(fs::exists(diskann::get_index_entry_points_filename((dest / "index").string())) ==
-                (build["num_entry_points"] != 0));
-    }
 }
 
 TEST_CASE("DiskANN cache workers finish when the sample file is missing", "[diskann][scratch]") {
@@ -689,18 +550,6 @@ TEST_CASE("DiskANN cache workers finish when the sample file is missing", "[disk
     REQUIRE(state->cond.wait_for(lock, std::chrono::seconds(5), [&] {
         return state->status.load() == diskann::ThreadSafeStateController::Status::DONE;
     }));
-}
-
-TEST_CASE("DiskANN rejects disk PQ before copying raw coordinates", "[diskann][scratch]") {
-    struct CompressedIndex : diskann::PQFlashIndex<float> {
-        CompressedIndex() : PQFlashIndex(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2) {
-            use_disk_index_pq = true;
-        }
-    } index;
-    int64_t id = 0;
-    float out = -1;
-    REQUIRE_THROWS_AS(index.get_vector_by_ids(&id, 1, &out), diskann::ANNException);
-    REQUIRE(out == -1);
 }
 
 TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {

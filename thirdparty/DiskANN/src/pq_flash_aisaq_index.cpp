@@ -14,6 +14,7 @@
 #include "diskann/utils.h"
 #include "knowhere/log.h"
 #include "knowhere/prometheus_client.h"
+#include "diskann/memory_mapper.h"
 #include "diskann/aio_context_pool.h"
 
 #define READ_U64(stream, val) stream.read((char *)&val, sizeof(uint64_t))
@@ -323,11 +324,6 @@ static int aisaq_read_pq_vectors(class AisaqPQReader &aisaq_pq_vectors_reader,
     return 0;
 }
 
-void AisaqPQDataGetter::gather(unsigned *ids, _u64 count, _u64 chunks, _u8 *out) {
-    if (aisaq_read_pq_vectors(reader_, context_, max_ios_, ids, count, chunks, out) != 0)
-        throw ANNException("Failed to read PQ vectors for filtered search", -1);
-}
-
 template<typename T>
 uint64_t PQFlashAisaqIndex<T>::aisaq_cal_size() {
     _u64 index_mem_size = 0;
@@ -390,6 +386,16 @@ int PQFlashAisaqIndex<T>::aisaq_init(
         return -1;
     auto retry = folly::makeGuard([&] { init_started_.store(false); });
 
+    // Initialization can be retried on the same native index. Never
+    // retain a descriptor or partially populated code buffers on failure.
+    auto rollback = folly::makeGuard([&] {
+        _aisaq_pq_vectors_reader.reset();
+        _aisaq_medoids_pq_vectors_buff.reset();
+        _aisaq_entry_points_pq_vectors_buff.reset();
+        _aisaq_entry_points.reset();
+        _aisaq_num_entry_points = 0;
+        _aisaq_rearranged_vectors_map.reset();
+    });
     if (this->_aisaq_rearranged_vectors) {
         if (aisaq_load_rearrange_data(index_prefix) != 0) {
             return -1;
@@ -400,15 +406,6 @@ int PQFlashAisaqIndex<T>::aisaq_init(
         _aisaq_rearranged_vectors
             ? (std::string(index_prefix) + "_pq_compressed_rearranged.bin")
             : (std::string(index_prefix) + "_pq_compressed.bin");
-    // Initialization can be retried on the same native index. Never
-    // retain a descriptor or partially populated code buffers on failure.
-    auto rollback = folly::makeGuard([&] {
-        _aisaq_pq_vectors_reader.reset();
-        _aisaq_medoids_pq_vectors_buff.reset();
-        _aisaq_entry_points_pq_vectors_buff.reset();
-        _aisaq_entry_points.reset();
-        _aisaq_num_entry_points = 0;
-    });
     _aisaq_pq_vectors_reader.reset(AisaqPQReader::create_reader(
         pq_io_engine, pq_file_path.c_str(), _aisaq_rearranged_vectors));
     if (!_aisaq_pq_vectors_reader ||
@@ -485,44 +482,9 @@ int PQFlashAisaqIndex<T>::aisaq_init(
     return 0;
 }
 
-// The on-disk permutation maps graph nodes to external IDs. Only keep
-// the requested inverse entries so temporary memory scales with the batch.
-template <typename T>
-std::vector<int64_t> PQFlashAisaqIndex<T>::graph_ids(const int64_t *ids, int64_t n) const {
-    if (!_aisaq_rearranged_vectors || n == 0)
-        return {};
-    std::unordered_map<int64_t, int64_t> requested;
-    for (int64_t i = 0; i < n; ++i)
-        requested.emplace(ids[i], -1);
-    auto remaining = requested.size();
-    for (size_t i = 0; i < this->num_points && remaining; ++i) {
-        auto it = requested.find(_aisaq_rearranged_vectors_map[i]);
-        if (it != requested.end() && it->second == -1) {
-            it->second = i;
-            --remaining;
-        }
-    }
-    if (remaining)
-        throw ANNException("Missing ID in AiSAQ permutation", -1);
-    std::vector<int64_t> mapped(n);
-    for (int64_t i = 0; i < n; ++i)
-        mapped[i] = requested.at(ids[i]);
-    return mapped;
-}
-
-template <typename T>
-void PQFlashAisaqIndex<T>::calc_dist_by_ids(const T *query, const int64_t *ids, int64_t n,
-                                           float *distances) {
-    auto mapped = graph_ids(ids, n);
-    PQFlashIndex<T>::calc_dist_by_ids(query, mapped.empty() ? ids : mapped.data(), n, distances);
-}
-
 template <typename T>
 void PQFlashAisaqIndex<T>::aisaq_get_vector_by_ids(const int64_t *ids, const int64_t n, T *output_data) {
-    if (this->use_disk_index_pq)
-        throw ANNException("Cannot retrieve raw vectors from disk PQ codes", -1);
-    auto mapped = graph_ids(ids, n);
-    this->get_vector_by_ids(mapped.empty() ? ids : mapped.data(), n, output_data);
+    this->get_vector_by_ids(ids, n, output_data);
 }
 
 template <typename T> bool PQFlashAisaqIndex<T>::get_rearranged_index() {
@@ -1122,13 +1084,7 @@ int PQFlashAisaqIndex<T>::aisaq_load_from_separate_paths(
         LOG_KNOWHERE_DEBUG_ << "Setting re-scaling factor of base vectors to "
                            << this->max_base_norm;
     }
-    // In 2.6 create_aisaq_layout writes the normalized training data into
-    // uncompressed COSINE nodes. Applying the original norms again would
-    // penalize long vectors a second time, even when the ID is unchanged.
-    this->cosine_coords_normalized = this->metric == diskann::Metric::COSINE &&
-                                     !this->use_disk_index_pq;
-    if (file_exists(norm_file) && this->metric == diskann::Metric::COSINE &&
-        !this->cosine_coords_normalized) {
+    if (file_exists(norm_file) && this->metric == diskann::Metric::COSINE) {
         _u64 dumr, dumc;
         diskann::load_bin<float>(norm_file, this->base_norms, dumr, dumc);
         LOG_KNOWHERE_DEBUG_ << "Setting base vector norms";
@@ -1248,6 +1204,13 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
             "Beamwidth can not be higher than defaults::MAX_N_SECTOR_READS", -1,
             __FUNCSIG__, __FILE__, __LINE__);
 
+    ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
+    auto query_norm_opt = this->init_thread_data(data, query1);
+    if (!query_norm_opt.has_value()) {
+        // return an empty answer when calcu a zero point
+        return;
+    }
+    float query_norm = query_norm_opt.value();
     size_t bv_cnt = 0;
     uint64_t local_l_search = l_search;
     float alpha = 0.15;
@@ -1267,13 +1230,6 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
             return;
         }
     }
-    ScratchGuard<T> data(this->aligned_dim, this->read_len_for_node);
-    auto query_norm_opt = this->init_thread_data(data, query1);
-    if (!query_norm_opt.has_value()) {
-        // return an empty answer when calcu a zero point
-        return;
-    }
-    float query_norm = query_norm_opt.value();
     // A nested search borrows a separate slot while the outer one is in use.
     static thread_local std::unique_ptr<AisaqThreadData> idle;
     auto slot = std::move(idle);
@@ -1303,12 +1259,38 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
         const auto filter_threshold = filter_ratio_in < 0 ? kFilterThreshold : filter_ratio_in;
         if (bv_cnt >= bitset.size() * filter_threshold ||
         		(k_search > 0.5 * (this->num_points - bv_cnt))) {
-            // Codes follow graph order. Apply the ID mapping only at the
-            // bitset and result boundaries, not when reading the codes.
-            AisaqPQDataGetter pq_getter(*_aisaq_pq_vectors_reader, *pq_ctx, max_ios,
-                                        _aisaq_rearranged_vectors ? _aisaq_rearranged_vectors_map.get() : nullptr);
-            PQFlashIndex<T>::brute_force_beam_search(data, query_norm, k_search, indices, distances,
-                                                      beam_width, ctx, stats, nullptr, bitset, &pq_getter);
+            std::string pq_compressed_vectors =
+                this->index_prefix + "_pq_compressed.bin";
+            try {
+                size_t pq_size = 8 + this->num_points * this->n_chunks;
+                if (!file_exists(pq_compressed_vectors) ||
+                    get_file_size(pq_compressed_vectors) != pq_size) {
+                    throw ANNException("PQ compressed vectors file missing or size mismatch",
+                                       -1, __FUNCSIG__, __FILE__, __LINE__);
+                }
+                MemoryMapper mapper(pq_compressed_vectors);
+                if (mapper.getFileSize() != pq_size) {
+                    throw ANNException("PQ compressed vectors file size mismatch",
+                                       -1, __FUNCSIG__, __FILE__, __LINE__);
+                }
+                uint32_t header[2];
+                std::memcpy(header, mapper.getBuf(), sizeof(header));
+                if (header[0] != this->num_points || header[1] != this->n_chunks) {
+                    throw ANNException("PQ compressed vectors header mismatch",
+                                       -1, __FUNCSIG__, __FILE__, __LINE__);
+                }
+                madvise(mapper.getBuf(), pq_size, MADV_SEQUENTIAL);
+                _u8 *pq_data = (_u8 *)mapper.getBuf() + 8;
+                AisaqPQDataGetter pq_getter(pq_data, this->_aisaq_rearranged_vectors,
+                                            this->_aisaq_rearranged_vectors_map.get(), pq_size);
+                PQFlashIndex<T>::brute_force_beam_search(data, query_norm, k_search, indices, distances,
+                                                         beam_width, ctx, stats, nullptr, bitset, &pq_getter);
+            } catch (const ANNException &) {
+                throw;
+            } catch (...) {
+                throw ANNException("Failed pq mmap",
+                                   -1, __FUNCSIG__, __FILE__, __LINE__);
+            }
             return;
         }
     }
@@ -1599,7 +1581,22 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
                 	free_ids.push_back(id);
                 }
             }
-                cur_expanded_dist = this->node_distance(aligned_query_T, query_float, node_fp_coords, id);
+            if (!this->use_disk_index_pq) {
+                cur_expanded_dist =
+                    this->dist_cmp_wrap(aligned_query_T, node_fp_coords,
+                                        (size_t)this->aligned_dim, id);
+            } else {
+                if (this->metric == diskann::Metric::INNER_PRODUCT ||
+                        this->metric == diskann::Metric::COSINE) {
+                    cur_expanded_dist = this->disk_pq_table.inner_product(
+                        query_float, (uint8_t *)node_fp_coords);
+                } else {
+                    cur_expanded_dist =
+                        this->disk_pq_table.l2_distance( // disk_pq does not
+                                                         // support OPQ yet
+                            query_float, (uint8_t *)node_fp_coords);
+                }
+            }
             if (stats != nullptr) {
                  stats->n_cmps++;
             }
@@ -1740,7 +1737,7 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
         
     }
 
-    prepare_search_results(full_retset, k_search, distances, indices, query_norm, use_reorder_data);
+    prepare_search_results(full_retset, k_search, distances, indices, query_norm);
 
     if (stats != nullptr) {
         stats->total_us = (float)query_timer.elapsed();
@@ -1751,7 +1748,7 @@ template <typename T>
 void PQFlashAisaqIndex<T>::prepare_search_results(std::vector<Neighbor> &full_retset,
                                                   const uint64_t k_search,
                                                   float *distances, int64_t *indices,
-                                                  float query_norm, bool reranked)
+                                                  float query_norm)
 {
     for (uint64_t i = 0; i < k_search; i++) {
         if (i >= full_retset.size()) {
@@ -1767,7 +1764,8 @@ void PQFlashAisaqIndex<T>::prepare_search_results(std::vector<Neighbor> &full_re
         if (distances != nullptr) {
             distances[i] = full_retset[i].distance;
             if (this->metric == diskann::Metric::INNER_PRODUCT) {
-                distances[i] = ip_score(distances[i], this->use_disk_index_pq && !reranked);
+                // convert l2 distance to ip distance
+                distances[i] = 1.0 - distances[i] / 2.0;
                 // rescale to revert back to original norms (cancelling the effect of
                 // base and query pre-processing)
                 if (this->max_base_norm != 0)
