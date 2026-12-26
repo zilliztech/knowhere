@@ -60,8 +60,6 @@ public:
                                                    std::vector<std::pair<uint32_t, uint32_t *>> &nbr_buffers,
                                                    std::vector<uint8_t *> *aisaq_buffers = nullptr);
 
-    void calc_dist_by_ids(const T *query, const int64_t *ids, int64_t n, float *distances) override;
-
     void aisaq_get_vector_by_ids(const int64_t *ids, const int64_t n,
                                  T *const output_data);
     bool aisaq_load_pq_cache(const std::string index_path,
@@ -145,7 +143,6 @@ public:
  private:
     uint8_t *pq_cache_lookup_locked(uint32_t id);
     std::atomic<bool> init_started_{false};
-    std::vector<int64_t> graph_ids(const int64_t *ids, int64_t n) const;
 };
 } // namespace diskann
 #endif /* PQ_FLASH_AISAQ_INDEX_H */

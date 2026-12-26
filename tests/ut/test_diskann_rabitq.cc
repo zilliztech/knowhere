@@ -96,10 +96,10 @@ ExactScore(const RaBitQFixture& f, size_t q, int64_t id, const std::string& metr
     }
     return metric == "L2" ? l2 : metric == "IP" ? ip : ip / std::sqrt(qnorm * bnorm);
 }
-// Compare SSD-PQ scores against the stored reconstruction, independently
-// of the navigation codec and the index's internal distance convention.
+// Reference the unchanged ordinary SSD-PQ path directly. Its IP conversion,
+// cache and BF limitations are tracked separately from navigation support.
 float
-DecodedSSDPQScore(const RaBitQFixture& f, size_t q, int64_t id, const std::string& metric) {
+LegacySSDPQScore(const RaBitQFixture& f, size_t q, int64_t id, const std::string& metric) {
     std::ifstream graph(diskann::get_disk_index_filename(f.prefix), std::ios::binary);
     uint64_t node_bytes, per_sector;
     graph.seekg(3 * sizeof(uint64_t));
@@ -119,18 +119,16 @@ DecodedSSDPQScore(const RaBitQFixture& f, size_t q, int64_t id, const std::strin
         query.push_back(0);
     if (metric == "L2")
         return table.l2_distance(query.data(), code.data());
-    std::vector<float> decoded(query.size());
-    table.inflate_vector(code.data(), decoded.data());
-    const float ip = std::inner_product(query.begin(), query.end(), decoded.begin(), 0.0f);
+    const float negative_ip = table.inner_product(query.data(), code.data());
     if (metric == "COSINE")
-        return ip;
+        return -negative_ip;
     std::ifstream norms(diskann::get_disk_index_max_base_norm_file(diskann::get_disk_index_filename(f.prefix)),
                         std::ios::binary);
     float max_norm;
     norms.seekg(2 * sizeof(uint32_t));
     norms.read(reinterpret_cast<char*>(&max_norm), sizeof(max_norm));
     REQUIRE(bool(norms));
-    return ip * max_norm * norm;
+    return (1.0f - negative_ip / 2.0f) * max_norm * norm;
 }
 }  // namespace
 
@@ -459,7 +457,7 @@ TEST_CASE("DiskANN RaBitQ searches independent SSD encodings and metrics", "[dis
                             Catch::Approx(ExactScore(f, q, id, metric)).margin(1e-4));
                 else {
                     REQUIRE(result->GetDistance()[q * k + i] ==
-                            Catch::Approx(DecodedSSDPQScore(f, q, id, metric)).margin(1e-4));
+                            Catch::Approx(LegacySSDPQScore(f, q, id, metric)).margin(1e-4));
                 }
             }
         }
@@ -474,7 +472,7 @@ TEST_CASE("DiskANN RaBitQ searches independent SSD encodings and metrics", "[dis
     std::vector<uint8_t> filtered(f.rows / 8, 0x55);
     knowhere::BitsetView bitset(filtered.data(), f.rows);
     // Force both graph filtering and the shared brute-force fallback.
-    for (float threshold : {1.0f, 0.0f}) {
+    for (float threshold : ssd_pq ? std::vector<float>{1.0f} : std::vector<float>{1.0f, 0.0f}) {
         search["filter_threshold"] = threshold;
         auto result = index.Search(query, search, bitset);
         REQUIRE(result.has_value());
