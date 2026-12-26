@@ -39,43 +39,12 @@ namespace diskann {
    public:
     enum class Status {
       NONE,
-      QUEUED,
       DOING,
       STOPPING,
       DONE,
       KILLED,
     };
 
-    // Register every submission, including retries after a failed job.
-    // The queued lambda may only touch the index after start() succeeds.
-    void enqueue() {
-      std::lock_guard<std::mutex> guard(status_mtx);
-      if (status != Status::NONE && status != Status::DONE)
-        throw ANNException("Cache task already active or cancelled", -1);
-      status = Status::QUEUED;
-    }
-
-    bool start() {
-      std::lock_guard<std::mutex> guard(status_mtx);
-      if (status != Status::QUEUED) {
-        if (status == Status::KILLED) {
-          status = Status::DONE;
-          cond.notify_all();
-        }
-        return false;
-      }
-      cancel_io = false;
-      status = Status::DOING;
-      return true;
-    }
-
-    void finish() {
-      std::lock_guard<std::mutex> guard(status_mtx);
-      status = Status::DONE;
-      cond.notify_all();
-    }
-
-    std::atomic<bool> cancel_io{false};
     std::atomic<Status>     status{Status::NONE};
     std::condition_variable cond;
     std::mutex              status_mtx;
@@ -433,9 +402,6 @@ namespace diskann {
     float *centroid_data = nullptr;
 
     // cache
-    // Readers keep pointers to published rows after dropping cache_mtx.
-    // Do not overwrite their backing arrays on a second load.
-    std::atomic_bool cache_started{false};
     std::shared_mutex cache_mtx;
 
     // nhood_cache

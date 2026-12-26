@@ -469,9 +469,13 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
     search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
 
     // load diskann pq code and meta info
+    std::shared_ptr<AlignedFileReader> reader = nullptr;
+
+    reader.reset(new LinuxAlignedFileReader());
+
+    pq_flash_index_ = std::make_unique<diskann::PQFlashAisaqIndex<DataType>>(reader, diskann_metric);
+
     auto disk_ann_call = [&]() {
-        auto reader = std::make_shared<LinuxAlignedFileReader>();
-        pq_flash_index_ = std::make_unique<diskann::PQFlashAisaqIndex<DataType>>(reader, diskann_metric);
         int res = pq_flash_index_->aisaq_load(search_pool_->size(), index_prefix_.c_str());
         if (res != 0) {
             throw diskann::ANNException("AiSAQ load returned non-zero value: " + std::to_string(res), -1);
@@ -487,18 +491,13 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
         prep_conf.pq_read_page_cache_size.value() = 0;
     }
 
-    auto init_pq = [&]() {
-        if (prep_conf.pq_cache_size.value() > 0) {
-            std::string pq_compressed_vectors_path = index_prefix_ + "_pq_compressed.bin";
-            pq_flash_index_->aisaq_load_pq_cache(pq_compressed_vectors_path, prep_conf.pq_cache_size.value(),
-                                                 diskann::aisaq_pq_cache_policy_auto);
-        }
+    if (prep_conf.pq_cache_size.value() > 0) {
+        std::string pq_compressed_vectors_path = index_prefix_ + "_pq_compressed.bin";
+        pq_flash_index_->aisaq_load_pq_cache(pq_compressed_vectors_path, prep_conf.pq_cache_size.value(),
+                                             diskann::aisaq_pq_cache_policy_auto);
+    }
 
-        if (pq_flash_index_->aisaq_init(pq_read_io_engine, index_prefix_.c_str()) != 0) {
-            throw diskann::ANNException("Failed to initialize AiSAQ PQ reader or cache", -1);
-        }
-    };
-    if (TryDiskANNCall(init_pq) != Status::success) {
+    if (pq_flash_index_->aisaq_init(pq_read_io_engine, index_prefix_.c_str()) != 0) {
         return Status::aisaq_error;
     }
     count_.store(pq_flash_index_->get_num_points());
