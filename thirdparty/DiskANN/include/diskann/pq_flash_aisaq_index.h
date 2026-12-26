@@ -11,15 +11,6 @@
 
 #pragma once
 namespace diskann {
-    template<typename T>
-    struct AisaqThreadData{
-        class AisaqPQReaderContext *aisaq_pq_reader_ctx = nullptr;
-        uint32_t aisaq_max_read_nodes;
-        std::vector<uint64_t> aisaq_scratch_mem_offset;
-        NeighborPriorityQueue retset;
-        std::vector<Neighbor> full_retset;
-    };
-
 class AisaqPQDataGetter: public PQDataGetter {
 	uint32_t* _aisaq_rearranged_vectors_map;
 	bool _rearranged_index;
@@ -62,7 +53,6 @@ public:
     T *offset_to_node_coords(char *node_buf);
 
     char *aisaq_offset_to_node_aisaq_data(char *node_buf);
-    uint64_t aisaq_get_thread_data_size();
     uint64_t aisaq_cal_size();
     int aisaq_init(const diskann::aisaq_pq_io_engine pq_io_engine, const char *index_prefix);
     std::vector<bool> read_nodes(const std::vector<uint32_t> &node_ids,
@@ -104,8 +94,6 @@ public:
     
     void aisaq_load_cache_list(std::vector<uint32_t> &node_list);
     
-    void setup_thread_data(uint64_t nthreads);
-    
     uint32_t get_max_node_len();
     
     bool should_ignore_point(uint32_t id, float alpha, float& accumulative_alpha, const knowhere::BitsetView& bitset);
@@ -135,8 +123,6 @@ public:
                                                                          /*if _aisaq_rearrange_vectors_during_search is true the map will map origin id --> new id */
     /* AiSAQ num of inline pq vectors */
     uint32_t _aisaq_inline_pq_vectors = 0;
-    /* AiSAQ reader context size */
-    uint32_t _aisaq_reader_context_size = 0;
     /* AiSAQ multiple entry points */
     std::unique_ptr<uint32_t[]> _aisaq_entry_points = nullptr;
     size_t _aisaq_num_entry_points = 0;
@@ -146,7 +132,6 @@ public:
     
     bool _reorder_data_exists = false;
     
-    ConcurrentQueue<AisaqThreadData <T>> aisaq_thread_data;
     std::string index_prefix;
 
    private:
