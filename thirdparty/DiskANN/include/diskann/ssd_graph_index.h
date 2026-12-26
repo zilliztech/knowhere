@@ -36,11 +36,6 @@
 #define FULL_PRECISION_REORDER_MULTIPLIER 3
 
 namespace diskann {
-  // Raw IP uses squared L2 on augmented unit vectors. PQ uses negative IP.
-  inline float ip_score(float distance, bool disk_pq) {
-    return disk_pq ? -distance : 1.0f - distance / 2.0f;
-  }
-
   class ThreadSafeStateController {
    public:
     enum class Status {
@@ -187,7 +182,6 @@ namespace diskann {
 
     // convert a full-precision distance to the value stored in `backup_res`
     float to_backup_dist(float dist) const;
-    bool disk_pq = false;
 
     uint64_t q_dim = 0;
     uint64_t lsearch = 0;
@@ -273,7 +267,7 @@ namespace diskann {
         const float                                      filter_ratio = -1.0f,
         const NavigationQuerySetup                      &navigation_setup = {});
 
-    virtual void calc_dist_by_ids(const T *query, const int64_t *ids, const int64_t n,
+    void calc_dist_by_ids(const T *query, const int64_t *ids, const int64_t n,
                           float *const output_dists);
 
     void get_vector_by_ids(const int64_t *ids, const int64_t n,
@@ -308,7 +302,6 @@ namespace diskann {
 
     // for async cache making task
     void destroy_cache_async_task();
-    bool has_disk_pq() const { return use_disk_index_pq; }
 
   protected:
     void use_medoids_data_as_centroids();
@@ -431,17 +424,6 @@ namespace diskann {
     bool              use_disk_index_pq = false;
     _u64              disk_pq_n_chunks = 0;
     FixedChunkPQTable disk_pq_table;
-
-    // Disk PQ computes negative IP directly. Keep it through ranking:
-    // converting to 2*(1-dot) first rounds small nonzero dots to zero.
-    float node_distance(const T *query, const float *query_float, T *coords, _u64 id) {
-      if (!use_disk_index_pq)
-        return dist_cmp_wrap(query, coords, aligned_dim, id);
-      auto *code = reinterpret_cast<_u8 *>(coords);
-      if (metric == Metric::INNER_PRODUCT || metric == Metric::COSINE)
-        return disk_pq_table.inner_product(query_float, code);
-      return disk_pq_table.l2_distance(query_float, code);
-    }
 
     // medoid/start info
 

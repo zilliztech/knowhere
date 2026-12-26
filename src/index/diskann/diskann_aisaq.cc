@@ -74,19 +74,12 @@ class AisaqIndexNode : public IndexNode {
 
     static bool
     StaticHasRawData(const knowhere::BaseConfig& config, const IndexVersion& version) {
-        const auto* disk_config = dynamic_cast<const DiskANNConfig*>(&config);
-        if (disk_config && disk_config->disk_pq_dims.value_or(0) != 0) {
-            return false;
-        }
         knowhere::MetricType metric_type = config.metric_type.has_value() ? config.metric_type.value() : "";
         return IsMetricType(metric_type, metric::L2) || IsMetricType(metric_type, metric::COSINE);
     }
 
     bool
     HasRawData(const std::string& metric_type) const override {
-        if (has_disk_pq_.load()) {
-            return false;
-        }
         return IsMetricType(metric_type, metric::L2) || IsMetricType(metric_type, metric::COSINE);
     }
 
@@ -197,7 +190,6 @@ class AisaqIndexNode : public IndexNode {
     std::string index_prefix_;
     mutable std::mutex preparation_lock_;
     std::atomic_bool is_prepared_;
-    std::atomic_bool has_disk_pq_{false};
     std::shared_ptr<milvus::FileManager> file_manager_;
     std::unique_ptr<diskann::PQFlashAisaqIndex<DataType>> ssd_graph_index_;
     std::atomic_int64_t dim_;
@@ -241,11 +233,6 @@ GetNecessaryFilenames(const std::string& prefix, const bool need_norm, const boo
                       diskann::NavigationFilePurpose purpose = diskann::NavigationFilePurpose::Build) {
     std::vector<std::string> filenames;
     navigation.GetNecessaryFilenames(prefix, filenames, purpose);
-    // The header-only navigation model leaves ordinary codes to the AiSAQ
-    // reader. Materialize its file too when restoring into an empty directory.
-    if (purpose == diskann::NavigationFilePurpose::Load && !rearrange) {
-        filenames.push_back(diskann::get_pq_compressed_filename(prefix));
-    }
     if (purpose == diskann::NavigationFilePurpose::Build) {
         filenames.push_back(diskann::GetNavigationMetadataFilename(prefix));
     }
@@ -465,7 +452,6 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
         }
     }
     cleanup_on_failure.dismiss();
-    has_disk_pq_.store(build_conf.disk_pq_dims.value_or(0) > 0);
     is_prepared_.store(false);
     return Status::success;
 }
@@ -475,6 +461,8 @@ Status
 AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
                                       milvus::OpContext* op_context) {
     const auto& prep_conf = static_cast<const AisaqConfig&>(*cfg);
+    bool rearrange = prep_conf.rearrange.value();
+    bool entry_points = prep_conf.num_entry_points.value() > 0;
     assert(prep_conf.pq_cache_size.has_value());
     LOG_KNOWHERE_INFO_ << "AiSAQ deserialize configuration:"
                        << " max vectors_beam_width: " << diskann::defaults::MAX_AISAQ_VECTORS_BEAMWIDTH
@@ -497,23 +485,6 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
         return Status::invalid_param_in_json;
     }
     index_prefix_ = prep_conf.index_prefix.value();
-    // The builder disables rearrangement when every neighbor is inline.
-    // Use the actual file set, including when loading with the original options.
-    auto present = [&](const std::string& name) -> std::optional<bool> {
-        const auto& manager = *file_manager_;
-        if (typeid(manager) == typeid(milvus::LocalFileManager)) {
-            return file_exists(name);
-        }
-        return file_manager_->IsExisted(name);
-    };
-    const auto map = present(diskann::get_index_rearranged_filename(index_prefix_));
-    const auto reordered = present(diskann::get_pq_compressed_rearranged_filename(index_prefix_));
-    const auto entries = present(diskann::get_index_entry_points_filename(index_prefix_));
-    if (!map || !reordered || !entries || *map != *reordered) {
-        return Status::disk_file_error;
-    }
-    const bool rearrange = *map;
-    const bool entry_points = *entries;
     bool is_ip = IsMetricType(prep_conf.metric_type.value(), knowhere::metric::IP);
     bool need_norm = IsMetricType(prep_conf.metric_type.value(), knowhere::metric::IP) ||
                      IsMetricType(prep_conf.metric_type.value(), knowhere::metric::COSINE);
@@ -708,7 +679,6 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
         }
     }
 
-    has_disk_pq_.store(ssd_graph_index_->has_disk_pq());
     is_prepared_.store(true);
     LOG_KNOWHERE_INFO_ << "End of AiSAQ loading.";
     return Status::success;

@@ -177,7 +177,7 @@ namespace diskann {
   template<typename T>
   float IteratorWorkspace<T>::to_backup_dist(float dist) const {
     if (metric == diskann::Metric::INNER_PRODUCT) {
-      dist = -ip_score(dist, disk_pq);
+      dist = dist / 2.0f - 1.0f;
       if (max_base_norm != 0) {
         dist *= (max_base_norm * query_norm);
       }
@@ -946,10 +946,6 @@ namespace diskann {
         pq_batch_ids.clear();
       }
     }
-    auto refine = [&](T *coords, _u64 id) {
-      return node_distance(query, query_float, coords, id);
-    };
-
     // deduplicate sectors by ids
     while (const auto opt = pq_max_heap.Pop()) {
       const auto [dist, id] = opt.value();
@@ -958,7 +954,8 @@ namespace diskann {
       {
         std::shared_lock<std::shared_mutex> lock(this->cache_mtx);
         if (coord_cache.find(id) != coord_cache.end()) {
-          float dist = refine(coord_cache.at(id), id);
+          float dist = dist_cmp_wrap(query, coord_cache.at(id),
+                                     (size_t) aligned_dim, id);
           max_heap.Push(dist, id);
           continue;
         }
@@ -998,7 +995,8 @@ namespace diskann {
             char *node_buf = get_offset_to_node(sector_buf, cur_id);
             memcpy(node_fp_coords_copy, node_buf,
                    disk_bytes_per_point);  // Do we really need memcpy here?
-            float dist = refine(node_fp_coords_copy, cur_id);
+            float dist = dist_cmp_wrap(query, node_fp_coords_copy,
+                                       (size_t) aligned_dim, cur_id);
             max_heap.Push(dist, cur_id);
             if (feder != nullptr) {
               feder->visit_info_.AddTopCandidateInfo(cur_id, dist);
@@ -1025,7 +1023,7 @@ namespace diskann {
         if (distances != nullptr) {
           distances[i] = dis;
           if (metric == diskann::Metric::INNER_PRODUCT) {
-            distances[i] = ip_score(distances[i], use_disk_index_pq);
+            distances[i] = 1.0 - distances[i] / 2.0;
             if (max_base_norm != 0) {
               distances[i] *= (max_base_norm * query_norm);
             }
@@ -1275,8 +1273,19 @@ namespace diskann {
       auto process_node = [&](T *node_fp_coords_copy, auto node_id, auto n_nbr,
                               auto *nbrs) {
         if (bitset_view.empty() || !bitset_view.test(node_id)) {
-          float cur_expanded_dist =
-              node_distance(query, query_float, node_fp_coords_copy, node_id);
+          float cur_expanded_dist;
+          if (!use_disk_index_pq) {
+            cur_expanded_dist = dist_cmp_wrap(query, node_fp_coords_copy,
+                                              (size_t) aligned_dim, node_id);
+          } else {
+            if (metric == diskann::Metric::INNER_PRODUCT ||
+                metric == diskann::Metric::COSINE)
+              cur_expanded_dist = disk_pq_table.inner_product(
+                  query_float, (_u8 *) node_fp_coords_copy);
+            else
+              cur_expanded_dist = disk_pq_table.l2_distance(
+                  query_float, (_u8 *) node_fp_coords_copy);
+          }
           full_retset.push_back(
               Neighbor((unsigned) node_id, cur_expanded_dist, true));
 
@@ -1435,7 +1444,7 @@ namespace diskann {
         distances[i] = full_retset[i].distance;
         if (metric == diskann::Metric::INNER_PRODUCT) {
           // convert l2 distance to ip distance
-          distances[i] = ip_score(distances[i], use_disk_index_pq && !use_reorder_data);
+          distances[i] = 1.0 - distances[i] / 2.0;
           // rescale to revert back to original norms (cancelling the effect of
           // base and query pre-processing)
           if (max_base_norm != 0)
@@ -1471,12 +1480,12 @@ namespace diskann {
     const T *query = data.scratch.aligned_query_T;
 
     auto finalize = [&]() {
-      // node_distance returns DiskANN's internal distance representation.
+      // dist_cmp_wrap returns DiskANN's internal distance representation.
       // Convert it before returning, regardless of whether vectors came from
       // the coordinate cache or disk.
       if (metric == diskann::Metric::INNER_PRODUCT) {
         for (int64_t i = 0; i < n; ++i) {
-          output_dists[i] = ip_score(output_dists[i], use_disk_index_pq);
+          output_dists[i] = 1.0 - output_dists[i] / 2.0;
           if (max_base_norm != 0) {
             output_dists[i] *= (max_base_norm * query_norm);
           }
@@ -1502,7 +1511,7 @@ namespace diskann {
         if (it != coord_cache.end()) {
           // Vector is in cache, calculate distance directly
           output_dists[i] =
-              node_distance(query, query_scratch->aligned_query_float, it->second, id);
+              dist_cmp_wrap(query, it->second, (size_t) aligned_dim, id);
 
         } else {
           // Need to read from disk
@@ -1568,14 +1577,10 @@ namespace diskann {
           int64_t output_idx = uncached_indices[uncached_pos];
           char   *node_buf = get_offset_to_node(sector_buf, id);
           T      *node_coords = OFFSET_TO_NODE_COORDS(node_buf);
-          if (!use_disk_index_pq &&
-              (data_dim != aligned_dim || (reinterpret_cast<uintptr_t>(node_coords) & 31))) {
-            node_coords = query_scratch->coord_scratch;
-            memcpy(node_coords, node_buf, disk_bytes_per_point);
-          }
 
+          // Calculate raw distance (not PQ distance)
           output_dists[output_idx] =
-              node_distance(query, query_scratch->aligned_query_float, node_coords, id);
+              dist_cmp_wrap(query, node_coords, (size_t) aligned_dim, id);
         }
       }
     }
@@ -1622,8 +1627,6 @@ namespace diskann {
   template<typename T>
   void SSDGraphIndex<T>::get_vector_by_ids(const int64_t *ids, const int64_t n,
                                           T *output_data) {
-    if (use_disk_index_pq)
-      throw ANNException("Cannot retrieve raw vectors from disk PQ codes", -1);
     auto sectors_to_visit =
         get_sectors_layout_and_write_data_from_cache(ids, n, output_data);
     if (0 == sectors_to_visit.size()) {
@@ -1637,11 +1640,17 @@ namespace diskann {
     // overlapping I/O batches and release them when this call returns.
     const size_t half_buf_idx = batch_size * read_len_for_node;
     const size_t buffers = sectors_to_visit.size() > batch_size ? 2 : 1;
+    const size_t io_bytes = buffers * half_buf_idx;
+    const size_t copy_slack = use_disk_index_pq ? data_dim * sizeof(T) : 0;
+    const size_t total_bytes =
+        ROUND_UP(io_bytes + copy_slack, defaults::SECTOR_LEN);
     std::unique_ptr<void, decltype(&aligned_free)> sectors(
-        std::aligned_alloc(defaults::SECTOR_LEN, buffers * half_buf_idx), aligned_free);
+        std::aligned_alloc(defaults::SECTOR_LEN, total_bytes), aligned_free);
     if (!sectors)
       throw std::bad_alloc();
     auto *sector_scratch = static_cast<char *>(sectors.get());
+    if (copy_slack > 0)
+      std::memset(sector_scratch + io_bytes, 0, total_bytes - io_bytes);
     std::vector<AlignedRead> frontier_read_reqs;
     frontier_read_reqs.reserve(batch_size);
 
@@ -1730,7 +1739,6 @@ namespace diskann {
 
   template<typename T>
   void SSDGraphIndex<T>::getIteratorNextBatch(IteratorWorkspace<T> *workspace) {
-    workspace->disk_pq = use_disk_index_pq;
     if (workspace->beam_width > defaults::MAX_N_SECTOR_READS)
       throw ANNException("Beamwidth can not be higher than MAX_N_SECTOR_READS",
                          -1, __FUNCSIG__, __FILE__, __LINE__);
@@ -1833,9 +1841,20 @@ namespace diskann {
     auto process_node = [&](T *node_fp_coords_copy, auto node_id, auto n_nbr,
                             auto *nbrs) {
       if (workspace->bitset.empty() || !workspace->bitset.test(node_id)) {
-        float cur_expanded_dist =
-            node_distance(workspace->aligned_query_T, workspace->aligned_query_float,
-                          node_fp_coords_copy, node_id);
+        float cur_expanded_dist;
+        if (!use_disk_index_pq) {
+          cur_expanded_dist =
+              dist_cmp_wrap(workspace->aligned_query_T, node_fp_coords_copy,
+                            (size_t) aligned_dim, node_id);
+        } else {
+          if (metric == diskann::Metric::INNER_PRODUCT ||
+              metric == diskann::Metric::COSINE)
+            cur_expanded_dist = disk_pq_table.inner_product(
+                workspace->aligned_query_float, (_u8 *) node_fp_coords_copy);
+          else
+            cur_expanded_dist = disk_pq_table.l2_distance(
+                workspace->aligned_query_float, (_u8 *) node_fp_coords_copy);
+        }
         workspace->insert_to_full((unsigned) node_id, cur_expanded_dist);
       }
 
@@ -1989,8 +2008,17 @@ namespace diskann {
     }
 
     auto full_dist = [&](T *node_fp_coords, unsigned id) {
-      return node_distance(workspace->aligned_query_T, workspace->aligned_query_float,
-                           node_fp_coords, id);
+      if (!use_disk_index_pq) {
+        return dist_cmp_wrap(workspace->aligned_query_T, node_fp_coords,
+                             (size_t) aligned_dim, id);
+      }
+      if (metric == diskann::Metric::INNER_PRODUCT ||
+          metric == diskann::Metric::COSINE) {
+        return disk_pq_table.inner_product(workspace->aligned_query_float,
+                                           (_u8 *) node_fp_coords);
+      }
+      return disk_pq_table.l2_distance(workspace->aligned_query_float,
+                                       (_u8 *) node_fp_coords);
     };
     auto emit = [&](unsigned id, float dist) {
       workspace->backup_res.emplace_back(id, workspace->to_backup_dist(dist));
