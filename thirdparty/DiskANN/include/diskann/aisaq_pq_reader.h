@@ -10,6 +10,7 @@
 #include "aligned_file_reader.h"
 
 namespace diskann {
+    class AisaqPQReaderBuffersPoolMgr;
     class AisaqPQReaderContext;
     
     class AisaqPQReader {
@@ -35,6 +36,7 @@ namespace diskann {
         AisaqPQReader();
         virtual int init_reader(const char *pq_file_path, bool rearranged) = 0;
         virtual void cleanup_reader() = 0;
+        virtual void drain_context(AisaqPQReaderContext &ctx) = 0;
         int init_reader_common(const char *pq_file_path, bool rearranged);
         void cleanup_reader_common();
         /* helpers */
@@ -52,6 +54,7 @@ namespace diskann {
         uint32_t m_num_vectors;
         uint32_t m_pq_vector_size; /* in bytes */
         uint32_t m_max_io_size_sectors;
+        AisaqPQReaderBuffersPoolMgr *m_buffers_pool_mgr = nullptr;
     };
 }
 
