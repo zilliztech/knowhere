@@ -518,6 +518,69 @@ class IvfRaBitQFastScanConfig : public IvfConfig {
     }
 };
 
+// Config for IVF_TIEREDQ: an IVF index whose lists hold TieredQ codes (thirdparty/tieredq).
+// The codec's budget is tq_bits per dimension (fractional budgets allowed), with optional IndexRefine rescoring.
+class IvfTieredQConfig : public IvfConfig {
+ public:
+    CFG_FLOAT tq_bits;
+    CFG_INT tq_manifolds;
+
+    // whether an index is built with a refine support
+    CFG_BOOL refine;
+    // undefined value leads to a search without a refine
+    CFG_FLOAT refine_k;
+    // type of refine
+    CFG_STRING refine_type;
+    KNOWHERE_DECLARE_CONFIG(IvfTieredQConfig) {
+        KNOWHERE_CONFIG_DECLARE_FIELD(tq_bits)
+            .description("TieredQ code bits per dimension")
+            .set_default(1.0f)
+            .set_range(0.0f, 8.0f, false, true)
+            .for_train()
+            .for_static();
+        KNOWHERE_CONFIG_DECLARE_FIELD(tq_manifolds)
+            .description("TieredQ local PCA manifolds: 0 automatic, 1 one global PCA, 2-16 fixed")
+            .set_default(0)
+            .set_range(0, 16)
+            .for_train()
+            .for_static();
+        KNOWHERE_CONFIG_DECLARE_FIELD(refine)
+            .description("whether the refine is used during the train")
+            .set_default(false)
+            .for_train()
+            .for_static();
+        KNOWHERE_CONFIG_DECLARE_FIELD(refine_k)
+            .description("refine k")
+            .set_default(1)
+            .set_range(1, std::numeric_limits<CFG_FLOAT::value_type>::max())
+            .for_search();
+        KNOWHERE_CONFIG_DECLARE_FIELD(refine_type)
+            .description("the type of a refine index")
+            .allow_empty_without_default()
+            .for_train()
+            .for_static();
+    }
+
+    Status
+    CheckAndAdjust(PARAM_TYPE param_type, std::string* err_msg) override {
+        const auto base_status = IvfConfig::CheckAndAdjust(param_type, err_msg);
+        if (base_status != Status::success) {
+            return base_status;
+        }
+
+        if (param_type == PARAM_TYPE::TRAIN) {
+            if (refine_type.has_value()) {
+                if (!WhetherAcceptableRefineType(refine_type.value())) {
+                    std::string msg = "invalid refine type : " + refine_type.value() +
+                                      ", optional types are [sq6, sq8, fp16, bf16, fp32, flat]";
+                    return HandleError(err_msg, msg, Status::invalid_args);
+                }
+            }
+        }
+        return Status::success;
+    }
+};
+
 }  // namespace knowhere
 
 #endif /* IVF_CONFIG_H */
