@@ -13,7 +13,6 @@
 #include <sys/resource.h>
 
 #include <atomic>
-#include <future>
 #include <limits>
 #include <random>
 #include <string>
@@ -29,7 +28,6 @@
 #include "diskann/diskann_gpu.h"
 #include "diskann/linux_aligned_file_reader.h"
 #include "diskann/partition_and_pq.h"
-#include "diskann/pq_flash_aisaq_index.h"
 #include "diskann/pq_navigation.h"
 #include "diskann/rabitq_navigation.h"
 #include "diskann/ssd_graph_index.h"
@@ -178,62 +176,7 @@ TEST_CASE("DiskANN native graph degree respects the backend limit", "[diskann][n
     REQUIRE(knowhere::Config::Load(shared, request, knowhere::PARAM_TYPE::TRAIN) == knowhere::Status::success);
 }
 
-TEST_CASE("AiSAQ drains pending reads on detach and rejects truncated PQ codes", "[diskann][scratch]") {
-    const auto path = (fs::current_path() / "aisaq_scratch_test.bin").string();
-    auto cleanup = folly::makeGuard([&] { fs::remove(path); });
-    std::vector<uint8_t> codes(24, 42);
-    diskann::save_bin<uint8_t>(path, codes.data(), 3, 8);
-    std::unique_ptr<diskann::AisaqPQReader> reader(
-        diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), false));
-    REQUIRE(reader);
-    auto pool = AioContextPool::GetGlobalAioPool();
-    auto handle = pool->pop();
-    auto put = folly::makeGuard([&] { pool->push(handle); });
-    auto* ctx = reader->create_context(1);
-    REQUIRE(ctx);
-    auto destroy = folly::makeGuard([&] { diskann::AisaqPQReader::destroy_context(*ctx); });
-    reader->set_io_ctx(*ctx, &handle);
-    uint32_t id = 2, count = 0, pos = 0;
-    uint8_t* code = nullptr;
-    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
-    REQUIRE(count == 1);
-    reader->set_io_ctx(*ctx, nullptr);
-    io_event event;
-    timespec timeout{};
-    REQUIRE(io_getevents(handle, 0, 1, &event, &timeout) == 0);
-
-    // The final unpadded block is valid, but losing one code byte is not.
-    reader->set_io_ctx(*ctx, &handle);
-    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
-    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
-    REQUIRE(count == 1);
-    REQUIRE(code[7] == 42);
-    reader->read_pq_vectors_done(*ctx);
-    reader->set_io_ctx(*ctx, nullptr);
-
-    // A worker can outlive its index. Use another inode with the same page numbers.
-    reader.reset();
-    fs::remove(path);
-    std::fill(codes.begin(), codes.end(), 17);
-    diskann::save_bin<uint8_t>(path, codes.data(), 3, 8);
-    reader.reset(diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), false));
-    REQUIRE(reader);
-    REQUIRE(reader->compatible_context(*ctx, 1));
-    REQUIRE_FALSE(reader->compatible_context(*ctx, 2));
-    reader->set_io_ctx(*ctx, &handle);
-    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
-    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
-    REQUIRE(count == 1);
-    REQUIRE(code[7] == 17);
-    reader->read_pq_vectors_done(*ctx);
-
-    fs::resize_file(path, fs::file_size(path) - 1);
-    REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
-    REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) != 0);
-    reader->set_io_ctx(*ctx, nullptr);
-}
-
-TEST_CASE("AiSAQ detaching a worker invalidates real rearranged cache hits", "[diskann][scratch]") {
+TEST_CASE("AiSAQ reuses worker context across indexes and clears page cache on detach", "[diskann][scratch]") {
     const auto path = fs::current_path() / "aisaq_rearranged_scratch.bin";
     auto cleanup = folly::makeGuard([&] { fs::remove(path); });
     auto pool = AioContextPool::GetGlobalAioPool();
@@ -259,7 +202,8 @@ TEST_CASE("AiSAQ detaching a worker invalidates real rearranged cache hits", "[d
         }
         REQUIRE(ctx);
         REQUIRE(reader->compatible_context(*ctx, 1));
-        reader->bind_for_search(*ctx, io);
+        REQUIRE_FALSE(reader->compatible_context(*ctx, 2));
+        reader->set_io_ctx(*ctx, io);
         REQUIRE(reader->set_page_cache_size(*ctx, page));
         for (uint32_t expected_ios : {1, 0}) {
             uint32_t id = 2, count = 0, pos = 0;
@@ -275,405 +219,6 @@ TEST_CASE("AiSAQ detaching a worker invalidates real rearranged cache hits", "[d
         reader.reset();
         fs::remove(path);
     }
-}
-
-// Isolate quota injection from the process-wide pool used by the other tests.
-struct AioContextPoolTest {
-    inline static int failures = 0;
-    inline static int retired = 0;
-    inline static char handle;
-    inline static std::atomic<bool> cancel{false};
-    inline static bool cancel_on_setup = false;
-
-    static int
-    Setup(int, io_context_t* ctx) {
-        if (failures > 0) {
-            --failures;
-            return -EAGAIN;
-        }
-        if (cancel_on_setup) {
-            cancel_on_setup = false;
-            cancel = true;
-        }
-        *ctx = reinterpret_cast<io_context_t>(&handle);
-        return 0;
-    }
-
-    static int
-    Destroy(io_context_t) {
-        ++retired;
-        return 0;
-    }
-
-    static AioContextPool
-    Single() {
-        return AioContextPool(1, 1, Setup, Destroy);
-    }
-};
-
-TEST_CASE("DiskANN retries after the last AIO replacement failed", "[diskann][scratch]") {
-    AioContextPoolTest::retired = 0;
-    AioContextPoolTest::failures = 0;
-    {
-        auto pool = AioContextPoolTest::Single();
-        auto ctx = pool.pop();
-        REQUIRE(pool.pop(false) == nullptr);
-        AioContextPoolTest::failures = 3;
-        pool.discard(ctx);
-        REQUIRE(ctx == nullptr);
-        REQUIRE(AioContextPoolTest::retired == 1);
-        REQUIRE_THROWS_AS(pool.pop(), diskann::ANNException);
-        REQUIRE(AioContextPoolTest::failures == 0);
-        // Cancel while the replacement is being created outside the lock.
-        AioContextPoolTest::cancel = false;
-        AioContextPoolTest::cancel_on_setup = true;
-        {
-            AioContextPool::CancellableWait wait(AioContextPoolTest::cancel);
-            REQUIRE_THROWS_AS(pool.pop(), diskann::ANNException);
-            REQUIRE(AioContextPoolTest::cancel.load());
-            // Cancellation must also win when a handle is already queued.
-            REQUIRE_THROWS_AS(pool.pop(false), diskann::ANNException);
-        }
-        ctx = pool.pop(false);
-        REQUIRE(ctx != nullptr);
-        pool.push(ctx);
-        REQUIRE(pool.pop(false) == ctx);
-        REQUIRE(pool.pop(false) == nullptr);
-        pool.push(ctx);
-    }
-    REQUIRE(AioContextPoolTest::retired == 2);
-}
-
-TEST_CASE("DiskANN nested readers never block on their caller's handle", "[diskann][scratch]") {
-    struct Reader : LinuxAlignedFileReader {
-        IOContext
-        try_get_ctx() override {
-            ++tries;
-            return nullptr;
-        }
-        int tries = 0;
-    } first, second;
-    {
-        AlignedFileReader::ScopedContext outer(first);
-        REQUIRE_THROWS_AS(AlignedFileReader::ScopedContext{second}, diskann::ANNException);
-        REQUIRE(second.tries == 1);
-    }
-    AlignedFileReader::ScopedContext next(second);
-    REQUIRE(next.get() != nullptr);
-}
-
-TEST_CASE("AiSAQ init retries, cache replacement, async cancellation, and short-read rejection", "[diskann][scratch]") {
-    constexpr uint32_t rows = 1000, dim = 32, chunks = 8;
-    const auto dir = fs::current_path() / "aisaq_filter_scratch";
-    REQUIRE(fs::create_directory(dir));
-    auto cleanup = folly::makeGuard([&] { fs::remove_all(dir); });
-    const auto prefix = (dir / "index").string();
-    auto dataset = GenDataSet(rows, dim, 741);
-    const auto* data = static_cast<const float*>(dataset->GetTensor());
-    diskann::BuildConfig config;
-    config.data_file_path = (dir / "source.bin").string();
-    config.index_file_path = prefix;
-    config.max_degree = 16;
-    config.search_list_size = 64;
-    config.index_mem_gb = 1;
-    const auto metric = GENERATE(diskann::Metric::L2, diskann::Metric::INNER_PRODUCT);
-    config.compare_metric = metric;
-    config.disk_pq_dims = 0;
-    config.aisaq_mode = true;
-    config.num_entry_points = 10;
-    diskann::save_bin<const float>(config.data_file_path, data, rows, dim);
-    constexpr double budget = (rows * chunks) / 1073741824.0;
-    diskann::PQNavigationStore build_model(false, false, {budget});
-    REQUIRE(diskann::build_disk_index<float>(config, build_model) == 0);
-    const bool permute = GENERATE(false, true);
-    const auto codes = prefix + "_pq_compressed.bin";
-    const auto active_codes = permute ? prefix + "_pq_compressed_rearranged.bin" : codes;
-    auto pq_fds = [&] {
-        size_t count = 0;
-        for (const auto& fd : fs::directory_iterator("/proc/self/fd")) {
-            std::error_code ec;
-            if (fs::equivalent(fd.path(), active_codes, ec)) {
-                ++count;
-            }
-        }
-        return count;
-    };
-    const auto initial = pq_fds();
-    struct GatedReader : LinuxAlignedFileReader {
-        std::atomic_bool armed{false};
-        std::atomic_bool signal_borrow{false};
-        std::promise<void> borrowing;
-        IOContext
-        get_ctx() override {
-            if (signal_borrow.exchange(false)) {
-                borrowing.set_value();
-            }
-            return LinuxAlignedFileReader::get_ctx();
-        }
-        int reads_until_failure = 0;
-        IOContext
-        try_get_ctx() override {
-            return nullptr;
-        }
-        std::promise<void> entered;
-        std::promise<void> resume;
-        std::atomic_bool resumed{false};
-        std::atomic_bool drained{false};
-        void
-        read(std::vector<AlignedRead>& reqs, IOContext& ctx, bool async = false) override {
-            if (reads_until_failure && --reads_until_failure == 0) {
-                throw diskann::ANNException("injected cache read error", -1);
-            }
-            if (!reqs.empty() && armed.exchange(false)) {
-                // Pause after the kernel accepts the batch, before collecting
-                // any completions. Stop must wait for the actual drain.
-                auto ready = resume.get_future();
-                submit_req(ctx, reqs);
-                entered.set_value();
-                resumed = ready.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
-                // Even a failed test must retire the outstanding reads.
-                get_submitted_req(ctx, reqs.size());
-                drained = true;
-                return;
-            }
-            LinuxAlignedFileReader::read(reqs, ctx, async);
-        }
-    };
-    struct Index : diskann::PQFlashAisaqIndex<float> {
-        using PQFlashAisaqIndex::PQFlashAisaqIndex;
-
-        auto
-        Controller() {
-            return state_controller;
-        }
-    };
-    {
-        std::vector<uint8_t> original(rows * chunks), reordered(rows * chunks);
-        if (permute) {
-            std::ifstream input(codes, std::ios::binary);
-            input.seekg(2 * sizeof(uint32_t));
-            REQUIRE(input.read(reinterpret_cast<char*>(original.data()), original.size()).good());
-            std::vector<uint32_t> map(rows);
-            for (size_t j = 0; j < rows; ++j) {
-                map[j] = (j + 37) % rows;
-                std::memcpy(reordered.data() + map[j] * chunks, original.data() + j * chunks, chunks);
-            }
-            diskann::save_bin<uint32_t>(prefix + "_disk.index_rearrange.bin", map.data(), rows, 1);
-            constexpr uint32_t page = diskann::defaults::SECTOR_LEN;
-            const uint32_t meta[] = {rows, chunks, page};
-            std::vector<uint8_t> bytes(page + ((reordered.size() + page - 1) / page) * page);
-            std::memcpy(bytes.data(), meta, sizeof(meta));
-            std::memcpy(bytes.data() + page, reordered.data(), reordered.size());
-            std::ofstream(active_codes, std::ios::binary)
-                .write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        }
-        auto reader = std::make_shared<GatedReader>();
-        Index index(reader, metric);
-        auto model = std::make_unique<diskann::PQNavigationStore>(false, false);
-        REQUIRE(model->Load(prefix) == 0);
-        REQUIRE(index.aisaq_load(1, prefix.c_str(), std::move(model)) == 0);
-        {
-            AlignedFileReader::ScopedContext outer(*reader);
-            REQUIRE_THROWS_AS(index.aisaq_init(diskann::aisaq_pq_io_engine_aio, prefix.c_str()), diskann::ANNException);
-        }
-        REQUIRE(pq_fds() == initial);
-        // Fail after opening the PQ file, then retry on the same native object.
-        const auto entries = prefix + "_disk.index_entry_points.bin";
-        fs::rename(entries, entries + ".original");
-        uint32_t invalid = rows;
-        diskann::save_bin<uint32_t>(entries, &invalid, 1, 1);
-        REQUIRE(index.aisaq_init(diskann::aisaq_pq_io_engine_aio, prefix.c_str()) != 0);
-        REQUIRE(pq_fds() == initial);
-        REQUIRE_FALSE(index._aisaq_pq_vectors_reader);
-        REQUIRE_FALSE(index._aisaq_medoids_pq_vectors_buff);
-        fs::rename(entries + ".original", entries);
-        REQUIRE(index.aisaq_init(diskann::aisaq_pq_io_engine_aio, prefix.c_str()) == 0);
-
-        REQUIRE(pq_fds() == initial + 1);
-        {
-            auto* active = index._aisaq_pq_vectors_reader.get();
-            AlignedFileReader::ScopedContext outer(*reader);
-            REQUIRE(index.aisaq_init(diskann::aisaq_pq_io_engine_aio, prefix.c_str()) != 0);
-            REQUIRE(index._aisaq_pq_vectors_reader.get() == active);
-        }
-        // The single FIFO worker cannot reach the second job until we
-        // release the first job's synchronous graph read.
-        if (metric == diskann::Metric::L2 && !permute) {
-            using Status = diskann::ThreadSafeStateController::Status;
-            auto state = index.Controller();
-            // The worker has left the queue but cannot borrow a context.
-            // Stop must finish before the caller returns any handles.
-            auto pool = AioContextPool::GetGlobalAioPool();
-            std::vector<io_context_t> held;
-            auto release = folly::makeGuard([&] {
-                for (auto handle : held) {
-                    pool->push(handle);
-                }
-            });
-            while (auto handle = pool->pop(false)) {
-                held.push_back(handle);
-            }
-            REQUIRE_FALSE(held.empty());
-            reader->signal_borrow = true;
-            index.aisaq_async_generate_cache_list_from_sample_queries(config.data_file_path, 16, 4, 4);
-            REQUIRE(reader->borrowing.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
-            REQUIRE(state->status == Status::DOING);
-            auto cancel = std::async(std::launch::async, [&] { index.destroy_cache_async_task(); });
-            auto stopped = cancel.wait_for(std::chrono::seconds(3));
-            for (auto handle : held) {
-                pool->push(handle);
-            }
-            release.dismiss();
-            cancel.get();
-            REQUIRE(stopped == std::future_status::ready);
-            REQUIRE(state->status == Status::DONE);
-
-            auto queued = std::make_unique<Index>(std::make_shared<LinuxAlignedFileReader>(), metric);
-            auto cancelled = queued->Controller();
-            queued->aisaq_async_generate_cache_list_from_sample_queries(prefix + ".missing", 16, 4, 4);
-            {
-                std::unique_lock<std::mutex> lock(cancelled->status_mtx);
-                REQUIRE(cancelled->cond.wait_for(lock, std::chrono::seconds(5),
-                                                 [&] { return cancelled->status == Status::DONE; }));
-            }
-            reader->armed = true;
-            index.aisaq_async_generate_cache_list_from_sample_queries(config.data_file_path, 16, 4, 4);
-            REQUIRE(reader->entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
-            queued->aisaq_async_generate_cache_list_from_sample_queries(config.data_file_path, 16, 4, 4);
-            REQUIRE(cancelled->status == Status::QUEUED);
-            REQUIRE_THROWS_AS(
-                queued->aisaq_async_generate_cache_list_from_sample_queries(config.data_file_path, 16, 4, 4),
-                diskann::ANNException);
-            queued.reset();
-            REQUIRE(cancelled->status == Status::KILLED);
-            auto stop = std::async(std::launch::async, [&] {
-                index.destroy_cache_async_task();
-                return reader->drained.load();
-            });
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (state->status == Status::DOING && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::yield();
-            }
-            const bool waiting = state->status == Status::STOPPING && state->cancel_io.load() &&
-                                 stop.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
-            const bool pending = !reader->drained;
-            reader->resume.set_value();
-            const bool drained_at_stop = stop.get();
-            REQUIRE(waiting);
-            REQUIRE(pending);
-            REQUIRE(reader->resumed.load());
-            REQUIRE(drained_at_stop);
-            REQUIRE(state->status == Status::DONE);
-            std::unique_lock<std::mutex> lock(cancelled->status_mtx);
-            REQUIRE(cancelled->cond.wait_for(lock, std::chrono::seconds(5),
-                                             [&] { return cancelled->status == Status::DONE; }));
-        }
-        int64_t id = -1, filtered = -1;
-        float distance = -1, filtered_distance = -1;
-        index.aisaq_cached_beam_search(data, 1, 64, &id, &distance, 8);
-        REQUIRE(id >= 0);
-        REQUIRE(id < rows);
-        REQUIRE(std::isfinite(distance));
-        std::vector<uint8_t> mask(rows / 8, 0xff);
-        mask[id / 8] &= ~(1U << (id % 8));
-        auto search = [&] {
-            index.aisaq_cached_beam_search(data, 1, 64, &filtered, &filtered_distance, 8, false, nullptr, nullptr,
-                                           knowhere::BitsetView(mask.data(), rows, rows - 1), 0.5f);
-        };
-        search();
-        REQUIRE(filtered == id);
-        REQUIRE(filtered_distance == distance);
-        uint32_t graph_id = id;
-        std::vector<uint32_t> batch{0, 1, 2, 3, 4, 5, 6, 7, 8};
-        for (int fail_at : {1, 2}) {
-            reader->reads_until_failure = fail_at;
-            REQUIRE_THROWS_AS(index.aisaq_load_cache_list(batch), diskann::ANNException);
-            REQUIRE(reader->reads_until_failure == 0);
-        }
-        std::vector<uint32_t> cache_ids{graph_id};
-        index.aisaq_load_cache_list(cache_ids);
-        cache_ids.push_back((graph_id + 1) % rows);
-        REQUIRE_THROWS_AS(index.aisaq_load_cache_list(cache_ids), diskann::ANNException);
-        search();
-        REQUIRE(filtered == id);
-        REQUIRE(filtered_distance == distance);
-        const auto capacity = AioContextPool::GetGlobalAioPool()->max_events_per_ctx();
-        const auto cache_count = capacity + 1;
-        REQUIRE(index.aisaq_load_pq_cache(prefix, cache_count * chunks, diskann::aisaq_pq_cache_policy_auto, permute));
-        std::ifstream file(codes, std::ios::binary);
-        file.seekg(2 * sizeof(uint32_t));
-        size_t hits = 0;
-        for (uint32_t row = 0; row < rows; ++row) {
-            uint8_t expected[chunks];
-            REQUIRE(file.read(reinterpret_cast<char*>(expected), chunks).good());
-            if (auto cached = index.aisaq_pq_cache_lookup(row)) {
-                ++hits;
-                REQUIRE(std::memcmp(expected, cached.get(), chunks) == 0);
-            }
-        }
-        REQUIRE(hits == cache_count);
-        // A failed replacement preserves the old cache and can be retried.
-        std::ifstream backup(active_codes, std::ios::binary);
-        std::vector<char> saved(fs::file_size(active_codes));
-        REQUIRE(backup.read(saved.data(), saved.size()).good());
-        auto* previous = index._aisaq_pq_vectors_cache_buf;
-        fs::resize_file(active_codes, 0);
-        REQUIRE_FALSE(
-            index.aisaq_load_pq_cache(prefix, cache_count * chunks, diskann::aisaq_pq_cache_policy_direct, permute));
-        REQUIRE(index._aisaq_pq_vectors_cache_buf == previous);
-        std::ofstream(active_codes, std::ios::binary).write(saved.data(), saved.size());
-        REQUIRE(
-            index.aisaq_load_pq_cache(prefix, cache_count * chunks, diskann::aisaq_pq_cache_policy_direct, permute));
-        auto first = index.aisaq_pq_cache_lookup(1);
-        REQUIRE(first);
-        uint8_t snapshot[chunks];
-        std::memcpy(snapshot, first.get(), chunks);
-        REQUIRE(index.aisaq_load_pq_cache(prefix, chunks, diskann::aisaq_pq_cache_policy_direct, permute));
-        REQUIRE_FALSE(index.aisaq_pq_cache_lookup(1));
-        REQUIRE(index.aisaq_pq_cache_lookup(0));
-        REQUIRE(index.aisaq_load_pq_cache(prefix, 1, diskann::aisaq_pq_cache_policy_direct, permute));
-        REQUIRE_FALSE(index.aisaq_pq_cache_lookup(0));
-        REQUIRE(index._aisaq_pq_vectors_cache_buf == nullptr);
-        REQUIRE(index._aisaq_pq_vectors_cache_count == 0);
-        REQUIRE(index._aisaq_pq_vectors_cache_map.empty());
-        REQUIRE(std::memcmp(snapshot, first.get(), chunks) == 0);
-        // Lose one byte in the final page and select the final code.
-        std::fill(mask.begin(), mask.end(), 0xff);
-        const auto target = permute ? rows - 38 : rows - 1;
-        mask[target / 8] &= ~(1U << (target % 8));
-        fs::resize_file(active_codes, fs::file_size(active_codes) - 1);
-        REQUIRE_THROWS_AS(search(), diskann::ANNException);
-        index.destroy_cache_async_task();
-        index.destroy_cache_async_task();
-        REQUIRE(index.Controller()->status != diskann::ThreadSafeStateController::Status::DOING);
-    }
-    REQUIRE(pq_fds() == initial);
-}
-
-TEST_CASE("DiskANN cache workers finish when the sample file is missing", "[diskann][scratch]") {
-    struct Index : diskann::PQFlashAisaqIndex<float> {
-        Index() : PQFlashAisaqIndex(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2) {
-            num_points = 1;
-            max_degree = 1;
-            aligned_dim = 8;
-        }
-        auto
-        Controller() {
-            return state_controller;
-        }
-    } index;
-    const auto state = index.Controller();
-    const auto missing = (fs::current_path() / "missing-sample.bin").string();
-    REQUIRE_FALSE(fs::exists(missing));
-    if (GENERATE(false, true)) {
-        index.aisaq_async_generate_cache_list_from_sample_queries(missing, 1, 1, 1);
-    } else {
-        index.async_generate_cache_list_from_sample_queries(missing, 1, 1, 1);
-    }
-    std::unique_lock<std::mutex> lock(state->status_mtx);
-    REQUIRE(state->cond.wait_for(lock, std::chrono::seconds(5), [&] {
-        return state->status.load() == diskann::ThreadSafeStateController::Status::DONE;
-    }));
 }
 
 TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {
@@ -1062,7 +607,9 @@ base_search() {
                 }
             }
 
-            // A fully filtered search returns before doing any I/O and leaves the index size unchanged.
+            // A fully filtered search returns before doing any I/O. Verify that
+            // the early return still restores the scratch slot to thread_data;
+            // cal_size() includes the number of currently available slots.
             auto fully_filtered_query = knowhere::ConvertToDataTypeIfNeeded<DataType>(GenDataSet(1, kDim, 43));
             auto fully_filtered_data = GenerateBitsetWithFirstTbitsSet(kNumRows, kNumRows);
             knowhere::BitsetView fully_filtered_bitset(fully_filtered_data.data(), kNumRows);
@@ -1848,23 +1395,6 @@ TEST_CASE("Test_AiSAQ_GetVectorByIds", "[diskann]") {
         diskann.Build(ds_ptr, json);
         knowhere::BinarySet binset;
         diskann.Serialize(binset);
-
-        // The same worker must be able to query a new index after the previous one is unloaded.
-        auto load_and_search = [&](uint32_t workers) {
-            diskann::PQFlashAisaqIndex<float> index(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2);
-            auto model = std::make_unique<diskann::PQNavigationStore>(false, false);
-            REQUIRE(model->Load(kL2IndexPrefix) == 0);
-            REQUIRE(index.aisaq_load(workers, kL2IndexPrefix.c_str(), std::move(model)) == 0);
-            REQUIRE(index.aisaq_init(diskann::aisaq_pq_io_engine_aio, kL2IndexPrefix.c_str()) == 0);
-            int64_t id = -1;
-            float distance = -1;
-            index.aisaq_cached_beam_search(base_ptr, 1, 32, &id, &distance, 4);
-            REQUIRE(id >= 0);
-            return std::make_tuple(index.aisaq_cal_size(), id, distance);
-        };
-        const auto one = load_and_search(1);
-        REQUIRE(one == load_and_search(8));
-
         {
             std::vector<double> cache_sizes = {0};
             for (const auto cache_size : cache_sizes) {
@@ -3099,6 +2629,7 @@ TEST_CASE("DiskANN navigation codec selection", "[diskann][navigation]") {
         REQUIRE(manager->loaded.empty());
     }
 }
+
 TEST_CASE("DiskANN shares scratch across indexes and binds the current navigation model", "[diskann][scratch]") {
     NativePQFixture fixture("worker_scratch");
     const auto prefix = (fixture.path / "index").string();
@@ -3151,49 +2682,6 @@ TEST_CASE("DiskANN shares scratch across indexes and binds the current navigatio
     REQUIRE(search(*many) == expected);
     REQUIRE(pq_buffer() == buffer);
 }
-
-TEST_CASE("DiskANN rejects short reads before reusing query scratch", "[diskann][scratch]") {
-    struct CountingReader : LinuxAlignedFileReader {
-        io_context_t
-        get_ctx() override {
-            ++borrowed;
-            return LinuxAlignedFileReader::get_ctx();
-        }
-        void
-        put_ctx(io_context_t ctx) override {
-            --borrowed;
-            LinuxAlignedFileReader::put_ctx(ctx);
-        }
-        int borrowed = 0;
-    };
-    NativePQFixture fixture("scratch_short_read");
-    const auto prefix = (fixture.path / "index").string();
-    auto reader = std::make_shared<CountingReader>();
-    diskann::SSDGraphIndex<float> index(reader);
-    auto pq = diskann::CreateNavigationStore("PQ");
-    REQUIRE(pq->Load(prefix) == 0);
-    REQUIRE(index.load(1, prefix.c_str(), std::move(pq)) == 0);
-    const auto rows = index.get_num_points();
-    std::vector<uint8_t> mask((rows + 7) / 8, 0xff);
-    knowhere::BitsetView all(mask.data(), rows, rows);
-    std::vector<float> query(index.get_data_dim(), 1.0f);
-    int64_t id = 0;
-    float score;
-    index.cached_beam_search(query.data(), 1, 64, &id, &score, 4, false, nullptr, nullptr, all);
-    REQUIRE(id == -1);
-    REQUIRE(reader->borrowed == 0);
-    index.cached_beam_search(query.data(), 1, 64, &id, &score, 4);
-    REQUIRE(id >= 0);
-
-    // Leave the header intact but remove the sectors from the previous search.
-    fs::resize_file(diskann::get_disk_index_filename(prefix), diskann::defaults::SECTOR_LEN);
-    REQUIRE_THROWS_AS(index.cached_beam_search(query.data(), 1, 64, &id, &score, 4), diskann::ANNException);
-    REQUIRE(reader->borrowed == 0);
-    id = 0;
-    REQUIRE_THROWS_AS(index.get_vector_by_ids(&id, 1, query.data()), diskann::ANNException);
-    REQUIRE(reader->borrowed == 0);
-}
-
 TEST_CASE("PQ navigation matches the original lookup", "[diskann][navigation]") {
     NativePQFixture fixture("pq_lookup_source");
     const auto prefix = (fixture.path / "index").string();
