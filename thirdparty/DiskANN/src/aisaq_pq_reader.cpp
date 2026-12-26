@@ -230,11 +230,6 @@ int AisaqPQReaderContext::init_context_common(uint32_t max_ios, uint32_t max_io_
         cleanup_context_common();
         return -1;
     }
-    m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
-    if (m_buffers_pool_mgr == nullptr) {
-        cleanup_context_common();
-        return -1;
-    }
     return 0;
 }
 
@@ -315,7 +310,11 @@ void AisaqPQReaderContext::hibernate()
 {
     if (!m_hibernated) {
 		clear_page_cache();
-		m_buffers_pool_mgr->put_buffers(m_free_data_buffers.size(), m_max_io_size_sectors, m_free_data_buffers);
+		if (m_buffers_pool_mgr != nullptr) {
+			m_buffers_pool_mgr->put_buffers(m_free_data_buffers.size(), m_max_io_size_sectors, m_free_data_buffers);
+			m_buffers_pool_mgr->put_instance();
+			m_buffers_pool_mgr = nullptr;
+		}
 		m_allocated_buffers = 0;
 		m_hibernated = true;
     }
@@ -326,6 +325,12 @@ void AisaqPQReaderContext::hibernate()
 bool AisaqPQReaderContext::wakeup()
 {
     if (m_hibernated) {
+		if (m_buffers_pool_mgr == nullptr) {
+			m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
+			if (m_buffers_pool_mgr == nullptr) {
+				return false;
+			}
+		}
 		m_hibernated = false;
 		return reserve_release_read_buffers();
     }
@@ -426,6 +431,7 @@ protected:
     virtual const char *get_io_engine_name();
     virtual int init_reader(const char *pq_file_path, bool rearranged);
     virtual void cleanup_reader();
+    virtual void drain_context(AisaqPQReaderContext &ctx);
     virtual AisaqPQReaderContext *create_context(uint32_t max_ios);
     virtual int read_pq_vectors_submit(AisaqPQReaderContext &ctx,
 						const uint32_t *ids, const uint32_t n_ids, uint32_t &io_count);
@@ -705,6 +711,13 @@ void AisaqPQReader_aio::drain_ios(AisaqPQReaderContext_aio &aio_ctx)
     }
 }
 
+void AisaqPQReader_aio::drain_context(AisaqPQReaderContext &ctx)
+{
+    AisaqPQReaderContext_aio &aio_ctx = reinterpret_cast<AisaqPQReaderContext_aio &>(ctx);
+    drain_ios(aio_ctx);
+    aio_ctx.m_pending_io_completion_events_count = 0;
+}
+
 /**************************************/
 
 AisaqPQReader::AisaqPQReader()
@@ -810,6 +823,7 @@ int AisaqPQReader::init_reader_common(const char *pq_file_path, bool rearranged)
     /* init m_pq_file_path, m_rearranged */
     m_pq_file_path = pq_file_path;
     m_rearranged = rearranged;
+    m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
     return 0;
 }
 
@@ -836,6 +850,10 @@ AisaqPQReader *AisaqPQReader::create_reader(enum aisaq_pq_io_engine io_engine,
 
 void AisaqPQReader::cleanup_reader_common()
 {
+    if (m_buffers_pool_mgr != nullptr) {
+        m_buffers_pool_mgr->put_instance();
+        m_buffers_pool_mgr = nullptr;
+    }
 }
 
 /* public */
@@ -952,9 +970,7 @@ bool AisaqPQReader::compatible_context(const AisaqPQReaderContext &ctx, uint32_t
 
 void AisaqPQReader::set_io_ctx(AisaqPQReaderContext &ctx, IOContext io_ctx) {
     if (!io_ctx) {
-        if (ctx.m_pending_io_count > 0) {
-            read_pq_vectors_done(ctx);
-        }
+        drain_context(ctx);
         ctx.set_io_ctx(io_ctx);
         ctx.hibernate();
         ctx.set_page_cache_size(0);
