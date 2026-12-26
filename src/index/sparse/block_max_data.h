@@ -7,12 +7,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
 #include <vector>
 
 #include "index/sparse/aligned_allocator.h"
+#include "index/sparse/compact_posting.h"
 
 namespace knowhere::sparse::inverted {
 
@@ -208,34 +210,102 @@ class MemBinaryContainer : public BinaryContainer {
 
 class BlockMaxDataCursor {
  public:
+    // Legacy flat block-max arrays (used by FlattenInvertedIndex, GrowableInvertedIndex, and legacy files).
     BlockMaxDataCursor(std::span<const uint32_t> block_max_ids, std::span<const float> block_max_scores)
-        : block_max_ids_(block_max_ids), block_max_scores_(block_max_scores) {
+        : mode_(Mode::Flat), block_max_ids_(block_max_ids), block_max_scores_(block_max_scores) {
         cur_vec_id_ = block_max_ids_[0];
+        cur_score_ = block_max_scores_[0];
+    }
+
+    // Single-block or inline-singleton block-max cursor (zero indirection).
+    BlockMaxDataCursor(uint32_t single_max_id, float single_max_score) noexcept
+        : mode_(Mode::Single), cur_vec_id_(single_max_id), cur_score_(single_max_score) {
+    }
+
+    // Compact merged skip + fp16 block-max cursor pointing directly into a multi-block posting list.
+    explicit BlockMaxDataCursor(const CompactPostingHeader& header) noexcept
+        : mode_(Mode::Compact),
+          nr_blocks_(header.nr_blocks),
+          compact_max_ids_(header.block_max_ids),
+          fp16_scores_(header.fp16_block_max_scores) {
+        assert(header.has_block_max && header.nr_blocks > 1 && header.fp16_block_max_scores != nullptr);
+        cur_pos_ = 0;
+        cur_vec_id_ = load_compact_u32(compact_max_ids_, 0);
+        cur_score_ = load_fp16_score(0);
     }
 
     void
     next_geq(uint32_t lower_bound) {
+        if (mode_ == Mode::Compact) [[likely]] {
+            if (lower_bound <= cur_vec_id_ || cur_pos_ + 1 >= nr_blocks_) {
+                return;
+            }
+            // Fast 1-step check for sequential block transitions, then galloping + binary search on flat u32[].
+            uint32_t pos = cur_pos_ + 1;
+            if (load_compact_u32(compact_max_ids_, pos) < lower_bound) {
+                uint32_t step = 1;
+                while (pos + step < nr_blocks_ && load_compact_u32(compact_max_ids_, pos + step) < lower_bound) {
+                    pos += step;
+                    step <<= 1;
+                }
+                uint32_t lo = pos;
+                uint32_t hi = std::min(nr_blocks_ - 1U, pos + step);
+                while (lo < hi) {
+                    const uint32_t mid = lo + (hi - lo) / 2;
+                    if (load_compact_u32(compact_max_ids_, mid) < lower_bound) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                pos = lo;
+            }
+            cur_pos_ = pos;
+            cur_vec_id_ = load_compact_u32(compact_max_ids_, cur_pos_);
+            cur_score_ = load_fp16_score(cur_pos_);
+            return;
+        }
+        if (mode_ == Mode::Single) {
+            return;
+        }
         while (cur_pos_ + 1 < block_max_ids_.size() && block_max_ids_[cur_pos_] < lower_bound) {
             cur_pos_++;
         }
         cur_vec_id_ = block_max_ids_[cur_pos_];
+        cur_score_ = block_max_scores_[cur_pos_];
     }
 
-    [[nodiscard]] float
-    score() const {
-        return block_max_scores_[cur_pos_];
+    [[nodiscard]] inline float
+    score() const noexcept {
+        return cur_score_;
     }
 
-    [[nodiscard]] uint32_t
-    vec_id() const {
+    [[nodiscard]] inline uint32_t
+    vec_id() const noexcept {
         return cur_vec_id_;
     }
 
  private:
+    enum class Mode : uint8_t { Flat = 0, Single = 1, Compact = 2 };
+
+    [[nodiscard]] inline float
+    load_fp16_score(uint32_t pos) const noexcept {
+        uint16_t h = 0;
+        std::memcpy(&h, fp16_scores_ + static_cast<size_t>(pos) * sizeof(uint16_t), sizeof(h));
+        return decode_upper_bound_fp16(h);
+    }
+
+    Mode mode_{Mode::Flat};
     uint32_t cur_vec_id_{0};
     uint32_t cur_pos_{0};
+    float cur_score_{0.0f};
     std::span<const uint32_t> block_max_ids_;
     std::span<const float> block_max_scores_;
+
+    // Compact merged block-max state (flat u32 block_max_ids + flat fp16 scores).
+    uint32_t nr_blocks_{0};
+    const uint8_t* compact_max_ids_{nullptr};
+    const uint8_t* fp16_scores_{nullptr};
 };
 
 struct BlockMaxData {

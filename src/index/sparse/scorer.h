@@ -1,11 +1,15 @@
 #pragma once
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <span>
 #include <vector>
+
+#include "index/sparse/row_sums_storage.h"
 
 namespace knowhere::sparse::inverted {
 
@@ -92,7 +96,7 @@ struct IPIndexScorer : public IndexScorer {
 /** Index scorer for BM25. */
 struct BM25IndexScorer : public IndexScorer {
  public:
-    explicit BM25IndexScorer(const float k1, const float b, const float avgdl, const std::vector<float>& row_sums)
+    explicit BM25IndexScorer(const float k1, const float b, const float avgdl, const RowSumsStorage& row_sums)
         : p1_(k1 + 1), p2_(k1 * (1 - b)), p3_(k1 * b / avgdl), row_sums_(row_sums) {
         config_.scorer_type = IndexScorerType::BM25;
         config_.scorer_params.bm25.k1 = k1;
@@ -106,16 +110,17 @@ struct BM25IndexScorer : public IndexScorer {
     [[nodiscard]] DimScorer
     dim_scorer(float qval) const override {
         const float qval_p1 = qval * p1_;
-        return
-            [&, qval_p1](uint32_t rid, uint32_t rval) { return qval_p1 * rval / (rval + p2_ + p3_ * row_sums_[rid]); };
+        return [&, qval_p1](uint32_t rid, uint32_t rval) {
+            return qval_p1 * rval / (rval + p2_ + p3_ * row_sums_.get(rid));
+        };
     }
 
     [[nodiscard]] float
     vec_score(uint32_t rid, float rval) const override {
-        return p1_ * rval / (rval + p2_ + p3_ * row_sums_[rid]);
+        return p1_ * rval / (rval + p2_ + p3_ * row_sums_.get(rid));
     }
 
-    [[nodiscard]] const std::vector<float>&
+    [[nodiscard]] const RowSumsStorage&
     row_sums() const {
         return row_sums_;
     }
@@ -139,13 +144,61 @@ struct BM25IndexScorer : public IndexScorer {
     const float p1_;
     const float p2_;
     const float p3_;
-    const std::vector<float>& row_sums_;
+    const RowSumsStorage& row_sums_;
 };
 
 class BM25ScoringContext {
  public:
+    template <RowSumsStorage::Mode Mode>
+    struct FastView {
+        const void* data_ptr{nullptr};
+        float p2{0.0F};
+        float p3{0.0F};
+
+        [[nodiscard]] inline float
+        doc_norm(uint32_t vec_id) const noexcept {
+            if constexpr (Mode == RowSumsStorage::Mode::U16) {
+                uint16_t v = 0;
+                std::memcpy(&v, static_cast<const uint8_t*>(data_ptr) + static_cast<size_t>(vec_id) * sizeof(uint16_t),
+                            sizeof(v));
+                return p3 * static_cast<float>(v);
+            } else if constexpr (Mode == RowSumsStorage::Mode::U8) {
+                return p3 * static_cast<float>(static_cast<const uint8_t*>(data_ptr)[vec_id]);
+            } else if constexpr (Mode == RowSumsStorage::Mode::Float32) {
+                return p3 * static_cast<const float*>(data_ptr)[vec_id];
+            } else {
+                return p3 * static_cast<const RowSumsStorage*>(data_ptr)->get(vec_id);
+            }
+        }
+
+        inline void
+        prefetch_document(uint32_t vec_id) const noexcept {
+            if constexpr (Mode == RowSumsStorage::Mode::U16) {
+                __builtin_prefetch(
+                    static_cast<const uint8_t*>(data_ptr) + static_cast<size_t>(vec_id) * sizeof(uint16_t), 0, 3);
+            } else if constexpr (Mode == RowSumsStorage::Mode::U8) {
+                __builtin_prefetch(static_cast<const uint8_t*>(data_ptr) + vec_id, 0, 3);
+            } else if constexpr (Mode == RowSumsStorage::Mode::Float32) {
+                __builtin_prefetch(static_cast<const float*>(data_ptr) + vec_id, 0, 3);
+            } else {
+                static_cast<const RowSumsStorage*>(data_ptr)->prefetch(vec_id);
+            }
+        }
+
+        [[nodiscard]] inline float
+        score(float qval_p1, float tf, float doc_norm) const noexcept {
+            return bm25_score_with_doc_norm(qval_p1, tf, p2, doc_norm);
+        }
+
+        [[nodiscard]] inline float
+        denominator_bias() const noexcept {
+            return p2;
+        }
+    };
+
     // The search request owns the immutable row-sum storage for this context's lifetime.
-    explicit BM25ScoringContext(std::span<const float> row_sums, const IndexScorer& scorer) : row_sums_(row_sums) {
+    explicit BM25ScoringContext(const RowSumsStorage& row_sums, const IndexScorer& scorer)
+        : row_sums_(&row_sums), mode_(row_sums.mode()) {
         if (scorer.config().scorer_type == IndexScorerType::BM25) {
             const auto* bm25_scorer = dynamic_cast<const BM25IndexScorer*>(&scorer);
             assert(bm25_scorer != nullptr);
@@ -153,6 +206,39 @@ class BM25ScoringContext {
             p2_ = bm25_scorer->p2();
             p3_ = bm25_scorer->p3();
         }
+        if (mode_ == RowSumsStorage::Mode::Float32) {
+            float_ptr_ = row_sums.raw_float_data();
+        } else if (mode_ == RowSumsStorage::Mode::U8 || mode_ == RowSumsStorage::Mode::U16) {
+            byte_ptr_ = row_sums.raw_bytes_data();
+        }
+    }
+
+    [[nodiscard]] RowSumsStorage::Mode
+    mode() const noexcept {
+        return mode_;
+    }
+
+    [[nodiscard]] FastView<RowSumsStorage::Mode::U16>
+    u16_view() const noexcept {
+        return FastView<RowSumsStorage::Mode::U16>{byte_ptr_, p2_, p3_};
+    }
+
+    template <typename Fn>
+    void
+    dispatch(Fn&& fn) const {
+        if (mode_ == RowSumsStorage::Mode::U16) [[likely]] {
+            fn(FastView<RowSumsStorage::Mode::U16>{byte_ptr_, p2_, p3_});
+            return;
+        }
+        if (mode_ == RowSumsStorage::Mode::Float32) {
+            fn(FastView<RowSumsStorage::Mode::Float32>{float_ptr_, p2_, p3_});
+            return;
+        }
+        if (mode_ == RowSumsStorage::Mode::U8) {
+            fn(FastView<RowSumsStorage::Mode::U8>{byte_ptr_, p2_, p3_});
+            return;
+        }
+        fn(*this);
     }
 
     [[nodiscard]] float
@@ -160,9 +246,20 @@ class BM25ScoringContext {
         return query_value * p1_;
     }
 
-    [[nodiscard]] float
+    [[nodiscard]] inline float
     doc_norm(uint32_t vec_id) const noexcept {
-        return p3_ * row_sums_[vec_id];
+        if (mode_ == RowSumsStorage::Mode::U16) [[likely]] {
+            uint16_t v = 0;
+            std::memcpy(&v, byte_ptr_ + static_cast<size_t>(vec_id) * sizeof(uint16_t), sizeof(v));
+            return p3_ * static_cast<float>(v);
+        }
+        if (mode_ == RowSumsStorage::Mode::Float32) {
+            return p3_ * float_ptr_[vec_id];
+        }
+        if (mode_ == RowSumsStorage::Mode::U8) {
+            return p3_ * static_cast<float>(byte_ptr_[vec_id]);
+        }
+        return p3_ * row_sums_->get(vec_id);
     }
 
     [[nodiscard]] float
@@ -175,13 +272,28 @@ class BM25ScoringContext {
         return p2_;
     }
 
-    void
+    inline void
     prefetch_document(uint32_t vec_id) const noexcept {
-        __builtin_prefetch(&row_sums_[vec_id], 0, 3);
+        if (mode_ == RowSumsStorage::Mode::U16) [[likely]] {
+            __builtin_prefetch(byte_ptr_ + static_cast<size_t>(vec_id) * sizeof(uint16_t), 0, 3);
+            return;
+        }
+        if (mode_ == RowSumsStorage::Mode::Float32) {
+            __builtin_prefetch(float_ptr_ + vec_id, 0, 3);
+            return;
+        }
+        if (mode_ == RowSumsStorage::Mode::U8) {
+            __builtin_prefetch(byte_ptr_ + vec_id, 0, 3);
+            return;
+        }
+        row_sums_->prefetch(vec_id);
     }
 
  private:
-    std::span<const float> row_sums_;
+    const RowSumsStorage* row_sums_;
+    const uint8_t* byte_ptr_{nullptr};
+    const float* float_ptr_{nullptr};
+    RowSumsStorage::Mode mode_{RowSumsStorage::Mode::Float32};
     float p1_{1.0F};
     float p2_{0.0F};
     float p3_{0.0F};
