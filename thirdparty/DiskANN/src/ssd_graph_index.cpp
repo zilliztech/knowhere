@@ -317,25 +317,11 @@ namespace diskann {
 
   template<typename T>
   void SSDGraphIndex<T>::load_cache_list(std::vector<uint32_t> &node_list) {
-    if (node_list.empty())
-      return;
-    if (cache_started.exchange(true))
-      throw ANNException("Node cache already initialized", -1);
-    auto rollback = folly::makeGuard([&] {
-      nhood_cache_buf.reset();
-      if (coord_cache_buf)
-        diskann::aligned_free(coord_cache_buf);
-      coord_cache_buf = nullptr;
-      cache_started.store(false);
-    });
-    decltype(coord_cache) coords;
-    decltype(nhood_cache) neighborhoods;
     _u64 num_cached_nodes = node_list.size();
     LOG_KNOWHERE_DEBUG_ << "Loading the cache list(" << num_cached_nodes
                         << " points) into memory...";
 
-    AlignedFileReader::ScopedContext lease(*reader);
-    auto &ctx = lease.get();
+    auto ctx = this->reader->get_ctx();
 
     if (nhood_cache_buf == nullptr) {
       nhood_cache_buf =
@@ -355,16 +341,10 @@ namespace diskann {
     size_t num_blocks = DIV_ROUND_UP(num_cached_nodes, BLOCK_SIZE);
 
     for (_u64 block = 0; block < num_blocks; block++) {
-      if (state_controller->status == ThreadSafeStateController::Status::STOPPING)
-        return;
       _u64 start_idx = block * BLOCK_SIZE;
       _u64 end_idx = (std::min)(num_cached_nodes, (block + 1) * BLOCK_SIZE);
       std::vector<AlignedRead>             read_reqs;
       std::vector<std::pair<_u32, char *>> nhoods;
-      auto release_buffers = folly::makeGuard([&] {
-        for (const auto &nhood : nhoods)
-          aligned_free(nhood.second);
-      });
       for (_u64 node_idx = start_idx; node_idx < end_idx; node_idx++) {
         AlignedRead read;
         char       *buf = nullptr;
@@ -395,17 +375,16 @@ namespace diskann {
         cnhood.first = nnbrs;
         cnhood.second = nhood_cache_buf.get() + node_idx * (max_degree + 1);
         memcpy(cnhood.second, nbrs, nnbrs * sizeof(unsigned));
-        coords.emplace(nhood.first, cached_coords);
-        neighborhoods.emplace(nhood.first, cnhood);
+        {
+          std::unique_lock<std::shared_mutex> lock(this->cache_mtx);
+          coord_cache.insert(std::make_pair(nhood.first, cached_coords));
+          nhood_cache.insert(std::make_pair(nhood.first, cnhood));
+        }
+        aligned_free(nhood.second);
         node_idx++;
       }
     }
-    {
-      std::unique_lock<std::shared_mutex> lock(cache_mtx);
-      coord_cache.swap(coords);
-      nhood_cache.swap(neighborhoods);
-      rollback.dismiss();
-    }
+    this->reader->put_ctx(ctx);
     LOG_KNOWHERE_DEBUG_ << "done.";
   }
 
@@ -413,35 +392,45 @@ namespace diskann {
   void SSDGraphIndex<T>::async_generate_cache_list_from_sample_queries(
       std::string sample_bin, _u64 l_search, _u64 beamwidth,
       _u64 num_nodes_to_cache) {
-    this->state_controller->enqueue();
-    auto rollback = folly::makeGuard([&] {
-        this->count_visited_nodes.store(false);
-        this->state_controller->finish();
-    });
-    {
-        std::unique_lock<std::shared_mutex> lock(this->node_visit_counter_mtx);
-        this->search_counter.store(0);
-        node_visit_counter.clear();
-        node_visit_counter.resize(this->num_points);
-        for (_u32 i = 0; i < this->node_visit_counter.size(); i++) {
-          this->node_visit_counter[i].first = i;
-          this->node_visit_counter[i].second =
-              std::make_unique<std::atomic<_u32>>(0);
-        }
-        this->count_visited_nodes.store(true);
+    this->search_counter.store(0);
+    node_visit_counter.clear();
+    node_visit_counter.resize(this->num_points);
+    for (_u32 i = 0; i < this->node_visit_counter.size(); i++) {
+      this->node_visit_counter[i].first = i;
+      this->node_visit_counter[i].second =
+          std::make_unique<std::atomic<_u32>>(0);
+    }
+    this->count_visited_nodes.store(true);
+
+    // sync allocate memory
+    if (nhood_cache_buf == nullptr) {
+      nhood_cache_buf =
+          std::make_unique<unsigned[]>(num_nodes_to_cache * (max_degree + 1));
+      memset(nhood_cache_buf.get(), 0,
+             num_nodes_to_cache * (max_degree + 1) * sizeof(unsigned));
+    }
+
+    _u64 coord_cache_buf_len = num_nodes_to_cache * aligned_dim;
+    if (coord_cache_buf == nullptr) {
+      diskann::alloc_aligned((void **) &coord_cache_buf,
+                             coord_cache_buf_len * sizeof(T), 8 * sizeof(T));
+      std::fill_n(coord_cache_buf, coord_cache_buf_len, T());
     }
 
     async_pool.push([&, state_controller = this->state_controller, sample_bin,
                      l_search, beamwidth, num_nodes_to_cache]() {
-      if (!state_controller->start())
-        return;
-      auto signal_done = folly::makeGuard([&] { state_controller->finish(); });
-      AioContextPool::CancellableWait wait(state_controller->cancel_io);
+      {
+        std::unique_lock<std::mutex> guard(state_controller->status_mtx);
+        if (state_controller->status.load() ==
+            ThreadSafeStateController::Status::KILLED) {
+          state_controller->status.store(
+              ThreadSafeStateController::Status::DONE);
+          return;
+        }
+        state_controller->status.store(
+            ThreadSafeStateController::Status::DOING);
+      }
       T *samples = nullptr;
-      auto free_samples = folly::makeGuard([&] {
-        if (samples)
-          diskann::aligned_free(samples);
-      });
       try {
         auto s = std::chrono::high_resolution_clock::now();
         _u64 sample_num, sample_dim, sample_aligned_dim;
@@ -496,8 +485,7 @@ namespace diskann {
           node_list.push_back(this->node_visit_counter[i].first);
         }
 
-        if (state_controller->status != ThreadSafeStateController::Status::STOPPING)
-          this->load_cache_list(node_list);
+        this->load_cache_list(node_list);
         auto e = std::chrono::high_resolution_clock::now();
 
         std::chrono::duration<double> diff = e - s;
@@ -514,12 +502,21 @@ namespace diskann {
           this->count_visited_nodes.store(false);
         }
         node_visit_counter.clear();
-        decltype(node_visit_counter){}.swap(node_visit_counter);
+        node_visit_counter.shrink_to_fit();
       }
 
       this->search_counter.store(0);
+      // free samples
+      if (samples != nullptr) {
+        diskann::aligned_free(samples);
+      }
+
+      {
+        std::unique_lock<std::mutex> guard(state_controller->status_mtx);
+        state_controller->status.store(ThreadSafeStateController::Status::DONE);
+        state_controller->cond.notify_one();
+      }
     });
-    rollback.dismiss();
 
     return;
   }
@@ -532,8 +529,8 @@ namespace diskann {
 
     node_list.clear();
 
-    AlignedFileReader::ScopedContext lease(*reader);
-    auto &ctx = lease.get();
+    auto ctx = reader->get_ctx();
+    auto put_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     std::unique_ptr<tsl::robin_set<unsigned>> cur_level, prev_level;
     cur_level = std::make_unique<tsl::robin_set<unsigned>>();
@@ -658,8 +655,8 @@ namespace diskann {
     auto *sector_scratch = static_cast<char *>(sector.get());
     std::vector<T> coords(aligned_dim);
     T *medoid_coords = coords.data();
-    AlignedFileReader::ScopedContext lease(*reader);
-    auto &ctx = lease.get();
+    auto ctx = reader->get_ctx();
+    auto put_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     LOG(INFO) << "Loading centroid data from medoids vector data of "
               << num_medoids << " medoid(s)";
@@ -1065,8 +1062,8 @@ namespace diskann {
     if (navigation_setup)
       navigation_setup(*navigation);
     navigation->set_query(data.scratch.aligned_query_float);
-    AlignedFileReader::ScopedContext lease(*reader);
-    auto &ctx = lease.get();
+    auto ctx = reader->get_ctx();
+    auto put_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     size_t bv_cnt = 0;
 
@@ -1474,8 +1471,8 @@ namespace diskann {
     }
     float query_norm = query_norm_opt.value();
 
-    AlignedFileReader::ScopedContext lease(*reader);
-    auto &ctx = lease.get();
+    auto ctx = reader->get_ctx();
+    auto put_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
     auto     query_scratch = &(data.scratch);
     const T *query = data.scratch.aligned_query_T;
 
@@ -1660,8 +1657,8 @@ namespace diskann {
       sector_offsets.emplace_back(it.first);
     }
 
-    AlignedFileReader::ScopedContext lease(*reader);
-    auto &ctx = lease.get();
+    auto ctx = reader->get_ctx();
+    auto put_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
     const auto               sector_num = sector_offsets.size();
     const _u64               num_blocks = DIV_ROUND_UP(sector_num, batch_size);
     std::vector<AlignedRead> last_reqs;
@@ -1760,8 +1757,8 @@ namespace diskann {
         workspace->navigation_setup(*navigation);
       navigation->set_query(workspace->aligned_query_float);
     }
-    AlignedFileReader::ScopedContext lease(*reader);
-    auto &ctx = lease.get();
+    auto ctx = reader->get_ctx();
+    auto put_ctx = folly::makeGuard([&] { reader->put_ctx(ctx); });
 
     if (!workspace->initialized && !workspace->bitset.empty()) {
       const auto filter_threshold = workspace->filter_ratio < 0
@@ -2114,23 +2111,22 @@ namespace diskann {
   template<typename T>
   void SSDGraphIndex<T>::destroy_cache_async_task() {
     std::unique_lock<std::mutex> guard(state_controller->status_mtx);
-    using Status = ThreadSafeStateController::Status;
-    auto &state = *this->state_controller;
-    if (state.status == Status::DONE || state.status == Status::KILLED)
-      return;
-    if (state.status == Status::NONE || state.status == Status::QUEUED) {
-      // A queued task only owns the controller. Both destructors must
-      // preserve cancellation until that task has observed it.
-      state.status = Status::KILLED;
+    if (this->state_controller->status.load() ==
+        ThreadSafeStateController::Status::DONE) {
       return;
     }
-    // Once STOPPING is visible, even a concurrent context return or
-    // replacement must see that this worker cannot borrow another handle.
-    state.cancel_io = true;
-    state.status = Status::STOPPING;
-    if (reader)
-      reader->wake_waiters();
-    state.cond.wait(guard, [&] { return state.status == Status::DONE; });
+    if (this->state_controller->status.load() ==
+        ThreadSafeStateController::Status::NONE) {
+      this->state_controller->status.store(
+          ThreadSafeStateController::Status::KILLED);
+      return;
+    }
+    this->state_controller->status.store(
+        ThreadSafeStateController::Status::STOPPING);
+    if (this->state_controller->status.load() !=
+        ThreadSafeStateController::Status::DONE) {
+      this->state_controller->cond.wait(guard);
+    }
   }
 
   template struct IteratorWorkspace<float>;

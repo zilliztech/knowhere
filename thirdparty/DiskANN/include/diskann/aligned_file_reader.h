@@ -16,7 +16,6 @@
 #include <mutex>
 #include <thread>
 #include "tsl/robin_map.h"
-#include "ann_exception.h"
 #include "utils.h"
 
 typedef io_context_t IOContext;
@@ -48,36 +47,8 @@ class AlignedFileReader {
   virtual ~AlignedFileReader(){};
 
   virtual IOContext get_ctx() = 0;
-  // Synchronous callbacks must not wait for the outer query's own handle.
-  virtual IOContext try_get_ctx() { return nullptr; }
 
   virtual void put_ctx(IOContext) = 0;
-  virtual void wake_waiters() {}
-
-  // Graph, iterator and AiSAQ reads share a pool. A synchronous callback
-  // must never wait on a context held by its caller on the same thread.
-  class ScopedContext {
-   public:
-    explicit ScopedContext(AlignedFileReader &reader)
-        : reader_(reader), ctx_(depth_ ? reader.try_get_ctx() : reader.get_ctx()) {
-      if (!ctx_)
-        throw diskann::ANNException("No spare AIO context for nested read", -1);
-      ++depth_;
-    }
-    ScopedContext(const ScopedContext &) = delete;
-    ScopedContext &operator=(const ScopedContext &) = delete;
-    ~ScopedContext() {
-      if (ctx_)
-        reader_.put_ctx(ctx_);
-      --depth_;
-    }
-    IOContext &get() { return ctx_; }
-
-   private:
-    AlignedFileReader &reader_;
-    IOContext ctx_;
-    inline static thread_local unsigned depth_ = 0;
-  };
 
   // Open & close ops
   // Blocking calls

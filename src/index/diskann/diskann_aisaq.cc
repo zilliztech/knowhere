@@ -549,9 +549,13 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
     search_pool_ = ThreadPool::GetGlobalSearchThreadPool();
 
     // load diskann pq code and meta info
+    std::shared_ptr<AlignedFileReader> reader = nullptr;
+
+    reader = std::make_shared<LinuxAlignedFileReader>();
+
+    ssd_graph_index_ = std::make_unique<diskann::PQFlashAisaqIndex<DataType>>(reader, diskann_metric);
+
     auto disk_ann_call = [&]() {
-        auto reader = std::make_shared<LinuxAlignedFileReader>();
-        ssd_graph_index_ = std::make_unique<diskann::PQFlashAisaqIndex<DataType>>(reader, diskann_metric);
         int res = ssd_graph_index_->aisaq_load(search_pool_->size(), index_prefix_.c_str(), std::move(navigation));
         if (res != 0) {
             throw diskann::ANNException("AiSAQ load returned non-zero value: " + std::to_string(res), -1);
@@ -567,23 +571,19 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
             << "Dynamic cache can only be used when vectors rearrangement is enabled. dynamic cache will be disabled";
     }
 
-    auto init_pq = [&]() {
-        if (ssd_graph_index_->aisaq_init(pq_read_io_engine, index_prefix_.c_str()) != 0) {
-            throw diskann::ANNException("Failed to initialize AiSAQ PQ reader or cache", -1);
-        }
-
-        if (prep_conf.pq_cache_size.value() > 0) {
-            if (ssd_graph_index_->aisaq_load_pq_cache(index_prefix_, prep_conf.pq_cache_size.value(),
-                                                      diskann::aisaq_pq_cache_policy_auto,
-                                                      ssd_graph_index_->get_rearrange_during_search()) != true) {
-                LOG_KNOWHERE_ERROR_ << "Failed to load aisaq cache";
-                throw diskann::ANNException("Failed to initialize AiSAQ PQ reader or cache", -1);
-            }
-        }
-    };
-    if (TryDiskANNCall(init_pq) != Status::success) {
+    if (ssd_graph_index_->aisaq_init(pq_read_io_engine, index_prefix_.c_str()) != 0) {
         return Status::aisaq_error;
     }
+
+    if (prep_conf.pq_cache_size.value() > 0) {
+        if (ssd_graph_index_->aisaq_load_pq_cache(index_prefix_, prep_conf.pq_cache_size.value(),
+                                                  diskann::aisaq_pq_cache_policy_auto,
+                                                  ssd_graph_index_->get_rearrange_during_search()) != true) {
+            LOG_KNOWHERE_ERROR_ << "Failed to load aisaq cache";
+            return Status::aisaq_error;
+        }
+    }
+
     count_.store(ssd_graph_index_->get_num_points());
     // AiSAQ will add one more dim for IP type.
     if (is_ip) {
