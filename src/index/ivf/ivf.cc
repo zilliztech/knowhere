@@ -52,6 +52,51 @@
 
 namespace knowhere {
 
+namespace {
+
+enum class IvfKmeansAlgo { Lloyd, SuperKMeans, Emeans };
+
+expected<IvfKmeansAlgo>
+SelectIvfKmeansAlgo(const IvfConfig& config, bool binary, std::optional<int64_t> dim) {
+    const auto min_superkmeans_dim = 2 * faiss::SuperKMeansParameters{}.d_prime_min;
+    const bool supports_superkmeans_dim = !dim.has_value() || *dim >= min_superkmeans_dim;
+    if (!config.kmeans_algo.has_value()) {
+        // Preserve the legacy fallback for low-dimensional numeric data.
+        if (!binary && config.use_super_kmeans.value() && supports_superkmeans_dim) {
+            return IvfKmeansAlgo::SuperKMeans;
+        }
+        return IvfKmeansAlgo::Lloyd;
+    }
+
+    const auto& algo = *config.kmeans_algo;
+    if (algo != "kmeans" && algo != "superkmeans" && algo != "emeans") {
+        return expected<IvfKmeansAlgo>::Err(Status::invalid_args, "kmeans_algo must be kmeans, superkmeans, or emeans");
+    }
+    if (config.use_super_kmeans.value() && algo != "superkmeans") {
+        return expected<IvfKmeansAlgo>::Err(Status::invalid_args,
+                                            "use_super_kmeans=true requires kmeans_algo=superkmeans");
+    }
+    if (algo == "kmeans") {
+        return IvfKmeansAlgo::Lloyd;
+    }
+    if (binary) {
+        return expected<IvfKmeansAlgo>::Err(Status::invalid_args, "binary IVF supports only kmeans");
+    }
+    if (algo == "superkmeans") {
+        if (!supports_superkmeans_dim) {
+            return expected<IvfKmeansAlgo>::Err(
+                Status::invalid_args, fmt::format("superkmeans requires dimension >= {}", min_superkmeans_dim));
+        }
+        return IvfKmeansAlgo::SuperKMeans;
+    }
+    if (KnowhereConfig::GetClusteringType() == KnowhereConfig::ClusteringType::K_MEANS_PLUS_PLUS) {
+        return expected<IvfKmeansAlgo>::Err(Status::invalid_args, "emeans requires random centroid initialization");
+    }
+    return IvfKmeansAlgo::Emeans;
+}
+
+}  // namespace
+
 struct IVFBaseTag {};
 struct IVFFlatTag {};
 
@@ -143,9 +188,15 @@ class IvfIndexNode : public IndexNode {
                          const size_t labels_len, const bool is_cosine, milvus::OpContext* op_context) const override;
     static Status
     StaticConfigCheck(const Config& cfg, PARAM_TYPE paramType, std::string& msg) {
-        auto ivf_cfg = static_cast<const IvfConfig&>(cfg);
+        const auto& ivf_cfg = static_cast<const IvfConfig&>(cfg);
 
         if (paramType == PARAM_TYPE::TRAIN) {
+            const auto algo = SelectIvfKmeansAlgo(ivf_cfg, std::is_same_v<DataType, bin1>, ivf_cfg.dim);
+            if (!algo.has_value()) {
+                msg = algo.what();
+                return algo.error();
+            }
+
             // Decompose compound metrics (MAX_SIM_*, DTW_*) used by emb-list IVF variants down
             // to their underlying base metric so the float/binary classification still works.
             // For plain L2/IP/COSINE/HAMMING/JACCARD this returns nullopt and we fall back to
@@ -556,6 +607,32 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         setter = std::make_unique<ThreadPool::ScopedBuildOmpSetter>();
     }
 
+    const auto rows = dataset->GetRows();
+    const auto dim = dataset->GetDim();
+    const auto algo = SelectIvfKmeansAlgo(base_cfg, std::is_same_v<DataType, bin1>, dim);
+    if (!algo.has_value()) {
+        LOG_KNOWHERE_ERROR_ << algo.what();
+        return algo.error();
+    }
+    if (algo.value() == IvfKmeansAlgo::Emeans && (rows <= 0 || rows > std::numeric_limits<int>::max() || dim <= 0)) {
+        LOG_KNOWHERE_ERROR_ << "emeans requires a positive dimension and between 1 and INT_MAX training rows";
+        return Status::invalid_args;
+    }
+
+    auto apply_coarse_clustering = [&](faiss::ClusteringParameters& cp) {
+        ApplyClusteringConfig(cp);
+        cp.use_super_kmeans = algo.value() == IvfKmeansAlgo::SuperKMeans;
+        cp.use_emeans = algo.value() == IvfKmeansAlgo::Emeans;
+        if (base_cfg.kmeans_n_iters.has_value()) {
+            const auto iterations = static_cast<int>(*base_cfg.kmeans_n_iters);
+            if (cp.use_emeans) {
+                cp.emeans_nepochs = iterations;
+            } else {
+                cp.niter = iterations;
+            }
+        }
+    };
+
     bool is_cosine = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::COSINE);
 
     // do normalize for COSINE metric type
@@ -573,16 +650,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         return Status::invalid_metric_type;
     }
 
-    auto rows = dataset->GetRows();
-    auto dim = dataset->GetDim();
     auto data = dataset->GetTensor();
-
-    // All numeric IVF variants share the same coarse-training selection.
-    // SuperKMeans requires d >= 2 * d_prime_min (default 32); retain Clustering
-    // below that hard limit, without imposing a minimum nlist. Binary IVF has
-    // a separate training path and does not consume this option.
-    const bool use_super_kmeans = !std::is_same_v<DataType, bin1> && base_cfg.use_super_kmeans.value() &&
-                                  dim >= 2 * faiss::SuperKMeansParameters{}.d_prime_min;
 
     // faiss scann needs at least 16 rows since nbits=4
     constexpr int64_t SCANN_MIN_ROWS = 16;
@@ -608,8 +676,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
             index = std::make_unique<faiss::cppcontrib::knowhere::IndexIVFFlat>(qzr.get(), dim, nlist, metric.value());
         }
         // apply clustering config
-        ApplyClusteringConfig(index->cp);
-        index->cp.use_super_kmeans = use_super_kmeans;
+        apply_coarse_clustering(index->cp);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -631,8 +698,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
                 qzr.get(), dim, nlist, ivf_flat_cc_cfg.ssize.value(), metric.value());
         }
         // apply clustering config
-        ApplyClusteringConfig(index->cp);
-        index->cp.use_super_kmeans = use_super_kmeans;
+        apply_coarse_clustering(index->cp);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -663,8 +729,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         index = std::move(result.value());
 
         // apply clustering config
-        ApplyClusteringConfig(index->get_base_ivf_index()->cp);
-        index->get_base_ivf_index()->cp.use_super_kmeans = use_super_kmeans;
+        apply_coarse_clustering(index->get_base_ivf_index()->cp);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -690,8 +755,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
                                                                      (dim + sub_dim - 1) / sub_dim, 4, metric.value());
         }
         // apply clustering config
-        ApplyClusteringConfig(base_index->cp);
-        base_index->cp.use_super_kmeans = use_super_kmeans;
+        apply_coarse_clustering(base_index->cp);
         // create scann index, which does not base_index by default,
         //    but owns the refine index by default omg
         if (scann_cfg.with_raw_data.value()) {
@@ -726,8 +790,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         index = std::move(result.value());
 
         // apply clustering config
-        ApplyClusteringConfig(index->get_base_ivf_index()->cp);
-        index->get_base_ivf_index()->cp.use_super_kmeans = use_super_kmeans;
+        apply_coarse_clustering(index->get_base_ivf_index()->cp);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -744,7 +807,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         // create index. Index does not own qzr
         index = std::make_unique<faiss::cppcontrib::knowhere::IndexBinaryIVF>(qzr.get(), dim, nlist, metric.value());
         // apply clustering config
-        ApplyClusteringConfig(index->cp);
+        apply_coarse_clustering(index->cp);
         // train
         index->train(rows, static_cast<const uint8_t*>(data));
         // transfer ownership of qzr to index
@@ -774,8 +837,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
                 ivf_sq_cc_cfg.raw_data_store_prefix);
         }
         // apply clustering config
-        ApplyClusteringConfig(index->cp);
-        index->cp.use_super_kmeans = use_super_kmeans;
+        apply_coarse_clustering(index->cp);
         // train
         index->train(rows, static_cast<const float*>(data));
         // transfer ownership of qzr to index
@@ -797,8 +859,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
 
         index = std::move(result.value());
         // apply clustering config
-        ApplyClusteringConfig(index->get_ivfrabitq_index()->cp);
-        index->get_ivfrabitq_index()->cp.use_super_kmeans = use_super_kmeans;
+        apply_coarse_clustering(index->get_ivfrabitq_index()->cp);
         // train
         index->train(rows, static_cast<const float*>(data));
     }
@@ -814,8 +875,7 @@ IvfIndexNode<DataType, IndexType>::TrainInternal(const DataSetPtr dataset, std::
         // reach through the wrapper before training.
         auto* fs_idx = index->get_fastscan_index();
         if (fs_idx) {
-            ApplyClusteringConfig(fs_idx->cp);
-            fs_idx->cp.use_super_kmeans = use_super_kmeans;
+            apply_coarse_clustering(fs_idx->cp);
         }
         index->train(rows, static_cast<const float*>(data));
     }

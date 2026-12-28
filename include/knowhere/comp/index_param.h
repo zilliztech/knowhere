@@ -172,6 +172,7 @@ constexpr const char* CACHE_DATASET_ON_DEVICE = "cache_dataset_on_device";
 
 // cuVS-specific IVF Params
 constexpr const char* KMEANS_N_ITERS = "kmeans_n_iters";
+constexpr const char* KMEANS_ALGO = "kmeans_algo";
 constexpr const char* KMEANS_TRAINSET_FRACTION = "kmeans_trainset_fraction";
 constexpr const char* ADAPTIVE_CENTERS = "adaptive_centers";                              // IVF FLAT
 constexpr const char* CODEBOOK_KIND = "codebook_kind";                                    // IVF PQ
