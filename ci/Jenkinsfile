@@ -37,7 +37,7 @@ pipeline {
             steps {
                 script{
                     checkout([$class: 'GitSCM', branches: [[name: '*/main']], extensions: [],
-                    userRemoteConfigs: [[credentialsId: 'milvus-ci', url: 'https://github.com/milvus-io/knowhere-test.git']]])
+                    userRemoteConfigs: [[credentialsId: 'cardinal-github-read', url: 'https://github.com/zilliztech/knowhere-test.git']]])
                     dir('tests'){
                       unarchive mapping: ["dist/${knowhere_wheel}": "${knowhere_wheel}"]
                       sh "ls -lah"
