@@ -119,6 +119,9 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     enum class VectorStatus : bool { Insert, Skip };
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter, typename BM25Ctx>
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
     void
     run_sorted_linear_impl(std::vector<Cursor>& cursors, uint32_t max_vec_id, const BM25Ctx& bm25) {
         auto upper_bounds = calc_upper_bounds(cursors);
@@ -178,8 +181,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
 
                 if constexpr (SharedFilter) {
                     if (!filter_.score_one<ScorerType>(cursors.data(), first_lookup - cursors.begin(), current_vec_id,
-                                                       next_vec_id, current_score, doc_norm, bm25_context_,
-                                                       score_term)) {
+                                                       next_vec_id, current_score, doc_norm, bm25, score_term)) {
                         continue;
                     }
                 } else {
@@ -225,14 +227,13 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted_linear(std::vector<Cursor>& cursors, uint32_t max_vec_id) {
-        if constexpr (ScorerType == IndexScorerType::BM25 && !SharedFilter) {
-            if (bm25_context_.mode() == RowSumsStorage::Mode::U16) [[likely]] {
-                run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(cursors, max_vec_id,
-                                                                             bm25_context_.u16_view());
-                return;
-            }
+        if constexpr (ScorerType == IndexScorerType::BM25) {
+            bm25_context_.dispatch([&](const auto& bm25) {
+                run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(cursors, max_vec_id, bm25);
+            });
+        } else {
+            run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(cursors, max_vec_id, bm25_context_);
         }
-        run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(cursors, max_vec_id, bm25_context_);
     }
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>

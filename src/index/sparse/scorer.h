@@ -213,16 +213,6 @@ class BM25ScoringContext {
         }
     }
 
-    [[nodiscard]] RowSumsStorage::Mode
-    mode() const noexcept {
-        return mode_;
-    }
-
-    [[nodiscard]] FastView<RowSumsStorage::Mode::U16>
-    u16_view() const noexcept {
-        return FastView<RowSumsStorage::Mode::U16>{byte_ptr_, p2_, p3_};
-    }
-
     template <typename Fn>
     void
     dispatch(Fn&& fn) const {

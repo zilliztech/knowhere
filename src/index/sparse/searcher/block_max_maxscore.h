@@ -140,6 +140,9 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     }
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter, typename BM25Ctx>
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
     void
     run_sorted_linear_impl(const BM25Ctx& bm25) {
         auto upper_bounds = calc_upper_bounds();
@@ -176,7 +179,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
 
             if constexpr (SharedFilter) {
                 if (!filter_.score_one<ScorerType>(cursors_.data(), ne_start_cursor_id, curr_cand_vec_id,
-                                                   next_cand_vec_id, score, doc_norm, bm25_context_, score_term)) {
+                                                   next_cand_vec_id, score, doc_norm, bm25, score_term)) {
                     curr_cand_vec_id = next_cand_vec_id;
                     continue;
                 }
@@ -236,13 +239,12 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted_linear() {
-        if constexpr (ScorerType == IndexScorerType::BM25 && !SharedFilter) {
-            if (bm25_context_.mode() == RowSumsStorage::Mode::U16) [[likely]] {
-                run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(bm25_context_.u16_view());
-                return;
-            }
+        if constexpr (ScorerType == IndexScorerType::BM25) {
+            bm25_context_.dispatch(
+                [&](const auto& bm25) { run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(bm25); });
+        } else {
+            run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(bm25_context_);
         }
-        run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(bm25_context_);
     }
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>

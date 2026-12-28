@@ -16,10 +16,10 @@ class MaxScoreFilter : public SharedFilter {
 
     // A filter hit need not occur in any posting. Seek and score in a
     // single pass and load the BM25 norm only on the first match.
-    template <IndexScorerType ScorerType, typename Cursor, typename ScoreTerm>
+    template <IndexScorerType ScorerType, typename Cursor, typename BM25Ctx, typename ScoreTerm>
     bool
     score_one(Cursor* cursors, size_t essential_count, uint32_t id, uint32_t& next, float& score, float& norm,
-              const BM25ScoringContext& context, ScoreTerm&& score_term) const {
+              const BM25Ctx& context, ScoreTerm&& score_term) const {
         bool matched = false;
         for (size_t i = 0; i < essential_count; ++i) {
             auto& cursor = cursors[i];
