@@ -558,14 +558,34 @@ RunFaissKmeansExtensionSuite(const std::string& metric_name) {
     REQUIRE(centroids->GetRows() == k);
     REQUIRE(centroids->GetDim() == dim);
 
-    // Omitted metric_type in Assign(ds) and Assign(ds, {}) must inherit trained metric (L2/IP/COSINE).
-    for (bool with_empty_json : {false, true}) {
-        auto assigned_res = with_empty_json ? cluster.Assign(*train_ds, Json::object()) : cluster.Assign(*train_ds);
+    // For COSINE, Train normalizes input vectors in place.
+    if (metric_name == metric::COSINE) {
+        for (int64_t r = 0; r < rows; ++r) {
+            float norm_sq = 0.0f;
+            for (int64_t d = 0; d < dim; ++d) {
+                const float v = static_cast<float>(train_buf[r * dim + d]);
+                norm_sq += v * v;
+            }
+            REQUIRE(norm_sq == Catch::Approx(1.0f).margin(0.02f));
+        }
+    }
+
+    // Assign(ds) without config uses trained metric; Assign(ds, cfg) validates metric_type (default L2).
+    {
+        auto assigned_res = cluster.Assign(*train_ds);
         INFO(assigned_res.what());
         REQUIRE(assigned_res.has_value());
         const auto* assign_ids = static_cast<const uint32_t*>(assigned_res.value()->GetTensor());
         for (int64_t r = 0; r < rows; ++r) {
             REQUIRE(assign_ids[r] == train_ids[r]);
+        }
+
+        auto assigned_with_cfg = cluster.Assign(*train_ds, {{"metric_type", metric_name}});
+        INFO(assigned_with_cfg.what());
+        REQUIRE(assigned_with_cfg.has_value());
+        const auto* assign_cfg_ids = static_cast<const uint32_t*>(assigned_with_cfg.value()->GetTensor());
+        for (int64_t r = 0; r < rows; ++r) {
+            REQUIRE(assign_cfg_ids[r] == train_ids[r]);
         }
     }
 
@@ -579,11 +599,9 @@ RunFaissKmeansExtensionSuite(const std::string& metric_name) {
         {"compaction_max_rows", 28},
         {"compaction_min_rows_ratio", 0.5f},
     };
-    auto wrong_cfg = plan_cfg;
-    wrong_cfg["metric_type"] = wrong_metric;
-    REQUIRE(cluster.BuildCompactionPlan(counts, wrong_cfg).error() == Status::invalid_args);
-    wrong_cfg["metric_type"] = "invalid";
-    REQUIRE(cluster.BuildCompactionPlan(counts, wrong_cfg).error() == Status::invalid_metric_type);
+    auto invalid_metric_cfg = plan_cfg;
+    invalid_metric_cfg["metric_type"] = "invalid";
+    REQUIRE(cluster.BuildCompactionPlan(counts, invalid_metric_cfg).error() == Status::invalid_metric_type);
     REQUIRE(cluster.BuildCompactionPlan({1, 2}, plan_cfg).error() == Status::invalid_args);
     REQUIRE(cluster.BuildCompactionPlan({std::numeric_limits<uint64_t>::max(), 1, 0, 0}, plan_cfg).error() ==
             Status::arithmetic_overflow);
@@ -692,36 +710,36 @@ TEST_CASE(
     REQUIRE(window_plan.has_value());
     REQUIRE(window_plan.value().centroid_groups.size() == static_cast<size_t>(kMany - 1));
 
-    // 3. Concurrent streaming Train() calls + concurrent Assign() readers must not race or lose state.
-    auto stream_cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+    // 3. Concurrent overwrite Train() calls + concurrent Assign() readers must not race or expose torn snapshots.
+    auto conc_cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
     std::vector<float> s0(32 * 4, 0.0f);
     std::vector<float> s1(32 * 4, 10.0f);
     auto ds0 = GenDataSet(32, 4, s0.data());
     auto ds1 = GenDataSet(32, 4, s1.data());
-    Json stream_cfg = {{"num_clusters", 1}, {"num_iter", 2}, {"num_build_thread", 0}, {"metric_type", metric::L2}};
-    auto invalid_threads = stream_cfg;
+    Json conc_cfg = {{"num_clusters", 1}, {"num_iter", 2}, {"num_build_thread", 0}, {"metric_type", metric::L2}};
+    auto invalid_threads = conc_cfg;
     invalid_threads["num_build_thread"] = -4294967296LL;
-    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
+    REQUIRE(conc_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
     invalid_threads["num_build_thread"] = uint64_t{1} << 63;
-    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
+    REQUIRE(conc_cluster.Train(*ds0, invalid_threads).error() == Status::arithmetic_overflow);
     invalid_threads["num_build_thread"] = -1;
-    REQUIRE(stream_cluster.Train(*ds0, invalid_threads).error() == Status::out_of_range_in_json);
-    REQUIRE(stream_cluster.Train(*ds0, stream_cfg).has_value());
+    REQUIRE(conc_cluster.Train(*ds0, invalid_threads).error() == Status::out_of_range_in_json);
+    REQUIRE(conc_cluster.Train(*ds0, conc_cfg).has_value());
 
     std::promise<void> start;
     auto ready = start.get_future().share();
     auto train = [&](const DataSetPtr& batch) {
         ready.wait();
-        return stream_cluster.Train(*batch, stream_cfg).has_value();
+        return conc_cluster.Train(*batch, conc_cfg).has_value();
     };
     auto first = std::async(std::launch::async, train, ds0);
     auto second = std::async(std::launch::async, train, ds1);
     auto reader = std::async(std::launch::async, [&] {
         ready.wait();
         for (int i = 0; i < 10; ++i) {
-            auto ids = stream_cluster.Assign(*ds0);
-            auto centers = stream_cluster.GetCentroids();
-            auto plan = stream_cluster.BuildCompactionPlan({32}, {{"compaction_max_rows", 64}});
+            auto ids = conc_cluster.Assign(*ds0);
+            auto centers = conc_cluster.GetCentroids();
+            auto plan = conc_cluster.BuildCompactionPlan({32}, {{"compaction_max_rows", 64}});
             if (!ids.has_value() || !centers.has_value() || !plan.has_value() || centers.value()->GetRows() != 1 ||
                 centers.value()->GetDim() != 4 || plan.value().centroid_groups.size() != 1 ||
                 plan.value().centroid_groups.front().rows != 32) {
@@ -729,7 +747,7 @@ TEST_CASE(
             }
             const auto* center = static_cast<const float*>(centers.value()->GetTensor());
             if (!std::all_of(center, center + 4, [&](float v) { return v == center[0]; }) ||
-                !(center[0] >= 0.0f && center[0] <= 5.0f)) {
+                !(center[0] == 0.0f || center[0] == 10.0f)) {
                 return false;
             }
         }
@@ -739,73 +757,90 @@ TEST_CASE(
     REQUIRE(first.get());
     REQUIRE(second.get());
     REQUIRE(reader.get());
-    auto merged_c = stream_cluster.GetCentroids();
-    REQUIRE(merged_c.has_value());
-    const float c0 = static_cast<const float*>(merged_c.value()->GetTensor())[0];
-    // Three equal-sized batches (0, 0, 10) must average to 10/3 rather than losing one writer's update.
-    REQUIRE(c0 == Catch::Approx(10.0f / 3.0f).margin(1e-3f));
+    auto final_c = conc_cluster.GetCentroids();
+    REQUIRE(final_c.has_value());
+    const float c0 = static_cast<const float*>(final_c.value()->GetTensor())[0];
+    // Overwrite-snapshot Train() must finish with either batch's exact centroid, never a torn mix.
+    REQUIRE((c0 == 0.0f || c0 == 10.0f));
 
-    // Streaming metric mismatch without random_state is rejected, whereas explicit random_state or COSINE
-    // starts a fresh one-shot Train cleanly even with new k/dim.
-    REQUIRE(stream_cluster.Train(*ds0, {{"num_clusters", 1}, {"num_iter", 2}, {"metric_type", metric::IP}}).error() ==
-            Status::invalid_param_in_json);
-    REQUIRE(stream_cluster
-                .Train(*ds0, {{"num_clusters", 2}, {"num_iter", 2}, {"random_state", 11}, {"metric_type", metric::IP}})
-                .has_value());
-    REQUIRE(stream_cluster.Train(*ds0, {{"num_clusters", 3}, {"num_iter", 2}, {"metric_type", metric::COSINE}})
-                .has_value());
+    // Subsequent Train() calls overwrite the snapshot cleanly even with new k or metric_type.
+    REQUIRE(conc_cluster.Train(*ds0, {{"num_clusters", 2}, {"num_iter", 2}, {"metric_type", metric::IP}}).has_value());
+    REQUIRE(
+        conc_cluster.Train(*ds0, {{"num_clusters", 3}, {"num_iter", 2}, {"metric_type", metric::COSINE}}).has_value());
 }
 
-TEST_CASE("FaissKmeans uses L2 for assignment and compaction after centroid export", "[cluster][cluster_api]") {
+TEST_CASE("FaissKmeans normalizes COSINE inputs in place and uses L2 for assignment and compaction",
+          "[cluster][cluster_api]") {
     using namespace knowhere;
     const std::string metric_name =
         GENERATE(std::string(metric::L2), std::string(metric::COSINE), std::string(metric::IP));
     CAPTURE(metric_name);
-    // The first row is closest to the second in L2, but to the third by cosine or IP.
-    const std::vector<float> rows = {1.f, 0.f, 2.f, 2.f, 10.f, 1.f};
-    const std::vector<float> query = {1.5f, 0.25f};
+    // For L2/IP, (1.5, 0.25) is closest to (1, 0) in raw L2; for COSINE, inputs are normalized in place
+    // so (10, 1) -> (0.995, 0.0995) is closest to (1.5, 0.25) -> (0.986, 0.164).
+    std::vector<float> rows = {1.f, 0.f, 2.f, 2.f, 10.f, 1.f};
+    std::vector<float> query = {1.5f, 0.25f};
     auto cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
     auto trained = cluster.Train(*GenDataSet(3, 2, rows.data()),
                                  {{"num_clusters", 3}, {"random_state", 7}, {"metric_type", metric_name}});
     REQUIRE(trained.has_value());
     const auto* ids = static_cast<const uint32_t*>(trained.value()->GetTensor());
     REQUIRE(std::unordered_set<uint32_t>(ids, ids + 3).size() == 3);
+    const float norm2 = metric_name == metric::COSINE ? std::sqrt(101.0f) : 1.0f;
+    // Verify in-place normalization on COSINE inputs (and raw preservation on L2/IP).
+    REQUIRE(rows[4] == Catch::Approx(10.0f / norm2).margin(1e-5f));
+    REQUIRE(rows[5] == Catch::Approx(1.0f / norm2).margin(1e-5f));
+
     auto exported = cluster.GetCentroids().value();
     const auto* values = static_cast<const float*>(exported->GetTensor());
-    const double norm = metric_name == metric::COSINE ? std::sqrt(101.0) : 1.0;
-    REQUIRE(values[2 * ids[2]] == Catch::Approx(10.0 / norm));
-    REQUIRE(values[2 * ids[2] + 1] == Catch::Approx(1.0 / norm));
+    REQUIRE(values[2 * ids[2]] == Catch::Approx(10.0f / norm2).margin(1e-5f));
+    REQUIRE(values[2 * ids[2] + 1] == Catch::Approx(1.0f / norm2).margin(1e-5f));
 
     auto assigned = cluster.Assign(*GenDataSet(1, 2, query.data()));
     REQUIRE(assigned.has_value());
-    REQUIRE(static_cast<const uint32_t*>(assigned.value()->GetTensor())[0] == ids[0]);
+    if (metric_name == metric::COSINE) {
+        const float qnorm = std::sqrt(1.5f * 1.5f + 0.25f * 0.25f);
+        REQUIRE(query[0] == Catch::Approx(1.5f / qnorm).margin(1e-5f));
+        REQUIRE(query[1] == Catch::Approx(0.25f / qnorm).margin(1e-5f));
+        REQUIRE(static_cast<const uint32_t*>(assigned.value()->GetTensor())[0] == ids[2]);
+    } else {
+        REQUIRE(static_cast<const uint32_t*>(assigned.value()->GetTensor())[0] == ids[0]);
+    }
+
     std::vector<uint64_t> counts(3, 4);
     counts[ids[0]] = 6;
     auto plan = cluster.BuildCompactionPlan(counts, {{"compaction_max_rows", 10}, {"compaction_min_rows_ratio", 0.0f}});
     REQUIRE(plan.has_value());
     REQUIRE(plan.value().centroid_groups.size() == 2);
+    const uint32_t expected_singleton = (metric_name == metric::COSINE) ? ids[1] : ids[2];
     for (const auto& group : plan.value().centroid_groups) {
         if (group.rows == 4) {
-            REQUIRE(group.centroids == std::vector<uint32_t>{ids[2]});
+            REQUIRE(group.centroids == std::vector<uint32_t>{expected_singleton});
         } else {
             REQUIRE(group.rows == 10);
-            REQUIRE(std::find(group.centroids.begin(), group.centroids.end(), ids[2]) == group.centroids.end());
+            REQUIRE(std::find(group.centroids.begin(), group.centroids.end(), expected_singleton) ==
+                    group.centroids.end());
         }
     }
 }
 
-TEST_CASE("FaissKmeans normalizes the unscaled mean on COSINE export", "[cluster][cluster_api]") {
+TEST_CASE("FaissKmeans normalizes COSINE inputs in place and exports unit float centroids", "[cluster][cluster_api]") {
     using namespace knowhere;
     auto cluster = ClusterFactory::Instance().Create<fp16>(ClusterEnum::CLUSTER_KMEANS).value();
     Json cfg = {{"num_clusters", 1}, {"random_state", 3}, {"metric_type", metric::COSINE}};
-    const std::vector<fp16> rows = {fp16(6.f), fp16(0.f), fp16(0.f), fp16(8.f)};
+    // (6, 0) -> (1, 0) and (0, 8) -> (0, 1) in place; mean (0.5, 0.5) normalizes on export to (1/sqrt(2), 1/sqrt(2)).
+    std::vector<fp16> rows = {fp16(6.f), fp16(0.f), fp16(0.f), fp16(8.f)};
     REQUIRE(cluster.Train(*GenDataSet(2, 2, rows.data()), cfg).has_value());
+    REQUIRE(float(rows[0]) == Catch::Approx(1.0f).margin(0.002f));
+    REQUIRE(float(rows[1]) == Catch::Approx(0.0f).margin(0.002f));
+    REQUIRE(float(rows[2]) == Catch::Approx(0.0f).margin(0.002f));
+    REQUIRE(float(rows[3]) == Catch::Approx(1.0f).margin(0.002f));
     auto exported = cluster.GetCentroids().value();
     const auto* values = static_cast<const fp16*>(exported->GetTensor());
-    REQUIRE(float(values[0]) == Catch::Approx(0.6).margin(0.001));
-    REQUIRE(float(values[1]) == Catch::Approx(0.8).margin(0.001));
+    const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
+    REQUIRE(float(values[0]) == Catch::Approx(inv_sqrt2).margin(0.002f));
+    REQUIRE(float(values[1]) == Catch::Approx(inv_sqrt2).margin(0.002f));
 
-    const std::vector<fp16> cancelling = {fp16(1.f), fp16(0.f), fp16(-1.f), fp16(0.f)};
+    std::vector<fp16> cancelling = {fp16(1.f), fp16(0.f), fp16(-1.f), fp16(0.f)};
     REQUIRE(cluster.Train(*GenDataSet(2, 2, cancelling.data()), cfg).has_value());
     auto zero = cluster.GetCentroids().value();
     const auto* fallback = static_cast<const fp16*>(zero->GetTensor());
@@ -817,7 +852,7 @@ TEST_CASE("Compaction absorbs a tail into the nearest group with capacity", "[cl
     using knowhere::kmeans_detail::GroupBin;
     // The closest group (anchor 1) is full. Anchor 3 is nearer than 8.
     std::vector<GroupBin> bins = {{6, 8, {8}}, {9, 1, {1}}, {7, 3, {3}}, {3, 0, {0}}};
-    auto distance = [](uint32_t lhs, uint32_t rhs) { return std::abs(double(lhs) - double(rhs)); };
+    auto distance = [](uint32_t lhs, uint32_t rhs) { return std::abs(float(lhs) - float(rhs)); };
     knowhere::kmeans_detail::AbsorbUnderfilledBins(bins, 5, 10, distance);
     REQUIRE(bins.size() == 3);
     REQUIRE(bins[0].rows == 6);

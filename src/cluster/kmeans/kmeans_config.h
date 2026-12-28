@@ -20,10 +20,9 @@ class KmeansConfig : public BaseConfig {
     CFG_FLOAT compaction_min_rows_ratio;
 
     KNOWHERE_DECLARE_CONFIG(KmeansConfig) {
-        metric_type.reset();
         KNOWHERE_CONFIG_DECLARE_FIELD(metric_type)
-            .description("output metric (L2 partitioning, normalized centroid export for COSINE)")
-            .allow_empty_without_default()
+            .set_default("L2")
+            .description("metric type for clustering")
             .for_cluster();
         KNOWHERE_CONFIG_DECLARE_FIELD(num_build_thread)
             .description("number of build threads for clustering (0 uses the default)")
