@@ -91,25 +91,12 @@ LoadCentroidTerms(const uint32_t* centroid_ids, CentroidLookup centroids, __mmas
     return {.ip = center_ip, .distance = center_distance, .slack = center_slack};
 }
 
-// In Faiss's decompose_qbs.h, kernel_accumulate_block() selects pq4_kernel_qbs_512()
-// only when FAISS_SIMD_TU(AVX512) is true. This requires both COMPILE_SIMD_AVX512
-// and __AVX512F__ during preprocessing. A function's target attribute cannot define
-// __AVX512F__, and file-wide AVX-512 flags can leak AVX instructions into shared
-// C++ helpers that also run on older CPUs.
-//
-// Use Faiss's separately compiled accumulate_to_mem_impl() specialization instead.
-// Each block contains 32 sign codes followed by SiftMax factors, so we advance by
-// row.stride ourselves. Each call writes 32 sums to memory for the caller to reload.
-//
-// TODO: If shared helpers can stay at the baseline ISA, benchmark restoring
-// faiss::kernel_accumulate_block_loop<1, faiss::SIMDLevel::AVX512>() with
-// faiss::DummyScaler<faiss::SIMDLevel::AVX512> and row.stride. Use custom result
-// handlers to consume the sums directly in SIMD registers for both sign bounds
-// (the padded row) and reference gating (one block).
+// Use Faiss runtime dispatch. A direct reference to the AVX-512 specialization
+// can pull impl-avx512.cpp.o in first, making AVX2 callers share its weak symbols.
 SIFTMAX_AVX512 void
 AccumulateBlock(const uint8_t* block, size_t sign_bytes, const QueryToken& query, uint16_t* sums) {
-    faiss::accumulate_to_mem_impl<faiss::SIMDLevel::AVX512>(1, kLanes, 2 * sign_bytes, block, query.packed_lut.data(),
-                                                            sums);
+    // Each block of codes is followed by SiftMax factors.
+    faiss::accumulate_to_mem(1, kLanes, 2 * sign_bytes, block, query.packed_lut.data(), sums);
 }
 
 SIFTMAX_AVX512 ScoreBounds
