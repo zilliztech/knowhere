@@ -1041,10 +1041,33 @@ class BlockInvertedIndex : public CRTPInvertedIndex<BlockInvertedIndex<DType, QT
      * The postings container is a memory mapped file if memory mapping is enabled,
      * otherwise it is a heap allocated container.
      */
+    [[nodiscard]] bool
+    should_use_compact_format() const noexcept {
+        return this->compact_format_enabled_ && this->nr_rows_ <= (UINT32_MAX >> 1);
+    }
+
+    // Merge rounded-up fp16 block-max into multi-block postings only when compact format is enabled,
+    // requested block_max_block_size matches the codec block size, and all upper bounds fit in finite fp16.
+    [[nodiscard]] bool
+    can_merge_block_max() const noexcept {
+        return should_use_compact_format() &&
+               (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) != 0 &&
+               this->meta_data_.block_max_data_.block_size_ == this->block_codec_->block_size() &&
+               this->meta_data_.can_encode_finite_fp16_upper_bounds();
+    }
+
     void
     build_block_index(std::span<uint32_t>& raw_index_ids, std::span<QType>& raw_index_vals,
                       std::span<size_t>& raw_index_offsets, bool enable_mmap, const std::string& backed_filename,
                       bool merge_block_max);
+
+    void
+    build_legacy_block_index(std::span<uint32_t>& raw_index_ids, std::span<QType>& raw_index_vals,
+                             std::span<size_t>& raw_index_offsets);
+
+    void
+    build_compact_block_index(std::span<uint32_t>& raw_index_ids, std::span<QType>& raw_index_vals,
+                              std::span<size_t>& raw_index_offsets, bool merge_block_max);
 
     std::unique_ptr<BinaryContainer> index_container_;
 
@@ -1180,7 +1203,7 @@ BlockInvertedIndex<DType, QType, MetricType>::build_raw_index(MemoryIOReader& re
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
         }
-        if (this->compact_format_enabled_) {
+        if (should_use_compact_format()) {
             this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
         }
     }
@@ -1270,65 +1293,82 @@ BlockInvertedIndex<DType, QType, MetricType>::build_block_index(std::span<uint32
         index_container_ = std::make_unique<MemBinaryContainer>();
     }
 
-    if (!this->compact_format_enabled_) {
-        use_compact_posting_format_ = false;
-        has_merged_block_max_ = false;
-        split_ef_dim_offsets_ = {};
-
-        const size_t concurrency = GetParallelBuildConcurrency(this->nr_inner_dims_);
-        std::vector<PostingEncodeWorkspace> workspaces(concurrency);
-        std::vector<size_t> posting_offsets(this->nr_inner_dims_ + 1, 0);
-
-        constexpr size_t posting_encode_batch_size = 8192;
-        auto encode_all_posting_lists = [&](auto&& consume_encoded) {
-            std::atomic<size_t> next_dim{0};
-            parallel_for_workers(concurrency, [&](size_t worker_id) {
-                auto& workspace = workspaces[worker_id];
-                for (;;) {
-                    const size_t begin = next_dim.fetch_add(posting_encode_batch_size, std::memory_order_relaxed);
-                    if (begin >= this->nr_inner_dims_) {
-                        break;
-                    }
-                    const size_t end = begin + std::min(posting_encode_batch_size, this->nr_inner_dims_ - begin);
-                    for (size_t i = begin; i < end; ++i) {
-                        const auto offset = raw_index_offsets[i];
-                        const size_t count = raw_index_offsets[i + 1] - offset;
-                        EncodePostingList<MetricType, QType>(block_codec_, raw_index_ids.subspan(offset, count),
-                                                             raw_index_vals.subspan(offset, count), workspace);
-                        consume_encoded(i, workspace.encoded);
-                    }
-                }
-            });
-        };
-
-        encode_all_posting_lists(
-            [&](size_t i, const std::vector<uint8_t>& encoded) { posting_offsets[i + 1] = encoded.size(); });
-
-        for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
-            posting_offsets[i + 1] += posting_offsets[i];
-        }
-
-        constexpr size_t padding_size = 16;
-        const auto offsets_byte_size = posting_offsets.size() * sizeof(size_t);
-        index_container_->resize(offsets_byte_size + posting_offsets.back() + padding_size);
-        index_container_->seal();
-
-        auto* data_ptr = index_container_->data();
-        std::memcpy(data_ptr, posting_offsets.data(), offsets_byte_size);
-
-        encode_all_posting_lists([&](size_t i, const std::vector<uint8_t>& encoded) {
-            const size_t encoded_size = posting_offsets[i + 1] - posting_offsets[i];
-            assert(encoded.size() == encoded_size);
-            std::memcpy(data_ptr + offsets_byte_size + posting_offsets[i], encoded.data(), encoded_size);
-        });
-        std::memset(data_ptr + offsets_byte_size + posting_offsets.back(), 0, padding_size);
-
-        posting_blocks_dim_offsets_ = std::span<size_t>(reinterpret_cast<size_t*>(data_ptr), this->nr_inner_dims_ + 1);
-        posting_blocks_data_ =
-            std::span<uint8_t>(data_ptr + offsets_byte_size, index_container_->size() - offsets_byte_size);
+    if (!should_use_compact_format()) {
+        build_legacy_block_index(raw_index_ids, raw_index_vals, raw_index_offsets);
         return;
     }
 
+    build_compact_block_index(raw_index_ids, raw_index_vals, raw_index_offsets, merge_block_max);
+}
+
+template <typename DType, typename QType, IndexScorerType MetricType>
+void
+BlockInvertedIndex<DType, QType, MetricType>::build_legacy_block_index(std::span<uint32_t>& raw_index_ids,
+                                                                       std::span<QType>& raw_index_vals,
+                                                                       std::span<size_t>& raw_index_offsets) {
+    use_compact_posting_format_ = false;
+    has_merged_block_max_ = false;
+    split_ef_dim_offsets_ = {};
+
+    const size_t concurrency = GetParallelBuildConcurrency(this->nr_inner_dims_);
+    std::vector<PostingEncodeWorkspace> workspaces(concurrency);
+    std::vector<size_t> posting_offsets(this->nr_inner_dims_ + 1, 0);
+
+    constexpr size_t posting_encode_batch_size = 8192;
+    auto encode_all_posting_lists = [&](auto&& consume_encoded) {
+        std::atomic<size_t> next_dim{0};
+        parallel_for_workers(concurrency, [&](size_t worker_id) {
+            auto& workspace = workspaces[worker_id];
+            for (;;) {
+                const size_t begin = next_dim.fetch_add(posting_encode_batch_size, std::memory_order_relaxed);
+                if (begin >= this->nr_inner_dims_) {
+                    break;
+                }
+                const size_t end = begin + std::min(posting_encode_batch_size, this->nr_inner_dims_ - begin);
+                for (size_t i = begin; i < end; ++i) {
+                    const auto offset = raw_index_offsets[i];
+                    const size_t count = raw_index_offsets[i + 1] - offset;
+                    EncodePostingList<MetricType, QType>(block_codec_, raw_index_ids.subspan(offset, count),
+                                                         raw_index_vals.subspan(offset, count), workspace);
+                    consume_encoded(i, workspace.encoded);
+                }
+            }
+        });
+    };
+
+    encode_all_posting_lists(
+        [&](size_t i, const std::vector<uint8_t>& encoded) { posting_offsets[i + 1] = encoded.size(); });
+
+    for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
+        posting_offsets[i + 1] += posting_offsets[i];
+    }
+
+    constexpr size_t padding_size = 16;
+    const auto offsets_byte_size = posting_offsets.size() * sizeof(size_t);
+    index_container_->resize(offsets_byte_size + posting_offsets.back() + padding_size);
+    index_container_->seal();
+
+    auto* data_ptr = index_container_->data();
+    std::memcpy(data_ptr, posting_offsets.data(), offsets_byte_size);
+
+    encode_all_posting_lists([&](size_t i, const std::vector<uint8_t>& encoded) {
+        const size_t encoded_size = posting_offsets[i + 1] - posting_offsets[i];
+        assert(encoded.size() == encoded_size);
+        std::memcpy(data_ptr + offsets_byte_size + posting_offsets[i], encoded.data(), encoded_size);
+    });
+    std::memset(data_ptr + offsets_byte_size + posting_offsets.back(), 0, padding_size);
+
+    posting_blocks_dim_offsets_ = std::span<size_t>(reinterpret_cast<size_t*>(data_ptr), this->nr_inner_dims_ + 1);
+    posting_blocks_data_ =
+        std::span<uint8_t>(data_ptr + offsets_byte_size, index_container_->size() - offsets_byte_size);
+}
+
+template <typename DType, typename QType, IndexScorerType MetricType>
+void
+BlockInvertedIndex<DType, QType, MetricType>::build_compact_block_index(std::span<uint32_t>& raw_index_ids,
+                                                                        std::span<QType>& raw_index_vals,
+                                                                        std::span<size_t>& raw_index_offsets,
+                                                                        bool merge_block_max) {
     use_compact_posting_format_ = true;
     has_merged_block_max_ = merge_block_max;
     const IndexScorer* block_max_scorer = has_merged_block_max_ ? this->build_scorer_.get() : nullptr;
@@ -1631,30 +1671,26 @@ BlockInvertedIndex<DType, QType, MetricType>::add(const SparseRow<DType>* data, 
             this->meta_data_.max_score_per_dim_[i] = max_score;
         });
         const bool fp16_max_scores =
-            this->compact_format_enabled_ && this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+            should_use_compact_format() && this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
         LOG_KNOWHERE_INFO_ << "BlockInvertedIndex max scores per dimension built: count=" << this->nr_inner_dims_
                            << ", fp16=" << fp16_max_scores
                            << ", bytes=" << this->meta_data_.max_score_per_dim_byte_size();
     }
 
-    // Build compact block index when enabled (v11+). Merge rounded-up fp16 block-max into multi-block postings only
-    // when all upper bounds fit safely in finite fp16 (<= 65504); otherwise fall back to separate float32
-    // BLOCK_MAX_SCORES to prevent +inf -> NaN cancellation in BlockMaxWandSearcher.
     bool merge_block_max = false;
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
-        merge_block_max = this->compact_format_enabled_ &&
-                          (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) != 0 &&
-                          this->meta_data_.can_encode_finite_fp16_upper_bounds();
+        merge_block_max = can_merge_block_max();
         if (!merge_block_max) {
             build_block_max_data(raw_index_ids, raw_index_vals, raw_index_offsets, false, "");
-            LOG_KNOWHERE_INFO_ << "BlockInvertedIndex building separate float32 block max data: blocks="
-                               << this->meta_data_.block_max_data_.block_max_ids_.size()
+            LOG_KNOWHERE_INFO_ << "BlockInvertedIndex building separate float32 block max data: block_size="
+                               << this->meta_data_.block_max_data_.block_size_
+                               << ", blocks=" << this->meta_data_.block_max_data_.block_max_ids_.size()
                                << ", bytes=" << this->meta_data_.block_max_data_.container_->size();
         }
     }
     build_block_index(raw_index_ids, raw_index_vals, raw_index_offsets, false, "", merge_block_max);
 
-    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
+    if (should_use_compact_format() && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
         this->meta_data_.row_sums_.compress_in_place();
         LOG_KNOWHERE_INFO_ << "BlockInvertedIndex row_sums compressed: mode="
                            << static_cast<int>(this->meta_data_.row_sums_.mode())
@@ -1698,20 +1734,18 @@ BlockInvertedIndex<DType, QType, MetricType>::build_from_raw_data(MemoryIOReader
     build_raw_index(reader, raw_index_container, raw_index_ids, raw_index_vals, raw_index_offsets, enable_mmap,
                     backed_filename);
 
-    LOG_KNOWHERE_INFO_ << (this->compact_format_enabled_ ? "Building compact block compressed index"
-                                                         : "Building legacy block compressed index");
+    LOG_KNOWHERE_INFO_ << (should_use_compact_format() ? "Building compact block compressed index"
+                                                       : "Building legacy block compressed index");
     bool merge_block_max = false;
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
-        merge_block_max = this->compact_format_enabled_ &&
-                          (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) != 0 &&
-                          this->meta_data_.can_encode_finite_fp16_upper_bounds();
+        merge_block_max = can_merge_block_max();
         if (!merge_block_max) {
             build_block_max_data(raw_index_ids, raw_index_vals, raw_index_offsets, enable_mmap, backed_filename);
         }
     }
     build_block_index(raw_index_ids, raw_index_vals, raw_index_offsets, enable_mmap, backed_filename, merge_block_max);
 
-    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
+    if (should_use_compact_format() && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
         this->meta_data_.row_sums_.compress_in_place();
     }
 
@@ -1870,6 +1904,9 @@ template <typename DType, typename QType, IndexScorerType MetricType>
 Status
 BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader) {
     auto file_header_handler = [&]() {
+        if (reader.total_ < kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize) {
+            return Status::invalid_serialized_index_type;
+        }
         uint32_t index_format_version = 0;
         reader.read(&index_format_version, sizeof(uint32_t));
         // for now we only support version 1
@@ -1912,16 +1949,30 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
     auto sections_handler = [&]() {
         uint32_t nr_sections = 0;
         reader.read(&nr_sections, sizeof(uint32_t));
+        if (static_cast<uint64_t>(nr_sections) * sizeof(InvertedIndexSectionHeader) > reader.remaining()) {
+            LOG_KNOWHERE_ERROR_ << "BlockInvertedIndex section table exceeds buffer size: nr_sections=" << nr_sections
+                                << ", remaining=" << reader.remaining();
+            return Status::invalid_serialized_index_type;
+        }
         const auto section_headers = read_section_headers(reader, nr_sections);
+        if (!validate_section_headers(section_headers, reader.total_)) {
+            LOG_KNOWHERE_ERROR_ << "BlockInvertedIndex section header exceeds buffer bounds";
+            return Status::invalid_serialized_index_type;
+        }
         if (auto status = this->dim_map_.load_sections(reader, section_headers, this->nr_inner_dims_,
                                                        DimMapMphfStorage::SeparateSection);
             status != Status::success) {
             return status;
         }
 
+        bool saw_posting_lists = false;
+        bool saw_max_scores_per_dim = false;
         for (const auto& section_header : section_headers) {
             switch (section_header.type) {
                 case InvertedIndexSectionType::POSTING_LISTS: {
+                    if (section_header.size < sizeof(uint32_t)) {
+                        return Status::invalid_serialized_index_type;
+                    }
                     reader.seekg(section_header.offset);
                     // check index encoding type
                     uint32_t index_encoding_type = 0;
@@ -1975,18 +2026,23 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
                             std::span<uint8_t>(reader.data() + reader.tellg(), posting_blocks_data_size);
                     } else {
                         // Legacy 64-bit posting blocks dim offsets
+                        const uint64_t offsets_bytes = static_cast<uint64_t>(this->nr_inner_dims_ + 1) * sizeof(size_t);
+                        if (section_header.size < sizeof(uint32_t) + offsets_bytes) {
+                            return Status::invalid_serialized_index_type;
+                        }
                         this->split_ef_dim_offsets_ = {};
                         this->posting_blocks_dim_offsets_ = std::span<size_t>(
                             reinterpret_cast<size_t*>(reader.data() + reader.tellg()), this->nr_inner_dims_ + 1);
-                        reader.advance(sizeof(size_t) * (this->nr_inner_dims_ + 1));
+                        reader.advance(static_cast<size_t>(offsets_bytes));
                         size_t posting_blocks_data_size =
-                            section_header.size - sizeof(uint32_t) - sizeof(size_t) * (this->nr_inner_dims_ + 1);
+                            section_header.size - sizeof(uint32_t) - static_cast<size_t>(offsets_bytes);
                         this->posting_blocks_data_ =
                             std::span<uint8_t>(reader.data() + reader.tellg(), posting_blocks_data_size);
                     }
                     // deserialize will use the memory from reader, so containers are not needed
                     // explicitly assign nullptr to them
                     this->index_container_ = nullptr;
+                    saw_posting_lists = true;
                     break;
                 }
                 case InvertedIndexSectionType::DIM_MAP_REVERSE:
@@ -2021,6 +2077,7 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
                     this->meta_data_.set_max_score_per_dim_view(
                         reinterpret_cast<float*>(reader.data() + reader.tellg()), this->nr_inner_dims_);
                     reader.advance(static_cast<size_t>(max_score_bytes));
+                    saw_max_scores_per_dim = true;
                     break;
                 }
                 case InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16: {
@@ -2035,6 +2092,7 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
                     this->meta_data_.set_max_score_per_dim_fp16_view(reader.data() + reader.tellg(),
                                                                      this->nr_inner_dims_);
                     reader.advance(static_cast<size_t>(max_score_bytes));
+                    saw_max_scores_per_dim = true;
                     break;
                 }
                 case InvertedIndexSectionType::BLOCK_MAX_SCORES: {
@@ -2077,6 +2135,15 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
                     // skip unknown sections
                     break;
             }
+        }
+
+        if (!saw_posting_lists) {
+            LOG_KNOWHERE_ERROR_ << "BlockInvertedIndex missing POSTING_LISTS section";
+            return Status::invalid_serialized_index_type;
+        }
+        if (has_merged_block_max_ && this->nr_inner_dims_ > 0 && !saw_max_scores_per_dim) {
+            LOG_KNOWHERE_ERROR_ << "BlockInvertedIndex with merged block-max is missing MAX_SCORES_PER_DIM section";
+            return Status::invalid_serialized_index_type;
         }
 
         return Status::success;

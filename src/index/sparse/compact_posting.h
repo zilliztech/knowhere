@@ -726,6 +726,7 @@ EncodeCompactPostingList(const BlockCodecPtr& block_codec, std::span<const uint3
     const uint32_t block_sz = static_cast<uint32_t>(block_codec->block_size());
     const size_t list_sz = vec_ids.size();
     assert(list_sz > 0 && list_sz == vals.size());
+    assert(list_sz <= (UINT32_MAX >> 1));
 
     const uint32_t nr_blocks = static_cast<uint32_t>((list_sz + block_sz - 1) / block_sz);
     const bool emit_block_max = (block_max_scorer != nullptr) && (nr_blocks > 1);

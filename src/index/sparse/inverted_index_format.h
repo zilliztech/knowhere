@@ -177,6 +177,16 @@ read_section_headers(MemoryIOReader& reader, uint32_t nr_sections) {
     return section_headers;
 }
 
+[[nodiscard]] inline bool
+validate_section_headers(const std::vector<InvertedIndexSectionHeader>& section_headers, size_t total_size) noexcept {
+    for (const auto& header : section_headers) {
+        if (header.offset > total_size || header.size > total_size - header.offset) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline const InvertedIndexSectionHeader*
 find_section_header(const std::vector<InvertedIndexSectionHeader>& section_headers, InvertedIndexSectionType type) {
     auto it = std::find_if(section_headers.cbegin(), section_headers.cend(),

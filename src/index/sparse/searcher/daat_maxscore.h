@@ -225,7 +225,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted_linear(std::vector<Cursor>& cursors, uint32_t max_vec_id) {
-        if constexpr (ScorerType == IndexScorerType::BM25) {
+        if constexpr (ScorerType == IndexScorerType::BM25 && !SharedFilter) {
             if (bm25_context_.mode() == RowSumsStorage::Mode::U16) [[likely]] {
                 run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(cursors, max_vec_id,
                                                                              bm25_context_.u16_view());

@@ -555,6 +555,9 @@ FlattenInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t row
 #endif
 
     auto row_scan = scan_rows_for_build(data, rows, dataset_nnz_stats, row_sums);
+    if (row_sums != nullptr) {
+        this->meta_data_.row_sums_.sync_raw_view();
+    }
     this->dim_map_.build_from_external_dims(row_scan.external_dims);
     this->nr_inner_dims_ = this->dim_map_.size();
     auto posting_plan =
@@ -769,6 +772,9 @@ template <typename DType, typename QType>
 Status
 FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
     auto file_header_handler = [&]() {
+        if (reader.total_ < kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize) {
+            return Status::invalid_serialized_index_type;
+        }
         uint32_t index_format_version = 0;
         reader.read(&index_format_version, sizeof(uint32_t));
         // for now we only support version 1
@@ -792,17 +798,31 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
     auto sections_handler = [&]() {
         uint32_t nr_sections = 0;
         reader.read(&nr_sections, sizeof(uint32_t));
+        if (static_cast<uint64_t>(nr_sections) * sizeof(InvertedIndexSectionHeader) > reader.remaining()) {
+            LOG_KNOWHERE_ERROR_ << "FlattenInvertedIndex section table exceeds buffer size: nr_sections=" << nr_sections
+                                << ", remaining=" << reader.remaining();
+            return Status::invalid_serialized_index_type;
+        }
         const auto section_headers = read_section_headers(reader, nr_sections);
+        if (!validate_section_headers(section_headers, reader.total_)) {
+            LOG_KNOWHERE_ERROR_ << "FlattenInvertedIndex section header exceeds buffer bounds";
+            return Status::invalid_serialized_index_type;
+        }
         if (auto status = this->dim_map_.load_sections(reader, section_headers, this->nr_inner_dims_,
                                                        DimMapMphfStorage::SeparateSection);
             status != Status::success) {
             return status;
         }
 
+        bool saw_posting_lists = false;
         for (const auto& section_header : section_headers) {
             switch (section_header.type) {
                 case InvertedIndexSectionType::POSTING_LISTS: {
                     reader.seekg(section_header.offset);
+                    const uint64_t offsets_bytes = static_cast<uint64_t>(this->nr_inner_dims_ + 1) * sizeof(size_t);
+                    if (section_header.size < sizeof(uint32_t) + offsets_bytes) {
+                        return Status::invalid_serialized_index_type;
+                    }
                     // check index encoding type
                     uint32_t index_encoding_type = 0;
                     reader.read(&index_encoding_type, sizeof(uint32_t));
@@ -811,8 +831,12 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     }
                     this->raw_index_offsets_ = std::span<size_t>(
                         reinterpret_cast<size_t*>(reader.data() + reader.tellg()), this->nr_inner_dims_ + 1);
-                    reader.advance(sizeof(size_t) * (this->nr_inner_dims_ + 1));
-                    auto nnz = this->raw_index_offsets_[this->nr_inner_dims_];
+                    reader.advance(static_cast<size_t>(offsets_bytes));
+                    const auto nnz = this->raw_index_offsets_[this->nr_inner_dims_];
+                    const uint64_t payload_remaining = section_header.size - sizeof(uint32_t) - offsets_bytes;
+                    if (nnz > payload_remaining / (sizeof(uint32_t) + sizeof(QType))) {
+                        return Status::invalid_serialized_index_type;
+                    }
                     this->raw_index_ids_ =
                         std::span<uint32_t>(reinterpret_cast<uint32_t*>(reader.data() + reader.tellg()), nnz);
                     reader.advance(nnz * sizeof(uint32_t));
@@ -822,6 +846,7 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     // deserialize will use the memory from reader, so containers are not needed
                     // explicitly assign nullptr to them
                     this->index_container_ = nullptr;
+                    saw_posting_lists = true;
                     break;
                 }
                 case InvertedIndexSectionType::DIM_MAP_REVERSE:
@@ -911,6 +936,11 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     // skip unknown sections
                     break;
             }
+        }
+
+        if (!saw_posting_lists) {
+            LOG_KNOWHERE_ERROR_ << "FlattenInvertedIndex missing POSTING_LISTS section";
+            return Status::invalid_serialized_index_type;
         }
 
         return Status::success;

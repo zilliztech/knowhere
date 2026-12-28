@@ -176,7 +176,11 @@ class RowSumsStorage {
     void
     reserve_raw(size_t n) {
         assert(mode_ == Mode::Float32);
+        if (owned_floats_.empty() && !float_view_.empty()) {
+            owned_floats_.assign(float_view_.begin(), float_view_.end());
+        }
         owned_floats_.reserve(n);
+        float_view_ = owned_floats_;
     }
 
     void

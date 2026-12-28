@@ -19,6 +19,7 @@
 #include "index/sparse/codec/maskedvbyte.h"
 #include "index/sparse/codec/streamvbyte.h"
 #include "index/sparse/compact_posting.h"
+#include "index/sparse/flatten_inverted_index.h"
 #include "index/sparse/growable_inverted_index.h"
 #include "index/sparse/row_sums_storage.h"
 #include "io/memory_io.h"
@@ -970,5 +971,137 @@ TEST_CASE("Sparse compact format is gated on index version >= 11", "[sparse][pos
             REQUIRE(res->GetIds()[i] == ids_v10[i]);
             REQUIRE(std::abs(res->GetDistance()[i] - dists_v10[i]) < 1e-5F);
         }
+    }
+
+    // Explicit non-codec block_max_block_size on v11 honors the requested block size via separate BLOCK_MAX_SCORES.
+    {
+        auto custom_cfg = make_cfg("BLOCK_MAX_MAXSCORE", "block_adaptive");
+        custom_cfg["block_max_block_size"] = 64;
+        auto idx = knowhere::IndexFactory::Instance()
+                       .Create<knowhere::sparse_u32_f32>(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX, 11)
+                       .value();
+        REQUIRE(idx.Build(train_ds, custom_cfg) == knowhere::Status::success);
+        knowhere::BinarySet bs;
+        REQUIRE(idx.Serialize(bs) == knowhere::Status::success);
+        auto bin = bs.GetByName(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX);
+        REQUIRE(bin != nullptr);
+        const auto [flags, sections] = inspect_wire(bin);
+        REQUIRE(flags == sparse::kInvertedIndexHeaderFlagCompactBlockPosting);
+        const auto* bm_sec = sparse::find_section_header(sections, sparse::InvertedIndexSectionType::BLOCK_MAX_SCORES);
+        REQUIRE(bm_sec != nullptr);
+        uint32_t stored_block_size = 0;
+        std::memcpy(&stored_block_size, bin->data.get() + bm_sec->offset + sizeof(size_t), sizeof(stored_block_size));
+        REQUIRE(stored_block_size == 64U);
+
+        auto loaded = knowhere::IndexFactory::Instance()
+                          .Create<knowhere::sparse_u32_f32>(knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX, 11)
+                          .value();
+        REQUIRE(loaded.Deserialize(bs, custom_cfg) == knowhere::Status::success);
+        auto res = loaded.Search(query_ds, custom_cfg, nullptr).value();
+        for (size_t i = 0; i < 10; ++i) {
+            REQUIRE(res->GetIds()[i] == ids_v10[i]);
+            REQUIRE(std::abs(res->GetDistance()[i] - dists_v10[i]) < 1e-5F);
+        }
+    }
+}
+
+TEST_CASE("RowSumsStorage reserve_raw keeps view valid and deserialize rejects malformed sections",
+          "[sparse][posting-encoder][compact]") {
+    // Verify reserve_raw preserves values and keeps raw_float_view valid across vector reallocation.
+    {
+        sparse::RowSumsStorage storage;
+        storage.push_back_raw(1.5F);
+        storage.push_back_raw(2.5F);
+        storage.reserve_raw(1024);
+        REQUIRE(storage.size() == 2);
+        REQUIRE(storage.raw_float_view().size() == 2);
+        REQUIRE(storage.get(0) == 1.5F);
+        REQUIRE(storage.get(1) == 2.5F);
+    }
+    {
+        const std::array<float, 2> ext{3.0F, 4.0F};
+        sparse::RowSumsStorage storage;
+        storage.set_raw_view(ext);
+        storage.reserve_raw(128);
+        REQUIRE(storage.size() == 2);
+        REQUIRE(storage.get(0) == 3.0F);
+        REQUIRE(storage.get(1) == 4.0F);
+    }
+
+    // Build a valid compact BLOCK_MAX_MAXSCORE BlockInvertedIndex and test malformed section rejection.
+    std::vector<knowhere::sparse::SparseRow<float>> rows(300);
+    for (size_t r = 0; r < rows.size(); ++r) {
+        rows[r] = knowhere::sparse::SparseRow<float>({{0U, 1.0F}, {static_cast<uint32_t>(10 + r), 1.0F}});
+    }
+    const auto codec = std::make_shared<sparse::AdaptiveBlockCodec>();
+    sparse::BlockInvertedIndex<float, uint16_t, sparse::IndexScorerType::BM25> idx(codec);
+    idx.set_build_algo("BLOCK_MAX_MAXSCORE", 256);
+    sparse::IndexScorerConfig scorer_cfg{};
+    scorer_cfg.scorer_type = sparse::IndexScorerType::BM25;
+    scorer_cfg.scorer_params.bm25 = {1.2F, 0.75F, 2.0F};
+    idx.set_build_scorer(scorer_cfg);
+    REQUIRE(idx.add(rows.data(), rows.size(), 400) == knowhere::Status::success);
+
+    knowhere::MemoryIOWriter writer;
+    REQUIRE(idx.serialize(writer) == knowhere::Status::success);
+    std::unique_ptr<uint8_t[]> writer_guard(writer.data());
+    const std::vector<uint8_t> valid_bytes(writer.data(), writer.data() + writer.tellg());
+
+    // 1) Truncated file (< header + section count).
+    {
+        std::vector<uint8_t> buf(valid_bytes.begin(), valid_bytes.begin() + 16);
+        sparse::BlockInvertedIndex<float, uint16_t, sparse::IndexScorerType::BM25> loaded(codec);
+        knowhere::MemoryIOReader reader(buf.data(), buf.size());
+        REQUIRE(loaded.deserialize(reader) == knowhere::Status::invalid_serialized_index_type);
+    }
+    // 2) Section header exceeding file buffer bounds.
+    {
+        auto buf = valid_bytes;
+        uint64_t bad_size = static_cast<uint64_t>(buf.size()) + 1024ULL;
+        const size_t first_sec_size_off =
+            sparse::kInvertedIndexFileHeaderSize + sparse::kInvertedIndexSectionCountSize + sizeof(uint64_t) * 2;
+        std::memcpy(buf.data() + first_sec_size_off, &bad_size, sizeof(bad_size));
+        sparse::BlockInvertedIndex<float, uint16_t, sparse::IndexScorerType::BM25> loaded(codec);
+        knowhere::MemoryIOReader reader(buf.data(), buf.size());
+        REQUIRE(loaded.deserialize(reader) == knowhere::Status::invalid_serialized_index_type);
+    }
+    // 3) Merged block-max file missing MAX_SCORES_PER_DIM / MAX_SCORES_PER_DIM_FP16 section.
+    {
+        auto buf = valid_bytes;
+        uint32_t nr_sections = 0;
+        std::memcpy(&nr_sections, buf.data() + sparse::kInvertedIndexFileHeaderSize, sizeof(nr_sections));
+        const size_t sec_base = sparse::kInvertedIndexFileHeaderSize + sparse::kInvertedIndexSectionCountSize;
+        for (uint32_t i = 0; i < nr_sections; ++i) {
+            sparse::InvertedIndexSectionHeader sh{};
+            std::memcpy(&sh, buf.data() + sec_base + i * sizeof(sh), sizeof(sh));
+            if (sh.type == sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16 ||
+                sh.type == sparse::InvertedIndexSectionType::MAX_SCORES_PER_DIM) {
+                sh.type = static_cast<sparse::InvertedIndexSectionType>(999);
+                std::memcpy(buf.data() + sec_base + i * sizeof(sh), &sh, sizeof(sh));
+            }
+        }
+        sparse::BlockInvertedIndex<float, uint16_t, sparse::IndexScorerType::BM25> loaded(codec);
+        knowhere::MemoryIOReader reader(buf.data(), buf.size());
+        REQUIRE(loaded.deserialize(reader) == knowhere::Status::invalid_serialized_index_type);
+    }
+    // 4) Missing POSTING_LISTS section in FlattenInvertedIndex.
+    {
+        sparse::FlattenInvertedIndex<float, uint16_t> flat;
+        flat.set_build_algo("DAAT_MAXSCORE");
+        flat.set_build_scorer(scorer_cfg);
+        REQUIRE(flat.add(rows.data(), rows.size(), 400) == knowhere::Status::success);
+        knowhere::MemoryIOWriter fwriter;
+        REQUIRE(flat.serialize(fwriter) == knowhere::Status::success);
+        std::unique_ptr<uint8_t[]> fguard(fwriter.data());
+        std::vector<uint8_t> fbuf(fwriter.data(), fwriter.data() + fwriter.tellg());
+        const size_t sec_base = sparse::kInvertedIndexFileHeaderSize + sparse::kInvertedIndexSectionCountSize;
+        sparse::InvertedIndexSectionHeader sh{};
+        std::memcpy(&sh, fbuf.data() + sec_base, sizeof(sh));
+        REQUIRE(sh.type == sparse::InvertedIndexSectionType::POSTING_LISTS);
+        sh.type = static_cast<sparse::InvertedIndexSectionType>(999);
+        std::memcpy(fbuf.data() + sec_base, &sh, sizeof(sh));
+        sparse::FlattenInvertedIndex<float, uint16_t> loaded;
+        knowhere::MemoryIOReader reader(fbuf.data(), fbuf.size());
+        REQUIRE(loaded.deserialize(reader) == knowhere::Status::invalid_serialized_index_type);
     }
 }

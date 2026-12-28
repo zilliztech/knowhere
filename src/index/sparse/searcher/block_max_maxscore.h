@@ -236,7 +236,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted_linear() {
-        if constexpr (ScorerType == IndexScorerType::BM25) {
+        if constexpr (ScorerType == IndexScorerType::BM25 && !SharedFilter) {
             if (bm25_context_.mode() == RowSumsStorage::Mode::U16) [[likely]] {
                 run_sorted_linear_impl<ScorerType, FilterMode, SharedFilter>(bm25_context_.u16_view());
                 return;
