@@ -13,6 +13,7 @@
 #include <cassert>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -247,6 +248,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
         // the per-candidate loop.
         const size_t cursor_count = cursors.size();
         Cursor* const cursor_data = cursors.data();
+        Cursor* const cursor_end = cursor_data + cursor_count;
         size_t essential_count = cursor_count;
         auto update_non_essential_lists = [&] {
             while (essential_count != 0 && !above_threshold(upper_bounds[essential_count - 1])) {
@@ -272,11 +274,12 @@ class DaatMaxScoreSearcher : public RankedSearcher {
         };
 
         auto complete_candidate = [&](uint32_t current_vec_id, float current_score, float doc_norm) {
-            for (size_t i = essential_count; i < cursor_count; ++i) {
-                if (!above_threshold(current_score + upper_bounds[i])) {
+            auto bound = upper_bounds.cbegin() + essential_count;
+            for (Cursor* it = cursor_data + essential_count; it != cursor_end; ++it, ++bound) {
+                if (!above_threshold(current_score + *bound)) {
                     return;
                 }
-                auto& cursor = cursor_data[i];
+                auto& cursor = *it;
                 cursor.template next_geq<FilterMode>(current_vec_id);
                 if (cursor.vec_id() == current_vec_id) {
                     current_score += score_term(cursor, doc_norm);
@@ -300,13 +303,13 @@ class DaatMaxScoreSearcher : public RankedSearcher {
         while (true) {
             uint32_t window_min = max_vec_id;
             uint32_t second_vec_id = max_vec_id;
-            size_t lead_index = 0;
-            for (size_t i = 0; i < essential_count; ++i) {
-                const uint32_t vec_id = cursor_data[i].vec_id();
+            Cursor* lead_cursor = cursor_data;
+            for (auto& cursor : std::span(cursor_data, essential_count)) {
+                const uint32_t vec_id = cursor.vec_id();
                 if (vec_id < window_min) {
                     second_vec_id = window_min;
                     window_min = vec_id;
-                    lead_index = i;
+                    lead_cursor = &cursor;
                 } else if (vec_id < second_vec_id) {
                     second_vec_id = vec_id;
                 }
@@ -323,7 +326,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
                 essential_count == 1 || static_cast<uint64_t>(window_min) + kBulkWindowSize / 2 <= second_vec_id;
             if (single_lead_range) {
                 const uint32_t range_max = essential_count == 1 ? window_max : std::min(window_max, second_vec_id);
-                auto& cursor = cursor_data[lead_index];
+                auto& cursor = *lead_cursor;
                 while (cursor.vec_id() < range_max) {
                     const uint32_t current_vec_id = cursor.vec_id();
                     float doc_norm = 0.0f;
@@ -352,8 +355,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
                 window_buffers_initialized = true;
             }
 
-            for (size_t i = 0; i < essential_count; ++i) {
-                auto& cursor = cursor_data[i];
+            for (auto& cursor : std::span(cursor_data, essential_count)) {
                 if constexpr (ScorerType == IndexScorerType::BM25) {
                     AccumulateBM25Bulk<FilterMode>(cursor.index_cursor, cursor.qval_p1, bm25_context_, window_min,
                                                    window_max, window_scores.data(), window_matches.data());

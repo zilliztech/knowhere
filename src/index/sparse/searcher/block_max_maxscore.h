@@ -13,6 +13,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -182,18 +183,18 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
                 }
             } else {
                 // score essential list and find next
-                for (size_t i = 0; i < ne_start_cursor_id; ++i) {
-                    if (cursors_[i].vec_id() == curr_cand_vec_id) {
-                        score += score_term(cursors_[i], doc_norm);
-                        cursors_[i].template next<FilterMode>();
+                for (auto& cursor : std::span(cursors_.data(), ne_start_cursor_id)) {
+                    if (cursor.vec_id() == curr_cand_vec_id) {
+                        score += score_term(cursor, doc_norm);
+                        cursor.template next<FilterMode>();
                         if constexpr (ScorerType == IndexScorerType::BM25) {
-                            if (cursors_[i].vec_id() < max_vec_id_) {
-                                bm25.prefetch_document(cursors_[i].vec_id());
+                            if (cursor.vec_id() < max_vec_id_) {
+                                bm25.prefetch_document(cursor.vec_id());
                             }
                         }
                     }
-                    if (cursors_[i].vec_id() < next_cand_vec_id) {
-                        next_cand_vec_id = cursors_[i].vec_id();
+                    if (cursor.vec_id() < next_cand_vec_id) {
+                        next_cand_vec_id = cursor.vec_id();
                     }
                 }
             }
@@ -201,19 +202,21 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
             if (score + upper_bounds[ne_start_cursor_id] > threshold) {
                 // Bounds are scaled for pruning. Never add them into the actual posting score.
                 float remaining_block_bound = 0.0F;
-                for (size_t i = ne_start_cursor_id; i < cursors_.size(); ++i) {
-                    auto& cursor = cursors_[i];
+                const auto first_non_essential = cursors_.begin() + ne_start_cursor_id;
+                auto suffix = upper_bounds.cbegin() + ne_start_cursor_id + 1;
+                for (auto it = first_non_essential; it != cursors_.end(); ++it, ++suffix) {
+                    auto& cursor = *it;
                     if (cursor.block_max_vec_id() < curr_cand_vec_id) {
                         cursor.block_max_next_geq(curr_cand_vec_id);
                     }
                     remaining_block_bound += cursor.block_max_score();
-                    if (score + remaining_block_bound + upper_bounds[i + 1] <= threshold) {
+                    if (score + remaining_block_bound + *suffix <= threshold) {
                         break;
                     }
                 }
-                for (size_t i = ne_start_cursor_id; i < cursors_.size() && score + remaining_block_bound > threshold;
-                     ++i) {
-                    auto& cursor = cursors_[i];
+                for (auto it = first_non_essential; it != cursors_.end() && score + remaining_block_bound > threshold;
+                     ++it) {
+                    auto& cursor = *it;
                     cursor.template next_geq<FilterMode>(curr_cand_vec_id);
                     if (cursor.vec_id() == curr_cand_vec_id) {
                         score += score_term(cursor, doc_norm);
@@ -253,10 +256,14 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         auto upper_bounds = calc_upper_bounds();
         auto above_threshold = [&](float score) { return topk_.WouldEnter(score); };
 
-        size_t essential_count = cursors_.size();
+        const size_t cursor_count = cursors_.size();
+        Cursor* const cursor_data = cursors_.data();
+        Cursor* const cursor_end = cursor_data + cursor_count;
+        size_t essential_count = cursor_count;
         uint32_t cached_block_window_max = 0;
         float cached_block_upper_bound = 0.0F;
-        std::vector<float> cached_block_scores(cursors_.size(), 0.0F);
+        std::vector<float> cached_block_scores(cursor_count, 0.0F);
+        float* const cached_scores_data = cached_block_scores.data();
 
         auto update_non_essential_lists = [&]() {
             const size_t previous_essential_count = essential_count;
@@ -290,8 +297,9 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
 
             cached_block_upper_bound = 0.0F;
             cached_block_window_max = max_vec_id_;
-            for (size_t i = essential_count; i < cursors_.size(); ++i) {
-                auto& cursor = cursors_[i];
+            float* cached_score = cached_scores_data + essential_count;
+            for (Cursor* it = cursor_data + essential_count; it != cursor_end; ++it, ++cached_score) {
+                auto& cursor = *it;
                 float block_score = 0.0F;
                 if (cursor.vec_id() < max_vec_id_) {
                     // There cannot be a match before the posting cursor. Advancing the block cursor to that posting
@@ -305,7 +313,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
                         std::min<uint64_t>(max_vec_id_, static_cast<uint64_t>(cursor.block_max_vec_id()) + 1));
                     cached_block_window_max = std::min(cached_block_window_max, block_window_max);
                 }
-                cached_block_scores[i] = block_score;
+                *cached_score = block_score;
                 cached_block_upper_bound += block_score;
             }
         };
@@ -322,13 +330,14 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
             }
 
             float remaining_block_upper_bound = cached_block_upper_bound;
-            for (size_t i = essential_count; i < cursors_.size(); ++i) {
-                auto& cursor = cursors_[i];
+            const float* cached_score = cached_scores_data + essential_count;
+            for (Cursor* it = cursor_data + essential_count; it != cursor_end; ++it, ++cached_score) {
+                auto& cursor = *it;
                 cursor.template next_geq<FilterMode>(vec_id);
                 if (cursor.vec_id() == vec_id) {
                     score += score_term(cursor, doc_norm);
                 }
-                remaining_block_upper_bound = std::max(0.0F, remaining_block_upper_bound - cached_block_scores[i]);
+                remaining_block_upper_bound = std::max(0.0F, remaining_block_upper_bound - *cached_score);
                 if (!above_threshold(score + remaining_block_upper_bound)) {
                     return;
                 }
@@ -337,8 +346,8 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         };
 
         if constexpr (SharedFilter) {
-            filter_.score_bulk<ScorerType>(cursors_.data(), essential_count, bm25_context_, score_term,
-                                           complete_candidate, update_non_essential_lists);
+            filter_.score_bulk<ScorerType>(cursor_data, essential_count, bm25_context_, score_term, complete_candidate,
+                                           update_non_essential_lists);
             return;
         }
 
@@ -350,13 +359,13 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         while (true) {
             uint32_t window_min = max_vec_id_;
             uint32_t second_vec_id = max_vec_id_;
-            size_t lead_index = 0;
-            for (size_t i = 0; i < essential_count; ++i) {
-                const uint32_t vec_id = cursors_[i].vec_id();
+            Cursor* lead_cursor = cursor_data;
+            for (auto& cursor : std::span(cursor_data, essential_count)) {
+                const uint32_t vec_id = cursor.vec_id();
                 if (vec_id < window_min) {
                     second_vec_id = window_min;
                     window_min = vec_id;
-                    lead_index = i;
+                    lead_cursor = &cursor;
                 } else if (vec_id < second_vec_id) {
                     second_vec_id = vec_id;
                 }
@@ -374,7 +383,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
                 essential_count == 1 || static_cast<uint64_t>(window_min) + kBulkWindowSize / 2 <= second_vec_id;
             if (single_lead_range) {
                 const uint32_t range_max = essential_count == 1 ? window_max : std::min(window_max, second_vec_id);
-                auto& cursor = cursors_[lead_index];
+                auto& cursor = *lead_cursor;
                 while (cursor.vec_id() < range_max) {
                     const uint32_t vec_id = cursor.vec_id();
                     float doc_norm = 0.0F;
@@ -397,8 +406,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
                     window_buffers_initialized = true;
                 }
 
-                for (size_t i = 0; i < essential_count; ++i) {
-                    auto& cursor = cursors_[i];
+                for (auto& cursor : std::span(cursor_data, essential_count)) {
                     if constexpr (ScorerType == IndexScorerType::BM25) {
                         AccumulateBM25Bulk<FilterMode>(cursor.index_cursor, cursor.qval_p1, bm25_context_, window_min,
                                                        window_max, window_scores.data(), window_matches.data());
