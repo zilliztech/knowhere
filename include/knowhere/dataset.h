@@ -22,6 +22,7 @@
 #include <new>
 #include <shared_mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -78,6 +79,17 @@ class IdMapData {
 };
 
 class DataSet : public std::enable_shared_from_this<const DataSet> {
+    struct TypedTensor {
+        const void* data;
+        void (*delete_array)(const void*, int64_t) noexcept;
+        int64_t chunk_count = 0;
+
+        void
+        Destroy() const noexcept {
+            delete_array(data, chunk_count);
+        }
+    };
+
  public:
     struct FreeTensor {
         void
@@ -99,7 +111,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
 #endif
 
     using Var = std::variant<const float*, const size_t*, const int64_t*, const void*, int64_t, std::string, std::any,
-                             TensorPtr>;
+                             TensorPtr, TypedTensor>;
     DataSet() = default;
     void
     SetClusterData(ClusterData clusters) {
@@ -239,7 +251,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
             }
             {
                 auto ptr = std::get_if<3>(&x.second);
-                if (ptr != nullptr) {
+                if (ptr != nullptr && *ptr != nullptr) {
                     if (is_sparse) {
                         delete[](sparse::SparseRow<float>*)(*ptr);
                     } else if (is_chunk) {
@@ -251,6 +263,9 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
                         delete[](char*)(*ptr);
                     }
                 }
+            }
+            if (auto typed = std::get_if<TypedTensor>(&x.second)) {
+                typed->Destroy();
             }
             {
                 auto any_ptr = std::get_if<6>(&x.second);
@@ -330,7 +345,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     SetTensor(const void* tensor) {
         std::unique_lock lock(mutex_);
-        this->data_[meta::TENSOR] = Var(std::in_place_index<3>, tensor);
+        SetTensorLocked({tensor, nullptr}, true);
     }
 
 #ifndef SWIG
@@ -339,7 +354,11 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     SetTensor(TensorPtr tensor) {
         std::unique_lock lock(mutex_);
-        data_[meta::TENSOR] = std::move(tensor);
+        auto& slot = data_[meta::TENSOR];
+        if (auto old = std::get_if<TypedTensor>(&slot); is_owner && old && old->data != tensor.get()) {
+            old->Destroy();
+        }
+        slot = std::move(tensor);
     }
 
     TensorPtr
@@ -359,7 +378,30 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     SetTensor(std::unique_ptr<T[]>&& tensor) {
         std::unique_lock lock(mutex_);
-        this->data_[meta::TENSOR] = Var(std::in_place_index<3>, tensor.release());
+        if constexpr (std::is_pointer_v<T>) {
+            // Only an explicitly configured chunk table owns its child arrays.
+            // Snapshot the count before metadata can change for a replacement.
+            if (is_chunk && tensor) {
+                SetTensorLocked({tensor.get(),
+                                 [](const void* data, int64_t count) noexcept {
+                                     auto* table = static_cast<const T*>(data);
+                                     for (int64_t i = 0; i < count; ++i) {
+                                         delete[] table[i];
+                                     }
+                                     delete[] table;
+                                 },
+                                 num_chunk},
+                                false);
+            } else {
+                // Legacy callers can provide the table before setting chunk metadata.
+                SetTensorLocked({tensor.get(), nullptr}, false);
+            }
+        } else {
+            SetTensorLocked(
+                {tensor.get(), [](const void* data, int64_t) noexcept { delete[] static_cast<const T*>(data); }},
+                false);
+        }
+        tensor.release();  // The map operation succeeded and the DataSet now holds the array.
     }
 
     void
@@ -480,7 +522,12 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
             if (auto* owned = std::get_if<TensorPtr>(&it->second)) {
                 return owned->get();
             }
-            return std::get<3>(it->second);
+            if (auto raw = std::get_if<const void*>(&it->second)) {
+                return *raw;
+            }
+            if (auto typed = std::get_if<TypedTensor>(&it->second)) {
+                return typed->data;
+            }
         }
         return nullptr;
     }
@@ -529,6 +576,9 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         return "";
     }
 
+    // SetIsOwner(false) keeps a borrowed view of the live array. Before freeing
+    // it externally, call SetTensor(nullptr) to discard the pointer and its
+    // deleter. A raw reset to the same address denotes the same live array.
     void
     SetIsOwner(bool is_owner) {
         std::unique_lock lock(mutex_);
@@ -587,7 +637,20 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     Set(const std::string& k, T&& v) {
         std::unique_lock lock(mutex_);
-        data_[k] = Var(std::in_place_type<std::any>, std::forward<T>(v));
+        Var replacement(std::in_place_type<std::any>, std::forward<T>(v));
+        const void* owned_any_ptr = nullptr;
+        if (const auto* any_val = std::get_if<std::any>(&replacement)) {
+            if (const auto* p = std::any_cast<size_t*>(any_val)) {
+                owned_any_ptr = *p;
+            } else if (const auto* cp = std::any_cast<const size_t*>(any_val)) {
+                owned_any_ptr = *cp;
+            }
+        }
+        auto& slot = data_[k];
+        if (auto typed = std::get_if<TypedTensor>(&slot); is_owner && typed && owned_any_ptr != typed->data) {
+            typed->Destroy();
+        }
+        slot = std::move(replacement);
     }
 
     template <typename T>
@@ -602,6 +665,30 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     }
 
  private:
+    void
+    SetTensorLocked(TypedTensor next, bool from_raw) {
+        auto& slot = data_[meta::TENSOR];
+#ifndef SWIG
+        if (auto* owned_ptr = std::get_if<TensorPtr>(&slot); from_raw && owned_ptr && owned_ptr->get() == next.data) {
+            return;  // Keep TensorPtr ownership when resetting the same address via raw pointer.
+        }
+#endif
+        if (auto old = std::get_if<TypedTensor>(&slot)) {
+            if (from_raw && old->data == next.data) {
+                // Disowning an array changes who frees it, not the element type of a live array.
+                return;
+            }
+            if (is_owner && old->data != next.data) {
+                old->Destroy();
+            }
+        }
+        if (next.delete_array) {
+            slot.emplace<TypedTensor>(next);
+        } else {
+            slot.emplace<const void*>(next.data);
+        }
+    }
+
     mutable std::shared_mutex mutex_;
     std::map<std::string, Var> data_;
     bool is_owner = true;

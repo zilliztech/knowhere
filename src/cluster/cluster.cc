@@ -68,20 +68,6 @@ Cluster<T>::Assign(const DataSet& dataset, const Json& json) noexcept {
 }
 
 template <typename T>
-inline expected<DataSetPtr>
-Cluster<T>::AssignWithDistance(const DataSet& dataset, const Json& json) noexcept {
-    return GuardedCall([&]() -> expected<DataSetPtr> {
-        auto cfg = this->node->CreateConfig();
-        std::string msg;
-        auto status = LoadConfig(cfg.get(), json, knowhere::CLUSTER, "AssignWithDistance", &msg);
-        if (status != Status::success) {
-            return expected<DataSetPtr>::Err(status, msg);
-        }
-        return this->node->AssignWithDistance(dataset, *cfg);
-    });
-}
-
-template <typename T>
 inline expected<CompactionResult>
 Cluster<T>::BuildCompactionPlan(const std::vector<uint64_t>& centroid_counts, const Json& json) noexcept {
     return GuardedCall([&]() -> expected<CompactionResult> {
@@ -99,12 +85,6 @@ template <typename T>
 inline expected<DataSetPtr>
 Cluster<T>::GetCentroids() const noexcept {
     return GuardedCall([&]() { return this->node->GetCentroids(); });
-}
-
-template <typename T>
-inline Status
-Cluster<T>::SetCentroids(const DataSet& centroids) noexcept {
-    return GuardedCall([&]() { return this->node->SetCentroids(centroids); });
 }
 
 template <typename T>
