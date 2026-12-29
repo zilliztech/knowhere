@@ -12,6 +12,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -84,23 +85,28 @@ varint_decode(const uint8_t* in, uint32_t* out, size_t n) {
 //     (omitted when nr_singletons == 0 or nr_offsets == 0).
 //   - Inline singleton stream: nr_singletons bit-packed entries of (doc_bits + singleton_val_bits) bits.
 //   - Non-singleton offset stream: nr_offsets monotonic byte offsets in [0, ef_universe) encoded with
-//     Elias-Fano (pointers1 every 2^ef_log_sampling1 ones, higher_bits unary array, lower_bits packed array).
+//     Elias-Fano (pointers1 every 2^ef_log_sampling1 ones, optional sparse-block overflow table,
+//     higher_bits unary array, lower_bits packed array).
 //     Unlike PISA's general compact_elias_fano, pointers0 is omitted because endpoints only need random access.
-inline constexpr uint8_t kEfLogSampling1 = 6;       // Sample every 64 ones -> <= ~2 words popcount scan.
-inline constexpr uint8_t kMaxPackedFieldBits = 57;  // Guarantees (bit_pos & 7) + bits <= 64 for single u64 load.
+//     Following Vigna's darray scheme, any 64-one block whose higher_bits span exceeds kEfSparseBlockSpanBits
+//     (caused by skewed long posting lists) stores all exact 1-bit positions in ef_overflow_positions,
+//     guaranteeing strict worst-case O(1) lookup (<= 33 words for dense blocks, 1 direct read for sparse blocks).
+inline constexpr uint8_t kEfLogSampling1 = 6;             // Sample every 64 ones.
+inline constexpr uint64_t kEfSparseBlockSpanBits = 2048;  // Dense block scan <= 33 u64 words; wider blocks overflow.
+inline constexpr uint8_t kMaxPackedFieldBits = 57;        // Guarantees (bit_pos & 7) + bits <= 64 for single u64 load.
 inline constexpr uint8_t kMaxEfLowerBits = 56;
 inline constexpr size_t kBitReadGuardBytes = sizeof(uint64_t);
 inline constexpr size_t kRankBlockBits = 512;  // 8 x uint64_t = 1 cache line per uint32_t rank checkpoint.
 
 struct SplitEfDimOffsetsHeader {
-    uint32_t nr_singletons{0};      // Inline singletons in [0, nr_dims]
-    uint32_t nr_offsets{0};         // Non-singleton offsets = nr_dims - nr_singletons
-    uint64_t ef_universe{0};        // Strict upper bound on offsets (>= max_offset + 1 when nr_offsets > 0)
-    uint8_t doc_bits{0};            // Bit width of doc_id in [1, 32] (when nr_singletons > 0)
-    uint8_t singleton_val_bits{0};  // Bit width of inline singleton value payload in [0, 31]
-    uint8_t ef_lower_bits{0};       // Elias-Fano lower bit width in [0, 56]
-    uint8_t ef_log_sampling1{0};    // Elias-Fano pointers1 log2 sampling stride (when nr_offsets > 0)
-    uint8_t reserved[4]{};
+    uint32_t nr_singletons{0};       // Inline singletons in [0, nr_dims]
+    uint32_t nr_offsets{0};          // Non-singleton offsets = nr_dims - nr_singletons
+    uint64_t ef_universe{0};         // Strict upper bound on offsets (>= max_offset + 1 when nr_offsets > 0)
+    uint8_t doc_bits{0};             // Bit width of doc_id in [1, 32] (when nr_singletons > 0)
+    uint8_t singleton_val_bits{0};   // Bit width of inline singleton value payload in [0, 31]
+    uint8_t ef_lower_bits{0};        // Elias-Fano lower bit width in [0, 56]
+    uint8_t ef_log_sampling1{0};     // Elias-Fano pointers1 log2 sampling stride (when nr_offsets > 0)
+    uint32_t ef_overflow_blocks{0};  // Sparse EF blocks whose exact 1-bit positions are stored in ef_overflow_positions
 };
 static_assert(sizeof(SplitEfDimOffsetsHeader) == 24);
 static_assert(std::endian::native == std::endian::little, "SplitEfDimOffsets requires little-endian byte order");
@@ -109,6 +115,7 @@ struct SplitEfDimOffsetsLayout {
     bool has_split{false};
     uint8_t singleton_entry_bits{0};
     uint8_t ef_pointer_bits{0};
+    uint8_t ef_pointer_entry_bits{0};  // ef_pointer_bits + 1 MSB overflow flag bit
     uint32_t num_pointers1{0};
     uint64_t higher_bits_length{0};
 
@@ -117,6 +124,7 @@ struct SplitEfDimOffsetsLayout {
     size_t bitmap_offset{0};
     size_t singletons_offset{0};
     size_t ef_pointers1_offset{0};
+    size_t ef_overflow_offset{0};
     size_t ef_higher_offset{0};
     size_t ef_lower_offset{0};
     size_t payload_bytes{0};
@@ -156,10 +164,16 @@ struct SplitEfDimOffsetsLayout {
             layout.ef_pointer_bits = (layout.higher_bits_length <= 1)
                                          ? 1
                                          : static_cast<uint8_t>(std::bit_width(layout.higher_bits_length - 1ULL));
-            if (layout.ef_pointer_bits > kMaxPackedFieldBits) {
+            layout.ef_pointer_entry_bits = static_cast<uint8_t>(layout.ef_pointer_bits + 1U);
+            if (layout.ef_pointer_entry_bits > kMaxPackedFieldBits) {
                 return std::nullopt;
             }
-            layout.num_pointers1 = (hdr.nr_offsets - 1U) >> hdr.ef_log_sampling1;
+            layout.num_pointers1 = ((hdr.nr_offsets - 1U) >> hdr.ef_log_sampling1) + 1U;
+            if (hdr.ef_overflow_blocks > layout.num_pointers1) {
+                return std::nullopt;
+            }
+        } else if (hdr.ef_overflow_blocks != 0) {
+            return std::nullopt;
         }
 
         uint64_t cur = 0;
@@ -182,7 +196,14 @@ struct SplitEfDimOffsetsLayout {
         layout.ef_pointers1_offset = static_cast<size_t>(cur);
         if (hdr.nr_offsets > 0) {
             const uint64_t total_bits =
-                static_cast<uint64_t>(layout.num_pointers1) * static_cast<uint64_t>(layout.ef_pointer_bits);
+                static_cast<uint64_t>(layout.num_pointers1) * static_cast<uint64_t>(layout.ef_pointer_entry_bits);
+            cur += (total_bits + 7ULL) >> 3;
+        }
+        layout.ef_overflow_offset = static_cast<size_t>(cur);
+        if (hdr.nr_offsets > 0 && hdr.ef_overflow_blocks > 0) {
+            const uint64_t slots =
+                static_cast<uint64_t>(hdr.ef_overflow_blocks) * (uint64_t{1} << hdr.ef_log_sampling1);
+            const uint64_t total_bits = slots * static_cast<uint64_t>(layout.ef_pointer_bits);
             cur += (total_bits + 7ULL) >> 3;
         }
         layout.ef_higher_offset = static_cast<size_t>(cur);
@@ -205,7 +226,7 @@ struct SplitEfDimOffsetsLayout {
 
 [[nodiscard]] inline SplitEfDimOffsetsHeader
 make_split_ef_dim_offsets_header(uint32_t nr_singletons, uint32_t nr_offsets, uint64_t ef_universe, uint8_t doc_bits,
-                                 uint8_t singleton_val_bits) noexcept {
+                                 uint8_t singleton_val_bits, uint32_t ef_overflow_blocks = 0) noexcept {
     SplitEfDimOffsetsHeader hdr{};
     hdr.nr_singletons = nr_singletons;
     hdr.nr_offsets = nr_offsets;
@@ -224,9 +245,49 @@ make_split_ef_dim_offsets_header(uint32_t nr_singletons, uint32_t nr_offsets, ui
             hdr.ef_lower_bits = 0;
         }
         hdr.ef_log_sampling1 = kEfLogSampling1;
+        hdr.ef_overflow_blocks = ef_overflow_blocks;
     }
     return hdr;
 }
+
+class EfOverflowBlockCounter {
+ public:
+    EfOverflowBlockCounter(uint8_t ef_lower_bits, uint8_t ef_log_sampling1) noexcept
+        : ef_lower_bits_(ef_lower_bits), ef_sampling1_mask_((1U << ef_log_sampling1) - 1U) {
+    }
+
+    inline void
+    observe_offset(uint64_t byte_offset) noexcept {
+        const uint64_t pos = (byte_offset >> ef_lower_bits_) + static_cast<uint64_t>(off_idx_);
+        if ((off_idx_ & ef_sampling1_mask_) == 0) {
+            block_first_pos_ = pos;
+        }
+        block_last_pos_ = pos;
+        ++off_idx_;
+        if ((off_idx_ & ef_sampling1_mask_) == 0) {
+            if (block_last_pos_ - block_first_pos_ > kEfSparseBlockSpanBits) {
+                ++overflow_blocks_;
+            }
+        }
+    }
+
+    [[nodiscard]] inline uint32_t
+    finish() const noexcept {
+        uint32_t res = overflow_blocks_;
+        if ((off_idx_ & ef_sampling1_mask_) != 0 && block_last_pos_ - block_first_pos_ > kEfSparseBlockSpanBits) {
+            ++res;
+        }
+        return res;
+    }
+
+ private:
+    uint8_t ef_lower_bits_{0};
+    uint32_t ef_sampling1_mask_{0};
+    uint32_t off_idx_{0};
+    uint32_t overflow_blocks_{0};
+    uint64_t block_first_pos_{0};
+    uint64_t block_last_pos_{0};
+};
 
 template <IndexScorerType MetricType, typename QType>
 [[nodiscard]] inline uint8_t
@@ -363,6 +424,8 @@ select_kth_one_from(const uint8_t* higher_bits, uint64_t start_bit, uint32_t k) 
 
 class SplitEfDimOffsetsWriter {
  public:
+    static constexpr size_t kEfMaxSampling1BlockSize = size_t{1} << kEfLogSampling1;
+
     SplitEfDimOffsetsWriter(uint8_t* section_dst, const SplitEfDimOffsetsHeader& hdr,
                             const SplitEfDimOffsetsLayout& layout) noexcept
         : hdr_(hdr),
@@ -372,10 +435,13 @@ class SplitEfDimOffsetsWriter {
           bitmap_dst_(payload_dst_ + layout.bitmap_offset),
           singletons_dst_(payload_dst_ + layout.singletons_offset),
           ef_pointers1_dst_(payload_dst_ + layout.ef_pointers1_offset),
+          ef_overflow_dst_(payload_dst_ + layout.ef_overflow_offset),
           ef_higher_dst_(payload_dst_ + layout.ef_higher_offset),
           ef_lower_dst_(payload_dst_ + layout.ef_lower_offset),
           ef_lower_mask_(hdr.ef_lower_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.ef_lower_bits) - 1ULL)),
+          ef_overflow_flag_(layout.ef_pointer_bits == 0 ? 0ULL : (uint64_t{1} << layout.ef_pointer_bits)),
           ef_sampling1_mask_(hdr.ef_log_sampling1 == 0 ? 0U : ((1U << hdr.ef_log_sampling1) - 1U)) {
+        assert(hdr_.nr_offsets == 0 || hdr_.ef_log_sampling1 <= kEfLogSampling1);
         std::memcpy(section_dst, &hdr_, sizeof(hdr_));
         std::memset(payload_dst_, 0, layout_.payload_bytes);
     }
@@ -410,28 +476,53 @@ class SplitEfDimOffsetsWriter {
         const uint64_t pos = (byte_offset >> hdr_.ef_lower_bits) + static_cast<uint64_t>(off_idx_);
         assert(pos < layout_.higher_bits_length);
         ef_higher_dst_[pos >> 3] |= static_cast<uint8_t>(1U << (pos & 7ULL));
-        if (off_idx_ > 0 && (off_idx_ & ef_sampling1_mask_) == 0) {
-            const uint32_t sample_idx = (off_idx_ >> hdr_.ef_log_sampling1) - 1U;
-            assert(sample_idx < layout_.num_pointers1);
-            write_packed_bits(ef_pointers1_dst_,
-                              static_cast<uint64_t>(sample_idx) * static_cast<uint64_t>(layout_.ef_pointer_bits),
-                              layout_.ef_pointer_bits, pos);
-        }
+        const uint32_t pos_in_block = off_idx_ & ef_sampling1_mask_;
+        ef_block_positions_[pos_in_block] = pos;
         if (hdr_.ef_lower_bits > 0) {
             write_packed_bits(ef_lower_dst_,
                               static_cast<uint64_t>(off_idx_) * static_cast<uint64_t>(hdr_.ef_lower_bits),
                               hdr_.ef_lower_bits, byte_offset & ef_lower_mask_);
         }
+        const uint32_t block_idx = off_idx_ >> hdr_.ef_log_sampling1;
         ++off_idx_;
+        if ((off_idx_ & ef_sampling1_mask_) == 0 || off_idx_ == hdr_.nr_offsets) {
+            flush_ef_block(block_idx, pos_in_block + 1U);
+        }
     }
 
     inline void
     finish() const noexcept {
         assert(sing_idx_ == hdr_.nr_singletons);
         assert(off_idx_ == hdr_.nr_offsets);
+        assert(overflow_idx_ == hdr_.ef_overflow_blocks);
     }
 
  private:
+    inline void
+    flush_ef_block(uint32_t block_idx, uint32_t count) noexcept {
+        assert(block_idx < layout_.num_pointers1);
+        assert(count >= 1U && count <= (1U << hdr_.ef_log_sampling1));
+        const uint64_t first_pos = ef_block_positions_[0];
+        const uint64_t last_pos = ef_block_positions_[count - 1U];
+        const uint64_t ptr_bit_pos =
+            static_cast<uint64_t>(block_idx) * static_cast<uint64_t>(layout_.ef_pointer_entry_bits);
+        if (last_pos - first_pos > kEfSparseBlockSpanBits) {
+            assert(overflow_idx_ < hdr_.ef_overflow_blocks);
+            write_packed_bits(ef_pointers1_dst_, ptr_bit_pos, layout_.ef_pointer_entry_bits,
+                              ef_overflow_flag_ | static_cast<uint64_t>(overflow_idx_));
+            const uint64_t base_slot = static_cast<uint64_t>(overflow_idx_) << hdr_.ef_log_sampling1;
+            for (uint32_t j = 0; j < count; ++j) {
+                write_packed_bits(
+                    ef_overflow_dst_,
+                    (base_slot + static_cast<uint64_t>(j)) * static_cast<uint64_t>(layout_.ef_pointer_bits),
+                    layout_.ef_pointer_bits, ef_block_positions_[j]);
+            }
+            ++overflow_idx_;
+        } else {
+            write_packed_bits(ef_pointers1_dst_, ptr_bit_pos, layout_.ef_pointer_entry_bits, first_pos);
+        }
+    }
+
     SplitEfDimOffsetsHeader hdr_;
     SplitEfDimOffsetsLayout layout_;
     uint8_t* payload_dst_{nullptr};
@@ -439,13 +530,17 @@ class SplitEfDimOffsetsWriter {
     uint8_t* bitmap_dst_{nullptr};
     uint8_t* singletons_dst_{nullptr};
     uint8_t* ef_pointers1_dst_{nullptr};
+    uint8_t* ef_overflow_dst_{nullptr};
     uint8_t* ef_higher_dst_{nullptr};
     uint8_t* ef_lower_dst_{nullptr};
     uint64_t ef_lower_mask_{0};
+    uint64_t ef_overflow_flag_{0};
     uint32_t ef_sampling1_mask_{0};
     uint32_t sing_idx_{0};
     uint32_t off_idx_{0};
+    uint32_t overflow_idx_{0};
     uint64_t last_offset_{0};
+    std::array<uint64_t, kEfMaxSampling1BlockSize> ef_block_positions_{};
 };
 
 class SplitEfDimOffsetsView {
@@ -465,12 +560,14 @@ class SplitEfDimOffsetsView {
           nr_dims_(nr_dims),
           nr_singletons_(hdr.nr_singletons),
           nr_offsets_(hdr.nr_offsets),
+          ef_overflow_blocks_(hdr.ef_overflow_blocks),
           section_bytes_(layout.section_bytes),
           doc_bits_(hdr.doc_bits),
           singleton_entry_bits_(layout.singleton_entry_bits),
           ef_lower_bits_(hdr.ef_lower_bits),
           ef_log_sampling1_(hdr.ef_log_sampling1),
           ef_pointer_bits_(layout.ef_pointer_bits),
+          ef_pointer_entry_bits_(layout.ef_pointer_entry_bits),
           ef_sampling1_mask_(hdr.ef_log_sampling1 == 0 ? 0U : ((1U << hdr.ef_log_sampling1) - 1U)),
           doc_mask_(hdr.doc_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.doc_bits) - 1ULL)),
           singleton_val_mask_(hdr.singleton_val_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.singleton_val_bits) - 1ULL)),
@@ -478,10 +575,14 @@ class SplitEfDimOffsetsView {
               layout.singleton_entry_bits == 0 ? 0ULL : ((uint64_t{1} << layout.singleton_entry_bits) - 1ULL)),
           ef_lower_mask_(hdr.ef_lower_bits == 0 ? 0ULL : ((uint64_t{1} << hdr.ef_lower_bits) - 1ULL)),
           ef_pointer_mask_(layout.ef_pointer_bits == 0 ? 0ULL : ((uint64_t{1} << layout.ef_pointer_bits) - 1ULL)),
+          ef_pointer_entry_mask_(
+              layout.ef_pointer_entry_bits == 0 ? 0ULL : ((uint64_t{1} << layout.ef_pointer_entry_bits) - 1ULL)),
+          ef_overflow_flag_(layout.ef_pointer_bits == 0 ? 0ULL : (uint64_t{1} << layout.ef_pointer_bits)),
           rank_samples_(payload_data + layout.rank_samples_offset),
           bitmap_(payload_data + layout.bitmap_offset),
           singletons_(payload_data + layout.singletons_offset),
           ef_pointers1_(payload_data + layout.ef_pointers1_offset),
+          ef_overflow_positions_(payload_data + layout.ef_overflow_offset),
           ef_higher_bits_(payload_data + layout.ef_higher_offset),
           ef_lower_bits_ptr_(payload_data + layout.ef_lower_offset) {
     }
@@ -504,6 +605,11 @@ class SplitEfDimOffsetsView {
     [[nodiscard]] uint32_t
     nr_offsets() const noexcept {
         return nr_offsets_;
+    }
+
+    [[nodiscard]] uint32_t
+    ef_overflow_blocks() const noexcept {
+        return ef_overflow_blocks_;
     }
 
     [[nodiscard]] size_t
@@ -556,16 +662,20 @@ class SplitEfDimOffsetsView {
     [[nodiscard]] inline uint64_t
     ef_get(uint32_t idx) const noexcept {
         assert(idx < nr_offsets_);
-        const uint32_t sample_idx = idx >> ef_log_sampling1_;
+        const uint32_t block_idx = idx >> ef_log_sampling1_;
         const uint32_t rem_ones = idx & ef_sampling1_mask_;
+        const uint64_t entry = read_packed_bits(
+            ef_pointers1_, static_cast<uint64_t>(block_idx) * static_cast<uint64_t>(ef_pointer_entry_bits_),
+            ef_pointer_entry_mask_);
         uint64_t pos = 0;
-        if (sample_idx > 0) {
-            const uint64_t start_bit = read_packed_bits(
-                ef_pointers1_, static_cast<uint64_t>(sample_idx - 1U) * static_cast<uint64_t>(ef_pointer_bits_),
-                ef_pointer_mask_);
-            pos = (rem_ones == 0) ? start_bit : select_kth_one_from(ef_higher_bits_, start_bit, rem_ones);
+        if ((entry & ef_overflow_flag_) != 0) [[unlikely]] {
+            const uint64_t overflow_idx = entry & ef_pointer_mask_;
+            assert(overflow_idx < ef_overflow_blocks_);
+            const uint64_t slot = (overflow_idx << ef_log_sampling1_) | static_cast<uint64_t>(rem_ones);
+            pos = read_packed_bits(ef_overflow_positions_, slot * static_cast<uint64_t>(ef_pointer_bits_),
+                                   ef_pointer_mask_);
         } else {
-            pos = select_kth_one_from(ef_higher_bits_, 0, rem_ones);
+            pos = (rem_ones == 0) ? entry : select_kth_one_from(ef_higher_bits_, entry, rem_ones);
         }
         const uint64_t high = pos - static_cast<uint64_t>(idx);
         if (ef_lower_bits_ == 0) {
@@ -580,22 +690,27 @@ class SplitEfDimOffsetsView {
     size_t nr_dims_{0};
     uint32_t nr_singletons_{0};
     uint32_t nr_offsets_{0};
+    uint32_t ef_overflow_blocks_{0};
     size_t section_bytes_{0};
     uint8_t doc_bits_{0};
     uint8_t singleton_entry_bits_{0};
     uint8_t ef_lower_bits_{0};
     uint8_t ef_log_sampling1_{0};
     uint8_t ef_pointer_bits_{0};
+    uint8_t ef_pointer_entry_bits_{0};
     uint32_t ef_sampling1_mask_{0};
     uint64_t doc_mask_{0};
     uint64_t singleton_val_mask_{0};
     uint64_t singleton_entry_mask_{0};
     uint64_t ef_lower_mask_{0};
     uint64_t ef_pointer_mask_{0};
+    uint64_t ef_pointer_entry_mask_{0};
+    uint64_t ef_overflow_flag_{0};
     const uint8_t* rank_samples_{nullptr};
     const uint8_t* bitmap_{nullptr};
     const uint8_t* singletons_{nullptr};
     const uint8_t* ef_pointers1_{nullptr};
+    const uint8_t* ef_overflow_positions_{nullptr};
     const uint8_t* ef_higher_bits_{nullptr};
     const uint8_t* ef_lower_bits_ptr_{nullptr};
 };

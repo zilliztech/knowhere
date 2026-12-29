@@ -514,7 +514,66 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, SplitEfDimOffsets, 
             }
         }
 
-        // Case 4: Empty and invalid header rejection.
+        // Case 4: Heavily skewed posting offsets triggering sparse-block overflow in block 0, middle, and final
+        // partial block (plus mixed with inline singletons).
+        {
+            constexpr uint32_t kOff = 10003;  // 156 full 64-offset blocks + 1 partial 19-offset block (157 total).
+            constexpr uint32_t kDims = kOff * 2U;
+            std::vector<uint64_t> offsets(kOff, 0);
+            uint64_t cur = 0;
+            for (uint32_t i = 0; i < kOff; ++i) {
+                offsets[i] = cur;
+                // Inject giant posting lists in block 0 (i=0), middle block 70 (i=4485 and i=4520), and final
+                // partial block 156 (i=9990); keep all remaining blocks dense.
+                if (i == 0 || i == 4485 || i == 4520 || i == 9990) {
+                    cur += 10000000ULL;
+                } else {
+                    cur += 12ULL;
+                }
+            }
+            const uint64_t universe = cur;
+            auto hdr = sparse::make_split_ef_dim_offsets_header(kOff, kOff, universe, 20, 0);
+            sparse::EfOverflowBlockCounter counter(hdr.ef_lower_bits, hdr.ef_log_sampling1);
+            for (uint64_t off : offsets) {
+                counter.observe_offset(off);
+            }
+            hdr.ef_overflow_blocks = counter.finish();
+            // Blocks 0, 70, and 156 exceed kEfSparseBlockSpanBits (3 sparse blocks out of 157).
+            REQUIRE(hdr.ef_overflow_blocks == 3U);
+            const auto layout = sparse::SplitEfDimOffsetsLayout::Compute(hdr, kDims);
+            REQUIRE(layout.has_value());
+            REQUIRE(layout->num_pointers1 == 157U);
+
+            std::vector<uint8_t> buf(layout->section_bytes, 0);
+            {
+                sparse::SplitEfDimOffsetsWriter writer(buf.data(), hdr, *layout);
+                for (uint32_t d = 0; d < kDims; ++d) {
+                    if ((d & 1U) == 0U) {
+                        writer.append_singleton(d, d * 3U, 0);
+                    } else {
+                        writer.append_offset(d, offsets[d >> 1]);
+                    }
+                }
+                writer.finish();
+            }
+            const sparse::SplitEfDimOffsetsView view(buf.data() + sizeof(sparse::SplitEfDimOffsetsHeader), kDims, hdr,
+                                                     *layout);
+            REQUIRE(view.valid());
+            REQUIRE(view.ef_overflow_blocks() == 3U);
+            for (uint32_t d = 0; d < kDims; ++d) {
+                const auto res = view.lookup(d);
+                if ((d & 1U) == 0U) {
+                    REQUIRE(res.is_singleton);
+                    REQUIRE(res.doc_id == d * 3U);
+                    REQUIRE(res.val_payload == 0U);
+                } else {
+                    REQUIRE_FALSE(res.is_singleton);
+                    REQUIRE(res.byte_offset == offsets[d >> 1]);
+                }
+            }
+        }
+
+        // Case 5: Empty and invalid header rejection.
         {
             const auto empty_hdr = sparse::make_split_ef_dim_offsets_header(0, 0, 0, 0, 0);
             const auto empty_layout = sparse::SplitEfDimOffsetsLayout::Compute(empty_hdr, 0);
@@ -525,6 +584,14 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, SplitEfDimOffsets, 
             bad_hdr.doc_bits = 32;
             bad_hdr.singleton_val_bits = 31;  // 32 + 31 = 63 > 57
             REQUIRE_FALSE(sparse::SplitEfDimOffsetsLayout::Compute(bad_hdr, 1).has_value());
+
+            sparse::SplitEfDimOffsetsHeader bad_overflow_empty = empty_hdr;
+            bad_overflow_empty.ef_overflow_blocks = 1;  // non-zero overflow with nr_offsets == 0
+            REQUIRE_FALSE(sparse::SplitEfDimOffsetsLayout::Compute(bad_overflow_empty, 0).has_value());
+
+            auto bad_overflow_count = sparse::make_split_ef_dim_offsets_header(0, 100, 10000, 0, 0);
+            bad_overflow_count.ef_overflow_blocks = 3;  // num_pointers1 == 2 for 100 offsets
+            REQUIRE_FALSE(sparse::SplitEfDimOffsetsLayout::Compute(bad_overflow_count, 100).has_value());
         }
     }
 

@@ -1506,6 +1506,19 @@ BlockInvertedIndex<DType, QType, MetricType>::build_compact_block_index(std::spa
     }
     assert(best_hdr.nr_offsets == 0 || byte_offsets.back() == best_hdr.ef_universe);
 
+    if (best_hdr.nr_offsets > 0) {
+        EfOverflowBlockCounter overflow_counter(best_hdr.ef_lower_bits, best_hdr.ef_log_sampling1);
+        for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
+            if (byte_offsets[i + 1] > byte_offsets[i]) {
+                overflow_counter.observe_offset(static_cast<uint64_t>(byte_offsets[i]));
+            }
+        }
+        best_hdr.ef_overflow_blocks = overflow_counter.finish();
+        const auto updated_layout = SplitEfDimOffsetsLayout::Compute(best_hdr, this->nr_inner_dims_);
+        assert(updated_layout.has_value());
+        best_layout = *updated_layout;
+    }
+
     // Trailing guard for StreamVByte/SIMD tail loads.
     constexpr size_t padding_size = 16;
     const size_t offsets_byte_size = best_layout.section_bytes;
@@ -2008,7 +2021,8 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
                                 << ", nr_offsets=" << hdr.nr_offsets << ", ef_universe=" << hdr.ef_universe
                                 << ", doc_bits=" << static_cast<uint32_t>(hdr.doc_bits)
                                 << ", singleton_val_bits=" << static_cast<uint32_t>(hdr.singleton_val_bits)
-                                << ", ef_lower_bits=" << static_cast<uint32_t>(hdr.ef_lower_bits);
+                                << ", ef_lower_bits=" << static_cast<uint32_t>(hdr.ef_lower_bits)
+                                << ", ef_overflow_blocks=" << hdr.ef_overflow_blocks;
                             return Status::invalid_serialized_index_type;
                         }
                         const size_t posting_blocks_data_size =
