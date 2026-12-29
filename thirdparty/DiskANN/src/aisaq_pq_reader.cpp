@@ -164,7 +164,7 @@ uint32_t AisaqPQReaderBuffersPoolMgr::put_buffers(uint32_t count,
 class AisaqPQReaderContext {
 public:
     virtual ~AisaqPQReaderContext();
-    virtual int init_context(const char *pq_file_path, uint32_t max_ios, uint32_t max_io_size_sectors) = 0;
+    virtual int init_context(uint32_t max_ios, uint32_t max_io_size_sectors) = 0;
     virtual void cleanup_context() = 0;
     virtual void set_io_ctx(io_context_t& io_ctx)=0;
 
@@ -178,7 +178,7 @@ private:
     virtual uint32_t get_size() = 0;
 protected:
     AisaqPQReaderContext();
-    int init_context_common(const char *pq_file_path, int oflags, uint32_t max_ios, uint32_t max_io_size_sectors);
+    int init_context_common(uint32_t max_ios, uint32_t max_io_size_sectors);
     void cleanup_context_common();
     friend class AisaqPQReader;
     friend class AisaqPQReader_aio;
@@ -190,7 +190,6 @@ protected:
         uint8_t *m_buff;
         std::list<page_cache_node>::iterator self;
     };
-    int m_fd;
     bool m_hibernated;
     uint32_t m_max_ios;
     uint32_t m_current_max_ios; /* <= m_max_ios */
@@ -207,7 +206,7 @@ protected:
 };
 
 AisaqPQReaderContext::AisaqPQReaderContext()
-	: m_fd(-1), m_pending_io_count(0)
+	: m_pending_io_count(0)
     , m_pending_io_completion_events(nullptr), m_pending_io_completion_events_count(0)
     , m_pq_read_page_cache_n_buffers(0), m_buffers_pool_mgr(nullptr)
 {
@@ -217,16 +216,8 @@ AisaqPQReaderContext::~AisaqPQReaderContext()
 {
 }
 
-int AisaqPQReaderContext::init_context_common(const char *pq_file_path, int oflags, uint32_t max_ios, uint32_t max_io_size_sectors)
+int AisaqPQReaderContext::init_context_common(uint32_t max_ios, uint32_t max_io_size_sectors)
 {
-    oflags|= O_RDONLY | O_LARGEFILE;
-    m_fd = open(pq_file_path, oflags);
-	if (m_fd <= 0) {
-        LOG_KNOWHERE_ERROR_ << "failed to open PQ compressed vectors file " << pq_file_path;
-        return -1;
-    }
-    posix_fadvise(m_fd, 0, 0, POSIX_FADV_DONTNEED);
-
     m_hibernated = true;
     m_max_ios = max_ios;
     m_current_max_ios = m_max_ios;
@@ -236,11 +227,6 @@ int AisaqPQReaderContext::init_context_common(const char *pq_file_path, int ofla
 
     m_pending_io_completion_events = new uint32_t[max_ios];
     if (m_pending_io_completion_events == nullptr) {
-        cleanup_context_common();
-        return -1;
-    }
-    m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
-    if (m_buffers_pool_mgr == nullptr) {
         cleanup_context_common();
         return -1;
     }
@@ -258,10 +244,6 @@ void AisaqPQReaderContext::cleanup_context_common()
     if (m_pending_io_completion_events != nullptr) {
         delete [] m_pending_io_completion_events;
         m_pending_io_completion_events = nullptr;
-    }
-    if (m_fd > 0) {
-        close(m_fd);
-        m_fd = -1;
     }
 }
 
@@ -328,7 +310,11 @@ void AisaqPQReaderContext::hibernate()
 {
     if (!m_hibernated) {
 		clear_page_cache();
-		m_buffers_pool_mgr->put_buffers(m_free_data_buffers.size(), m_max_io_size_sectors, m_free_data_buffers);
+		if (m_buffers_pool_mgr != nullptr) {
+			m_buffers_pool_mgr->put_buffers(m_free_data_buffers.size(), m_max_io_size_sectors, m_free_data_buffers);
+			m_buffers_pool_mgr->put_instance();
+			m_buffers_pool_mgr = nullptr;
+		}
 		m_allocated_buffers = 0;
 		m_hibernated = true;
     }
@@ -339,6 +325,12 @@ void AisaqPQReaderContext::hibernate()
 bool AisaqPQReaderContext::wakeup()
 {
     if (m_hibernated) {
+		if (m_buffers_pool_mgr == nullptr) {
+			m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
+			if (m_buffers_pool_mgr == nullptr) {
+				return false;
+			}
+		}
 		m_hibernated = false;
 		return reserve_release_read_buffers();
     }
@@ -353,7 +345,7 @@ public:
     virtual void set_io_ctx(io_context_t& io_ctx);
 protected:
     virtual ~AisaqPQReaderContext_aio();
-    virtual int init_context(const char *pq_file_path, uint32_t max_ios, uint32_t max_io_size_sectors);
+    virtual int init_context(uint32_t max_ios, uint32_t max_io_size_sectors);
     virtual void cleanup_context();
     virtual uint32_t get_size();
     friend class AisaqPQReader_aio;
@@ -390,10 +382,9 @@ void AisaqPQReaderContext_aio::set_io_ctx(io_context_t& io_ctx){
 	m_aio_ctx = io_ctx;
 }
 
-int AisaqPQReaderContext_aio::init_context(const char *pq_file_path, uint32_t max_ios, uint32_t max_io_size_sectors)
+int AisaqPQReaderContext_aio::init_context(uint32_t max_ios, uint32_t max_io_size_sectors)
 {
-	if (init_context_common(pq_file_path, O_RDONLY | O_LARGEFILE | O_NONBLOCK | O_DIRECT,
-                    max_ios, max_io_size_sectors) != 0) {
+	if (init_context_common(max_ios, max_io_size_sectors) != 0) {
         return -1;
     }
     m_io_data = new struct AisaqPQReaderContext_aio::io_data[max_ios];
@@ -440,8 +431,8 @@ protected:
     virtual const char *get_io_engine_name();
     virtual int init_reader(const char *pq_file_path, bool rearranged);
     virtual void cleanup_reader();
+    virtual void drain_context(AisaqPQReaderContext &ctx);
     virtual AisaqPQReaderContext *create_context(uint32_t max_ios);
-    virtual void destroy_context(AisaqPQReaderContext &ctx);
     virtual int read_pq_vectors_submit(AisaqPQReaderContext &ctx,
 						const uint32_t *ids, const uint32_t n_ids, uint32_t &io_count);
     virtual int read_pq_vectors_wait_completion(AisaqPQReaderContext &ctx, uint32_t *read_vec,
@@ -449,6 +440,7 @@ protected:
     virtual void read_pq_vectors_done(AisaqPQReaderContext &ctx);
 private:
     void drain_ios(AisaqPQReaderContext_aio &aio_ctx);
+    int m_fd = -1;
 };
 
 AisaqPQReader_aio::AisaqPQReader_aio()
@@ -471,12 +463,22 @@ int AisaqPQReader_aio::init_reader(const char *pq_file_path, bool rearranged)
     if (rc != 0) {
         return rc;
     }
-    /* add engine specific initializations */
+    m_fd = open(pq_file_path, O_RDONLY | O_LARGEFILE | O_NONBLOCK | O_DIRECT);
+    if (m_fd < 0) {
+        LOG_KNOWHERE_ERROR_ << "failed to open PQ compressed vectors file " << pq_file_path;
+        cleanup_reader_common();
+        return -1;
+    }
+    posix_fadvise(m_fd, 0, 0, POSIX_FADV_DONTNEED);
     return 0;
 }
 
 void AisaqPQReader_aio::cleanup_reader()
 {
+    if (m_fd >= 0) {
+        close(m_fd);
+        m_fd = -1;
+    }
     cleanup_reader_common();
 }
 
@@ -484,18 +486,12 @@ AisaqPQReaderContext *AisaqPQReader_aio::create_context(uint32_t max_ios)
 {
     AisaqPQReaderContext *ctx = new AisaqPQReaderContext_aio();
     if (ctx != nullptr) {
-        if (ctx->init_context(m_pq_file_path.c_str(), max_ios, m_max_io_size_sectors) != 0) {
+        if (ctx->init_context(max_ios, m_max_io_size_sectors) != 0) {
             delete ctx;
         	ctx = nullptr;
         }
     }
     return ctx;
-}
-
-void AisaqPQReader_aio::destroy_context(AisaqPQReaderContext &ctx)
-{
-    ctx.cleanup_context();
-    delete &ctx;
 }
 
 int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
@@ -584,7 +580,7 @@ int AisaqPQReader_aio::read_pq_vectors_submit(AisaqPQReaderContext &ctx,
                 return -1;
             }
             io_data->root_io = true;
-            io_prep_pread(&io_data->iocb, aio_ctx.m_fd, io_data->buff,
+            io_prep_pread(&io_data->iocb, m_fd, io_data->buff,
                           read_sector_count * SECTOR_SIZE, io_data->from_sector * SECTOR_SIZE);
             /* must be set after io_prep_pread */
             io_data->iocb.data = io_data;
@@ -715,6 +711,13 @@ void AisaqPQReader_aio::drain_ios(AisaqPQReaderContext_aio &aio_ctx)
     }
 }
 
+void AisaqPQReader_aio::drain_context(AisaqPQReaderContext &ctx)
+{
+    AisaqPQReaderContext_aio &aio_ctx = reinterpret_cast<AisaqPQReaderContext_aio &>(ctx);
+    drain_ios(aio_ctx);
+    aio_ctx.m_pending_io_completion_events_count = 0;
+}
+
 /**************************************/
 
 AisaqPQReader::AisaqPQReader()
@@ -820,6 +823,7 @@ int AisaqPQReader::init_reader_common(const char *pq_file_path, bool rearranged)
     /* init m_pq_file_path, m_rearranged */
     m_pq_file_path = pq_file_path;
     m_rearranged = rearranged;
+    m_buffers_pool_mgr = AisaqPQReaderBuffersPoolMgr::get_instance(true);
     return 0;
 }
 
@@ -846,6 +850,10 @@ AisaqPQReader *AisaqPQReader::create_reader(enum aisaq_pq_io_engine io_engine,
 
 void AisaqPQReader::cleanup_reader_common()
 {
+    if (m_buffers_pool_mgr != nullptr) {
+        m_buffers_pool_mgr->put_instance();
+        m_buffers_pool_mgr = nullptr;
+    }
 }
 
 /* public */
@@ -857,11 +865,7 @@ void AisaqPQReader::clear_page_cache(AisaqPQReaderContext &ctx)
 /* public */
 bool AisaqPQReader::set_page_cache_size(AisaqPQReaderContext &ctx, uint64_t page_cache_size_bytes)
 {
-    uint64_t page_cache_size_bytes_local = page_cache_size_bytes;
-    if (!m_rearranged) {
-        page_cache_size_bytes_local = 0;
-    }
-    return ctx.set_page_cache_size(page_cache_size_bytes);
+    return ctx.set_page_cache_size(m_rearranged ? page_cache_size_bytes : 0);
 }
 
 /* public */
@@ -954,8 +958,26 @@ void AisaqPQReader::get_buffers_pool_info(uint64_t &total_allocated /* in bytes 
     }
 }
 
+void AisaqPQReader::destroy_context(AisaqPQReaderContext &ctx)
+{
+    ctx.cleanup_context();
+    delete &ctx;
+}
+
+bool AisaqPQReader::compatible_context(const AisaqPQReaderContext &ctx, uint32_t max_ios) const
+{
+    return ctx.m_max_ios == max_ios && ctx.m_max_io_size_sectors == m_max_io_size_sectors;
+}
+
 void AisaqPQReader::set_io_ctx(AisaqPQReaderContext &ctx, IOContext io_ctx) {
-	ctx.set_io_ctx(io_ctx);
+    if (!io_ctx) {
+        drain_context(ctx);
+        ctx.set_io_ctx(io_ctx);
+        ctx.hibernate();
+        ctx.set_page_cache_size(0);
+        return;
+    }
+    ctx.set_io_ctx(io_ctx);
 }
 
 }

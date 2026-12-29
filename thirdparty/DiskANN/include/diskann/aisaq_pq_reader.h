@@ -10,6 +10,7 @@
 #include "aligned_file_reader.h"
 
 namespace diskann {
+    class AisaqPQReaderBuffersPoolMgr;
     class AisaqPQReaderContext;
     
     class AisaqPQReader {
@@ -20,7 +21,8 @@ namespace diskann {
         virtual AisaqPQReaderContext *create_context(uint32_t max_ios) = 0;
         uint32_t get_context_size(AisaqPQReaderContext &ctx);
         uint32_t get_context_max_ios(AisaqPQReaderContext &ctx);
-        virtual void destroy_context(AisaqPQReaderContext &ctx) = 0;
+        static void destroy_context(AisaqPQReaderContext &ctx);
+        bool compatible_context(const AisaqPQReaderContext &ctx, uint32_t max_ios) const;
         virtual int read_pq_vectors_submit(AisaqPQReaderContext &ctx, const uint32_t *ids, const uint32_t n_ids, uint32_t &io_count) = 0;
         virtual int read_pq_vectors_wait_completion(AisaqPQReaderContext &ctx, uint32_t *read_vec, uint8_t **pq_vectors, uint32_t nr_events,
                 uint32_t max_events, uint32_t &rcount) = 0;
@@ -34,6 +36,7 @@ namespace diskann {
         AisaqPQReader();
         virtual int init_reader(const char *pq_file_path, bool rearranged) = 0;
         virtual void cleanup_reader() = 0;
+        virtual void drain_context(AisaqPQReaderContext &ctx) = 0;
         int init_reader_common(const char *pq_file_path, bool rearranged);
         void cleanup_reader_common();
         /* helpers */
@@ -51,6 +54,7 @@ namespace diskann {
         uint32_t m_num_vectors;
         uint32_t m_pq_vector_size; /* in bytes */
         uint32_t m_max_io_size_sectors;
+        AisaqPQReaderBuffersPoolMgr *m_buffers_pool_mgr = nullptr;
     };
 }
 
