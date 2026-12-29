@@ -1450,15 +1450,22 @@ BlockInvertedIndex<DType, QType, MetricType>::build_compact_block_index(std::spa
         static_cast<uint32_t>(this->nr_inner_dims_) - multi_dim_count - total_nz_singletons;
 
     // Pick singleton_val_bits minimizing exact (SplitEfDimOffsets section bytes + posting payload bytes).
+    // Score each candidate with ef_overflow_blocks = 0 as a strict lower bound, then refine in ascending
+    // lower-bound order and stop once no remaining candidate can beat the best exact total size.
     const uint8_t max_singleton_val_bits =
         (doc_bits < kMaxPackedFieldBits) ? static_cast<uint8_t>(std::min<uint32_t>(31U, kMaxPackedFieldBits - doc_bits))
                                          : 0;
-    uint8_t best_val_bits = 0;
-    uint64_t best_total_bytes = std::numeric_limits<uint64_t>::max();
-    SplitEfDimOffsetsHeader best_hdr{};
-    SplitEfDimOffsetsLayout best_layout{};
+    struct SingletonBitCandidate {
+        uint8_t val_bits{0};
+        uint64_t payload_bytes{0};
+        uint64_t lower_bound_bytes{0};
+        SplitEfDimOffsetsHeader hdr{};
+        SplitEfDimOffsetsLayout layout{};
+    };
+    std::vector<SingletonBitCandidate> candidates;
+    candidates.reserve(static_cast<size_t>(max_singleton_val_bits) + 1);
 
-    auto evaluate_candidate = [&](uint8_t cand_val_bits) {
+    auto add_candidate = [&](uint8_t cand_val_bits) {
         uint32_t nr_sing = zero_val_singleton_count;
         uint64_t fallback_bytes = 0;
         for (size_t b = 1; b <= 64; ++b) {
@@ -1475,28 +1482,73 @@ BlockInvertedIndex<DType, QType, MetricType>::build_compact_block_index(std::spa
         if (!layout.has_value()) {
             return;
         }
-        const uint64_t total_bytes = static_cast<uint64_t>(layout->section_bytes) + payload_bytes;
-        if (total_bytes < best_total_bytes) {
-            best_total_bytes = total_bytes;
-            best_val_bits = cand_val_bits;
-            best_hdr = hdr;
-            best_layout = *layout;
+        candidates.push_back(
+            {cand_val_bits, payload_bytes, static_cast<uint64_t>(layout->section_bytes) + payload_bytes, hdr, *layout});
+    };
+
+    add_candidate(0);
+    for (uint8_t b = 1; b <= max_singleton_val_bits; ++b) {
+        if (nz_count_by_bits[b] > 0) {
+            add_candidate(b);
+        }
+    }
+    assert(!candidates.empty());
+
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const SingletonBitCandidate& a, const SingletonBitCandidate& b) {
+                         return a.lower_bound_bytes < b.lower_bound_bytes;
+                     });
+
+    auto apply_singleton_fallbacks = [&](uint8_t cand_val_bits) {
+        for (const auto& vec : worker_nz_singletons) {
+            for (const auto& s : vec) {
+                byte_offsets[s.dim_idx + 1] = (s.needed_val_bits > cand_val_bits) ? s.fallback_size : 0;
+            }
         }
     };
 
-    evaluate_candidate(0);
-    for (uint8_t b = 1; b <= max_singleton_val_bits; ++b) {
-        if (nz_count_by_bits[b] > 0) {
-            evaluate_candidate(b);
+    uint8_t best_val_bits = candidates[0].val_bits;
+    uint64_t best_total_bytes = std::numeric_limits<uint64_t>::max();
+    SplitEfDimOffsetsHeader best_hdr = candidates[0].hdr;
+    SplitEfDimOffsetsLayout best_layout = candidates[0].layout;
+    std::optional<uint8_t> applied_val_bits;
+
+    for (const auto& cand : candidates) {
+        if (cand.lower_bound_bytes >= best_total_bytes) {
+            break;
+        }
+        SplitEfDimOffsetsHeader exact_hdr = cand.hdr;
+        SplitEfDimOffsetsLayout exact_layout = cand.layout;
+        if (exact_hdr.nr_offsets > 0) {
+            apply_singleton_fallbacks(cand.val_bits);
+            applied_val_bits = cand.val_bits;
+            EfOverflowBlockCounter overflow_counter(exact_hdr.ef_lower_bits, exact_hdr.ef_log_sampling1);
+            uint64_t running_off = 0;
+            for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
+                const uint64_t sz = byte_offsets[i + 1];
+                if (sz > 0) {
+                    overflow_counter.observe_offset(running_off);
+                    running_off += sz;
+                }
+            }
+            exact_hdr.ef_overflow_blocks = overflow_counter.finish();
+            if (exact_hdr.ef_overflow_blocks > 0) {
+                const auto updated_layout = SplitEfDimOffsetsLayout::Compute(exact_hdr, this->nr_inner_dims_);
+                assert(updated_layout.has_value());
+                exact_layout = *updated_layout;
+            }
+        }
+        const uint64_t exact_total_bytes = static_cast<uint64_t>(exact_layout.section_bytes) + cand.payload_bytes;
+        if (exact_total_bytes < best_total_bytes) {
+            best_total_bytes = exact_total_bytes;
+            best_val_bits = cand.val_bits;
+            best_hdr = exact_hdr;
+            best_layout = exact_layout;
         }
     }
 
-    for (const auto& vec : worker_nz_singletons) {
-        for (const auto& s : vec) {
-            if (s.needed_val_bits > best_val_bits) {
-                byte_offsets[s.dim_idx + 1] = s.fallback_size;
-            }
-        }
+    if (!applied_val_bits.has_value() || *applied_val_bits != best_val_bits) {
+        apply_singleton_fallbacks(best_val_bits);
     }
     worker_nz_singletons.clear();
     worker_nz_singletons.shrink_to_fit();
@@ -1505,19 +1557,6 @@ BlockInvertedIndex<DType, QType, MetricType>::build_compact_block_index(std::spa
         byte_offsets[i + 1] += byte_offsets[i];
     }
     assert(best_hdr.nr_offsets == 0 || byte_offsets.back() == best_hdr.ef_universe);
-
-    if (best_hdr.nr_offsets > 0) {
-        EfOverflowBlockCounter overflow_counter(best_hdr.ef_lower_bits, best_hdr.ef_log_sampling1);
-        for (size_t i = 0; i < this->nr_inner_dims_; ++i) {
-            if (byte_offsets[i + 1] > byte_offsets[i]) {
-                overflow_counter.observe_offset(static_cast<uint64_t>(byte_offsets[i]));
-            }
-        }
-        best_hdr.ef_overflow_blocks = overflow_counter.finish();
-        const auto updated_layout = SplitEfDimOffsetsLayout::Compute(best_hdr, this->nr_inner_dims_);
-        assert(updated_layout.has_value());
-        best_layout = *updated_layout;
-    }
 
     // Trailing guard for StreamVByte/SIMD tail loads.
     constexpr size_t padding_size = 16;

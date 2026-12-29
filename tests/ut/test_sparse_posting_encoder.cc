@@ -592,6 +592,12 @@ TEST_CASE("Sparse compact posting helpers: fp16 upper bound, SplitEfDimOffsets, 
             auto bad_overflow_count = sparse::make_split_ef_dim_offsets_header(0, 100, 10000, 0, 0);
             bad_overflow_count.ef_overflow_blocks = 3;  // num_pointers1 == 2 for 100 offsets
             REQUIRE_FALSE(sparse::SplitEfDimOffsetsLayout::Compute(bad_overflow_count, 100).has_value());
+
+            auto bad_log_sampling = sparse::make_split_ef_dim_offsets_header(0, 100, 10000, 0, 0);
+            bad_log_sampling.ef_log_sampling1 = 0;
+            REQUIRE_FALSE(sparse::SplitEfDimOffsetsLayout::Compute(bad_log_sampling, 100).has_value());
+            bad_log_sampling.ef_log_sampling1 = sparse::kEfLogSampling1 + 1U;
+            REQUIRE_FALSE(sparse::SplitEfDimOffsetsLayout::Compute(bad_log_sampling, 100).has_value());
         }
     }
 
@@ -1170,5 +1176,120 @@ TEST_CASE("RowSumsStorage reserve_raw keeps view valid and deserialize rejects m
         sparse::FlattenInvertedIndex<float, uint16_t> loaded;
         knowhere::MemoryIOReader reader(fbuf.data(), fbuf.size());
         REQUIRE(loaded.deserialize(reader) == knowhere::Status::invalid_serialized_index_type);
+    }
+}
+
+TEST_CASE("BlockInvertedIndex accounts for EF sparse-block overflow in singleton bit-width selection",
+          "[sparse][posting-encoder]") {
+    constexpr uint32_t kRows = 32768;
+    constexpr uint32_t kSmallMultiDims = 6000;
+    constexpr uint32_t kTf1Singletons = 2000;
+    constexpr uint32_t kTf2Singletons = 150;
+    constexpr uint32_t kTf5Singletons = 30;
+    constexpr uint32_t kMaxDim = 25000;
+
+    std::vector<std::vector<std::pair<uint32_t, float>>> per_row(kRows);
+    for (uint32_t r = 0; r < kRows; ++r) {
+        // Two giant posting lists with high-entropy TFs so AdaptiveBlockCodec cannot compress them tiny,
+        // guaranteeing >= 1 sparse EF block regardless of MPHF dim permutation.
+        const uint32_t tf0 = 1U + ((r * 2654435761U) & 0x3FFFU);
+        const uint32_t tf1 = 1U + (((r ^ 0x5A5AU) * 2246822519U) & 0x3FFFU);
+        per_row[r].emplace_back(0U, static_cast<float>(tf0));
+        per_row[r].emplace_back(1U, static_cast<float>(tf1));
+    }
+    for (uint32_t d = 0; d < kSmallMultiDims; ++d) {
+        const uint32_t ext_dim = 2U + d;
+        per_row[d].emplace_back(ext_dim, 1.0F);
+        per_row[d + 100U].emplace_back(ext_dim, 1.0F);
+    }
+    for (uint32_t d = 0; d < kTf1Singletons; ++d) {
+        per_row[d].emplace_back(10000U + d, 1.0F);
+    }
+    for (uint32_t d = 0; d < kTf2Singletons; ++d) {
+        per_row[d].emplace_back(20000U + d, 2.0F);
+    }
+    for (uint32_t d = 0; d < kTf5Singletons; ++d) {
+        per_row[d].emplace_back(21000U + d, 5.0F);
+    }
+
+    std::vector<knowhere::sparse::SparseRow<float>> rows;
+    rows.reserve(kRows);
+    for (uint32_t r = 0; r < kRows; ++r) {
+        rows.emplace_back(per_row[r]);
+    }
+
+    const auto codec = std::make_shared<sparse::AdaptiveBlockCodec>();
+    sparse::BlockInvertedIndex<float, uint16_t, sparse::IndexScorerType::BM25> idx(codec);
+    idx.set_build_algo("DAAT_MAXSCORE", 256);
+    sparse::IndexScorerConfig scorer_cfg{};
+    scorer_cfg.scorer_type = sparse::IndexScorerType::BM25;
+    scorer_cfg.scorer_params.bm25 = {1.2F, 0.75F, 2.0F};
+    idx.set_build_scorer(scorer_cfg);
+    REQUIRE(idx.add(rows.data(), rows.size(), kMaxDim) == knowhere::Status::success);
+
+    knowhere::MemoryIOWriter writer;
+    REQUIRE(idx.serialize(writer) == knowhere::Status::success);
+    std::unique_ptr<uint8_t[]> writer_guard(writer.data());
+    std::vector<uint8_t> bytes(writer.data(), writer.data() + writer.tellg());
+
+    // Locate POSTING_LISTS section and verify SplitEfDimOffsetsHeader is valid and uses overflow blocks.
+    constexpr size_t kExpectedInnerDims = 2U + kSmallMultiDims + kTf1Singletons + kTf2Singletons + kTf5Singletons;
+    uint32_t nr_sections = 0;
+    std::memcpy(&nr_sections, bytes.data() + sparse::kInvertedIndexFileHeaderSize, sizeof(nr_sections));
+    const size_t sec_base = sparse::kInvertedIndexFileHeaderSize + sparse::kInvertedIndexSectionCountSize;
+    bool found_postings = false;
+    for (uint32_t s = 0; s < nr_sections; ++s) {
+        sparse::InvertedIndexSectionHeader sh{};
+        std::memcpy(&sh, bytes.data() + sec_base + s * sizeof(sh), sizeof(sh));
+        if (sh.type == sparse::InvertedIndexSectionType::POSTING_LISTS) {
+            found_postings = true;
+            sparse::SplitEfDimOffsetsHeader hdr{};
+            std::memcpy(&hdr, bytes.data() + sh.offset + sizeof(uint32_t), sizeof(hdr));
+            const auto layout = sparse::SplitEfDimOffsetsLayout::Compute(hdr, kExpectedInnerDims);
+            REQUIRE(layout.has_value());
+            REQUIRE(hdr.ef_overflow_blocks >= 1U);
+            REQUIRE(hdr.ef_log_sampling1 <= sparse::kEfLogSampling1);
+            break;
+        }
+    }
+    REQUIRE(found_postings);
+
+    // Deserialize and verify lossless search round-trip across giant dim, small multi-dims, and all singleton tiers.
+    sparse::BlockInvertedIndex<float, uint16_t, sparse::IndexScorerType::BM25> loaded(codec);
+    loaded.set_build_algo("DAAT_MAXSCORE", 256);
+    loaded.set_build_scorer(scorer_cfg);
+    knowhere::MemoryIOReader reader(bytes.data(), bytes.size());
+    REQUIRE(loaded.deserialize(reader) == knowhere::Status::success);
+    REQUIRE(loaded.size() == idx.size());
+
+    sparse::InvertedIndexSearchParams search_params{};
+    search_params.algo = sparse::InvertedIndexAlgo::DAAT_MAXSCORE;
+    search_params.scorer_config = scorer_cfg;
+    search_params.approx = {0.0F, 1.0F};
+
+    auto check_single_term_top1 = [&](uint32_t ext_dim, knowhere::sparse::label_t expect_doc) {
+        knowhere::sparse::SparseRow<float> q({{ext_dim, 1.0F}});
+        float dist = 0.0F;
+        knowhere::sparse::label_t label = -1;
+        loaded.search(q, 1, &dist, &label, {}, search_params);
+        REQUIRE(label == expect_doc);
+        REQUIRE(dist > 0.0F);
+    };
+    check_single_term_top1(10000U + 42U, 42);
+    check_single_term_top1(20000U + 17U, 17);
+    check_single_term_top1(21000U + 5U, 5);
+    // Verify giant dims and small multi-dim queries match original in-memory index identically.
+    for (const uint32_t ext_dim : {0U, 1U, 2U, 1500U}) {
+        knowhere::sparse::SparseRow<float> q({{ext_dim, 1.0F}});
+        std::array<float, 5> d1{}, d2{};
+        std::array<knowhere::sparse::label_t, 5> l1{}, l2{};
+        idx.search(q, 5, d1.data(), l1.data(), {}, search_params);
+        loaded.search(q, 5, d2.data(), l2.data(), {}, search_params);
+        REQUIRE(l1 == l2);
+        for (size_t j = 0; j < l1.size(); ++j) {
+            if (l1[j] != -1) {
+                REQUIRE(d1[j] == d2[j]);
+            }
+        }
     }
 }

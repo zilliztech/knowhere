@@ -107,7 +107,7 @@ struct SplitEfDimOffsetsHeader {
     uint8_t doc_bits{0};             // Bit width of doc_id in [1, 32] (when nr_singletons > 0)
     uint8_t singleton_val_bits{0};   // Bit width of inline singleton value payload in [0, 31]
     uint8_t ef_lower_bits{0};        // Elias-Fano lower bit width in [0, 56]
-    uint8_t ef_log_sampling1{0};     // Elias-Fano pointers1 log2 sampling stride (when nr_offsets > 0)
+    uint8_t ef_log_sampling1{0};     // EF pointers1 log2 sampling stride in [1, kEfLogSampling1] (when nr_offsets > 0)
     uint32_t ef_overflow_blocks{0};  // Sparse EF blocks whose exact 1-bit positions are stored in ef_overflow_positions
 };
 static_assert(sizeof(SplitEfDimOffsetsHeader) == 24);
@@ -155,7 +155,7 @@ struct SplitEfDimOffsetsLayout {
 
         if (hdr.nr_offsets > 0) {
             if (hdr.ef_universe == 0 || hdr.ef_lower_bits > kMaxEfLowerBits || hdr.ef_log_sampling1 < 1 ||
-                hdr.ef_log_sampling1 > 16) {
+                hdr.ef_log_sampling1 > kEfLogSampling1) {
                 return std::nullopt;
             }
             const uint64_t max_high = (hdr.ef_universe - 1ULL) >> hdr.ef_lower_bits;
