@@ -81,10 +81,14 @@ $ make CONAN_PROFILE=clang14
 ##### Building with a different compiler
 
 `make` builds with whatever compiler `conan profile detect` finds by default.
-The project is also verified to build with:
+The project is verified to build with:
 
 - gcc 12, 13, 14, 15, 16
-- clang 17, 19, 21, 22, 23
+- clang 19, 20, 21, 22, 23
+
+clang-17 and clang-18 are not supported: they fail to compile Knowhere's own
+sources (e.g. the MinHash implementation) with libc++, so they are excluded
+from the supported matrix.
 
 To build with a specific compiler, install it and make both Conan and the
 build tools use it.

@@ -35,6 +35,23 @@ WITH_JNI ?=
 WITH_C_API_TESTS ?=
 WITH_DEBUG ?=
 CONAN_PROFILE ?=
+# Optional compiler toolchain override for the whole build, e.g.
+#   make WITH_COMPILER=gcc-15
+#   make WITH_COMPILER=clang-19
+# scripts/select_compiler.sh resolves WITH_COMPILER into CC/CXX/CONAN_EXTRA, so
+# both the conan dependency graph and the C++ core compile with the requested
+# compiler instead of the system default. It is a no-op when WITH_COMPILER is
+# unset.
+WITH_COMPILER ?=
+# JOBS=<n> caps the compile parallelism: it is exported as
+# CMAKE_BUILD_PARALLEL_LEVEL, which `cmake --build` passes as -j to the
+# underlying make/ninja, covering both the C++ core and the conan dependency
+# graph. When unset, CMake's default applies (serial for Makefiles).
+JOBS ?=
+
+ifneq ($(JOBS),)
+export CMAKE_BUILD_PARALLEL_LEVEL := $(JOBS)
+endif
 
 # CMake 4.x removed compatibility with cmake_minimum_required versions below
 # 3.5. Export this so Conan-built third-party packages inherit it too.
@@ -46,7 +63,7 @@ export CMAKE_POLICY_VERSION_MINIMUM ?= 3.5
 # folly recipe to pick up $ENV{WITH_ASAN} and compile folly itself with
 # -fsanitize=address — breaking the build on GCC.
 unexport WITH_GPU WITH_CUVS WITH_UT WITH_BENCHMARK WITH_ASAN WITH_DISKANN WITH_CARDINAL CARDINAL_VERSION_FORCE_CHECKOUT WITH_DEBUG \
-	WITH_C_API WITH_JNI WITH_C_API_TESTS
+	WITH_C_API WITH_JNI WITH_C_API_TESTS WITH_COMPILER
 
 # ---------- Derived settings ----------
 ifdef WITH_DEBUG
@@ -164,6 +181,11 @@ ifdef CONAN_PROFILE
     CONAN_SETTINGS += -pr:h $(CONAN_PROFILE) -pr:b $(CONAN_PROFILE)
 endif
 
+# WITH_COMPILER appends its compiler settings here via scripts/select_compiler.sh.
+# ${CONAN_EXTRA} is expanded by the recipe shell, which sources that script; it
+# is empty when WITH_COMPILER is unset.
+CONAN_SETTINGS += $${CONAN_EXTRA}
+
 .PHONY: build test test-c-api \
 	lint format pre-commit \
 	wheel codecov \
@@ -174,9 +196,21 @@ all: build ## Default: CPU release build
 # ---------- Build ----------
 
 build: ## Build knowhere (use WITH_GPU=True, WITH_UT=True, WITH_BENCHMARK=True, WITH_ASAN=True, WITH_JNI=True)
-	@mkdir -p $(BUILD_DIR) && \
+	@WITH_COMPILER="$(WITH_COMPILER)" source $(PWD)/scripts/select_compiler.sh && \
+		mkdir -p $(BUILD_DIR) && \
 		conan install . -of $(BUILD_DIR) $(CONAN_INSTALL_FLAGS) $(CONAN_SETTINGS) && \
-		conan build . -of $(BUILD_DIR) $(CONAN_SETTINGS)
+		conan build . -of $(BUILD_DIR) $(CONAN_SETTINGS) && \
+		{ \
+			CXX_BIN=""; \
+			[ -f "$(BUILD_DIR)/$(BUILD_TYPE)/generators/conan_toolchain.cmake" ] && CXX_BIN="$$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")/\1/p' "$(BUILD_DIR)/$(BUILD_TYPE)/generators/conan_toolchain.cmake" | head -n1)"; \
+			[ -z "$$CXX_BIN" ] && CXX_BIN="$$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$(BUILD_DIR)/$(BUILD_TYPE)/CMakeCache.txt" 2>/dev/null | head -n1)"; \
+			[ -z "$$CXX_BIN" ] && CXX_BIN="$${CXX:-$$(command -v c++ 2>/dev/null || true)}"; \
+			if [ -n "$$CXX_BIN" ] && command -v "$$CXX_BIN" >/dev/null 2>&1; then \
+				echo "Build succeeded with compiler: $$CXX_BIN ($$("$$CXX_BIN" --version 2>/dev/null | head -n1))"; \
+			else \
+				echo "Build succeeded (could not determine compiler version)"; \
+			fi; \
+		}
 
 # ---------- Test ----------
 
@@ -237,6 +271,8 @@ help: ## Show available targets
 	@echo "  WITH_DEBUG=True    Debug build (default: Release)"
 	@echo "  CONAN_PROFILE=<p>  Use one custom Conan profile for host and build"
 	@echo "  LIBCXX=<lib>       Override compiler.libcxx (auto-detected from OS)"
+	@echo "  WITH_COMPILER=<c>  Compiler toolchain override, e.g. gcc-15 or clang-19"
+	@echo "  JOBS=<n>           Parallel compile jobs (CMAKE_BUILD_PARALLEL_LEVEL)"
 	@echo ""
 	@echo "Examples:"
 	@echo "  make                              # CPU release"
@@ -249,4 +285,7 @@ help: ## Show available targets
 	@echo "  make WITH_JNI=True WITH_C_API_TESTS=True # C ABI + JNI bindings with C tests"
 	@echo "  make LIBCXX=libc++                # override compiler.libcxx"
 	@echo "  make CONAN_PROFILE=/path/to/profile # CPU with custom profile"
+	@echo "  make WITH_COMPILER=gcc-15           # CPU with gcc-15"
+	@echo "  make WITH_COMPILER=clang-19         # CPU with clang-19"
+	@echo "  make JOBS=16                        # parallel build with 16 jobs"
 	@echo ""
