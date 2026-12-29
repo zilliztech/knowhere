@@ -25,6 +25,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "folly/compression/Instructions.h"
+#include "folly/compression/Select64.h"
 #include "index/sparse/codec/block_codec.h"
 #include "index/sparse/inverted_index_format.h"
 #include "index/sparse/scorer.h"
@@ -363,45 +365,18 @@ read_packed_bits(const uint8_t* src, uint64_t bit_pos, uint64_t mask) noexcept {
     return (word >> (bit_pos & 7ULL)) & mask;
 }
 
-// Branchless 6-step popcount bisect: returns the 0-based bit position of the k-th (0-indexed) set bit in x.
+// Returns the 0-based bit position of the k-th (0-indexed) set bit in x.
+// Uses folly::select64 (BMI2 pdep+tzcnt on supported x86 CPUs via runtime detection, Vigna broadword otherwise).
 [[nodiscard]] inline uint32_t
 select_in_word(uint64_t x, uint32_t k) noexcept {
     assert(k < static_cast<uint32_t>(std::popcount(x)));
-    uint32_t pos = 0;
-    uint32_t c = static_cast<uint32_t>(std::popcount(x & 0x00000000FFFFFFFFULL));
-    if (k >= c) {
-        k -= c;
-        x >>= 32;
-        pos += 32;
+#if FOLLY_X64 || defined(__i386)
+    static const bool use_haswell = folly::compression::instructions::Haswell::supported();
+    if (use_haswell) [[likely]] {
+        return static_cast<uint32_t>(folly::select64<folly::compression::instructions::Haswell>(x, k));
     }
-    c = static_cast<uint32_t>(std::popcount(x & 0x0000FFFFULL));
-    if (k >= c) {
-        k -= c;
-        x >>= 16;
-        pos += 16;
-    }
-    c = static_cast<uint32_t>(std::popcount(x & 0x00FFULL));
-    if (k >= c) {
-        k -= c;
-        x >>= 8;
-        pos += 8;
-    }
-    c = static_cast<uint32_t>(std::popcount(x & 0x0FULL));
-    if (k >= c) {
-        k -= c;
-        x >>= 4;
-        pos += 4;
-    }
-    c = static_cast<uint32_t>(std::popcount(x & 0x03ULL));
-    if (k >= c) {
-        k -= c;
-        x >>= 2;
-        pos += 2;
-    }
-    if (k >= static_cast<uint32_t>(x & 1ULL)) {
-        pos += 1;
-    }
-    return pos;
+#endif
+    return static_cast<uint32_t>(folly::select64<folly::compression::instructions::Default>(x, k));
 }
 
 [[nodiscard]] inline uint64_t
