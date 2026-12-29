@@ -742,6 +742,31 @@ add_partial_dataset_to_index(faiss::Index* const __restrict index, const DataSet
     return Status::success;
 }
 
+void
+repair_index_hnsw(faiss::cppcontrib::knowhere::IndexHNSW* const index_hnsw) {
+    if (index_hnsw == nullptr) {
+        return;
+    }
+    const size_t repaired = index_hnsw->repair_graph_connectivity();
+    if (repaired > 0) {
+        LOG_KNOWHERE_INFO_ << "Repaired " << repaired << " unreachable HNSW nodes at level 0";
+    }
+}
+
+void
+repair_hnsw_graph(faiss::Index* const index) {
+    if (index == nullptr) {
+        return;
+    }
+    faiss::cppcontrib::knowhere::IndexHNSW* index_hnsw = nullptr;
+    if (auto* index_refine = dynamic_cast<faiss::cppcontrib::knowhere::IndexRefine*>(index); index_refine != nullptr) {
+        index_hnsw = dynamic_cast<faiss::cppcontrib::knowhere::IndexHNSW*>(index_refine->base_index);
+    } else {
+        index_hnsw = dynamic_cast<faiss::cppcontrib::knowhere::IndexHNSW*>(index);
+    }
+    repair_index_hnsw(index_hnsw);
+}
+
 // IndexFlat and IndexFlatCosine contain raw fp32 data
 // IndexScalarQuantizer and IndexScalarQuantizerCosine may contain rar bf16 and fp16 data
 //
@@ -1929,6 +1954,9 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
                 LOG_KNOWHERE_INFO_ << "Adding " << rows << " rows to HNSW Index";
 
                 auto status = add_to_index(indexes[0].get(), dataset, data_format);
+                if (status == Status::success) {
+                    repair_hnsw_graph(indexes[0].get());
+                }
                 return status;
             } catch (const std::exception& e) {
                 LOG_KNOWHERE_WARNING_ << "faiss inner error: " << e.what();
@@ -1956,6 +1984,7 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
                             return status;
                         }
                     }
+                    repair_hnsw_graph(indexes[i].get());
                 }
             }
         } catch (const std::exception& e) {
@@ -3037,6 +3066,8 @@ class BaseFaissRegularIndexHNSWPQNode : public BaseFaissRegularIndexHNSWNode {
                 index_hnsw = dynamic_cast<faiss::cppcontrib::knowhere::IndexHNSW*>(indexes[i].get());
             }
 
+            repair_index_hnsw(index_hnsw);
+
             // recreate hnswpq
             std::unique_ptr<faiss::cppcontrib::knowhere::IndexHNSW> index_hnsw_pq;
 
@@ -3388,6 +3419,8 @@ class BaseFaissRegularIndexHNSWRaBitQNode : public BaseFaissRegularIndexHNSWNode
                 return Status::invalid_index_error;
             }
 
+            repair_index_hnsw(index_hnsw);
+
             const bool is_cosine = faiss::cppcontrib::knowhere::is_cosine_index(index_hnsw->storage);
             std::unique_ptr<faiss::cppcontrib::knowhere::IndexHNSWRaBitQ> index_hnsw_rabitq;
             if (is_cosine) {
@@ -3623,6 +3656,8 @@ class BaseFaissRegularIndexHNSWPRQNode : public BaseFaissRegularIndexHNSWNode {
             } else {
                 index_hnsw = dynamic_cast<faiss::cppcontrib::knowhere::IndexHNSW*>(indexes[i].get());
             }
+
+            repair_index_hnsw(index_hnsw);
 
             // recreate hnswprq
             std::unique_ptr<faiss::cppcontrib::knowhere::IndexHNSW> index_hnsw_prq;

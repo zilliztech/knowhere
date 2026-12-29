@@ -21,6 +21,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -32,7 +33,10 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "faiss/cppcontrib/knowhere/IndexCosine.h"
 #include "faiss/cppcontrib/knowhere/IndexHNSW.h"
+#include "faiss/cppcontrib/knowhere/IndexHNSWBinary.h"
+#include "faiss/cppcontrib/knowhere/IndexSQ4Uniform.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
 #include "index/hnsw/faiss_hnsw_config.h"
 #include "io/memory_io.h"
@@ -2857,4 +2861,366 @@ TEST_CASE("HNSW preserved scalar groups retain filtered IDs after serialization"
         REQUIRE(restored.Deserialize(binary, conf) == knowhere::Status::success);
         REQUIRE(check_search(restored) == original_results);
     }
+}
+
+namespace {
+
+using HnswIdx = faiss::cppcontrib::knowhere::IndexHNSW;
+using HnswId = faiss::cppcontrib::knowhere::HNSW::storage_idx_t;
+
+std::vector<uint8_t>
+ReachableAtLevel(const HnswIdx& index, int level) {
+    std::vector<uint8_t> visited(index.ntotal, 0);
+    std::queue<HnswId> q;
+    visited[index.hnsw.entry_point] = 1;
+    q.push(index.hnsw.entry_point);
+    while (!q.empty()) {
+        size_t begin = 0, end = 0;
+        index.hnsw.neighbor_range(q.front(), level, &begin, &end);
+        q.pop();
+        for (size_t j = begin; j < end && index.hnsw.neighbors[j] >= 0; ++j) {
+            auto nb = index.hnsw.neighbors[j];
+            if (!visited[nb]) {
+                visited[nb] = 1;
+                q.push(nb);
+            }
+        }
+    }
+    return visited;
+}
+
+void
+RemoveIncomingEdges(HnswIdx& index, int level, const std::unordered_set<HnswId>& targets) {
+    for (faiss::idx_t i = 0; i < index.ntotal; ++i) {
+        if (index.hnsw.levels[i] <= level || targets.count(static_cast<HnswId>(i)) > 0) {
+            continue;
+        }
+        size_t begin = 0, end = 0;
+        index.hnsw.neighbor_range(i, level, &begin, &end);
+        size_t write = begin;
+        for (size_t j = begin; j < end && index.hnsw.neighbors[j] >= 0; ++j) {
+            if (targets.count(index.hnsw.neighbors[j]) == 0) {
+                index.hnsw.neighbors[write++] = index.hnsw.neighbors[j];
+            }
+        }
+        std::fill(index.hnsw.neighbors.begin() + write, index.hnsw.neighbors.begin() + end, HnswId{-1});
+    }
+}
+
+void
+RequireValidGraph(const HnswIdx& index, bool full_level0 = false) {
+    for (faiss::idx_t i = 0; i < index.ntotal; ++i) {
+        for (int level = 0; level < index.hnsw.levels[i]; ++level) {
+            size_t begin = 0, end = 0;
+            index.hnsw.neighbor_range(i, level, &begin, &end);
+            bool seen_empty = false;
+            std::unordered_set<HnswId> seen;
+            for (size_t j = begin; j < end; ++j) {
+                auto nb = index.hnsw.neighbors[j];
+                if (nb < 0) {
+                    seen_empty = true;
+                    continue;
+                }
+                REQUIRE_FALSE(seen_empty);
+                REQUIRE(nb < index.ntotal);
+                REQUIRE(nb != i);
+                REQUIRE(seen.insert(nb).second);
+            }
+            if (full_level0 && level == 0) {
+                REQUIRE_FALSE(seen_empty);
+            }
+        }
+    }
+}
+
+std::vector<float>
+GenOutlierData(int rows, int dim, int outlier_id, uint64_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> data(rows * dim);
+    for (auto& v : data) {
+        v = dist(rng);
+    }
+    std::fill_n(data.begin() + outlier_id * dim, dim, 7.0f);
+    return data;
+}
+
+void
+VerifyDisconnectAndRepair(HnswIdx& index, int rows, int preferred_target) {
+    const HnswId target =
+        (index.hnsw.entry_point == preferred_target) ? (preferred_target + 1) % rows : preferred_target;
+    for (int level = 0; level <= index.hnsw.max_level; ++level) {
+        RemoveIncomingEdges(index, level, {target});
+    }
+    REQUIRE(ReachableAtLevel(index, 0)[target] == 0);
+    REQUIRE(index.repair_graph_connectivity() >= 1);
+    RequireValidGraph(index);
+    auto after = ReachableAtLevel(index, 0);
+    REQUIRE(std::all_of(after.begin(), after.end(), [](uint8_t v) { return v == 1; }));
+    REQUIRE(index.repair_graph_connectivity() == 0);
+}
+
+}  // namespace
+
+TEST_CASE("FAISS HNSW repair reconnects isolated outliers, islands, and upper levels", "[faiss_hnsw][graph_repair]") {
+    constexpr int rows = 600, dim = 4, outlier_id = 16;
+    auto data = GenOutlierData(rows, dim, outlier_id, 2005);
+
+    for (const bool use_cosine : {false, true}) {
+        CAPTURE(use_cosine);
+        std::unique_ptr<HnswIdx> index =
+            use_cosine
+                ? std::unique_ptr<HnswIdx>(new faiss::cppcontrib::knowhere::IndexHNSWFlatCosine(dim, 16))
+                : std::unique_ptr<HnswIdx>(new faiss::cppcontrib::knowhere::IndexHNSWFlat(dim, 16, faiss::METRIC_L2));
+        index->hnsw.efConstruction = 64;
+        index->add(rows, data.data());
+
+        int island_a = -1, island_b = -1, upper_target = -1;
+        for (int i = 0; i < rows; ++i) {
+            if (i == index->hnsw.entry_point || i == outlier_id) {
+                continue;
+            }
+            if (index->hnsw.levels[i] == 1 && island_b < 0) {
+                (island_a < 0 ? island_a : island_b) = i;
+            } else if (upper_target < 0 && index->hnsw.levels[i] >= 2) {
+                upper_target = i;
+            }
+        }
+        REQUIRE(island_b >= 0);
+
+        for (int level = 0; level <= index->hnsw.max_level; ++level) {
+            RemoveIncomingEdges(*index, level, {outlier_id, island_a, island_b});
+        }
+        for (int node : {island_a, island_b}) {
+            size_t begin = 0, end = 0;
+            index->hnsw.neighbor_range(node, 0, &begin, &end);
+            index->hnsw.neighbors[begin] = (node == island_a) ? island_b : island_a;
+            std::fill(index->hnsw.neighbors.begin() + begin + 1, index->hnsw.neighbors.begin() + end, HnswId{-1});
+        }
+        if (upper_target >= 0) {
+            RemoveIncomingEdges(*index, 1, {upper_target});
+            REQUIRE(ReachableAtLevel(*index, 1)[upper_target] == 0);
+        }
+
+        auto before = ReachableAtLevel(*index, 0);
+        REQUIRE((before[outlier_id] == 0 && before[island_a] == 0 && before[island_b] == 0));
+
+        faiss::cppcontrib::knowhere::SearchParametersHNSW params;
+        std::vector<float> dis(10);
+        std::vector<faiss::idx_t> ids(10);
+        params.efSearch = 5000;
+        index->search(1, data.data() + outlier_id * dim, 10, dis.data(), ids.data(), &params);
+        REQUIRE(std::find(ids.begin(), ids.end(), outlier_id) == ids.end());
+
+        REQUIRE(index->repair_graph_connectivity() >= 3);
+        RequireValidGraph(*index);
+        auto after = ReachableAtLevel(*index, 0);
+        REQUIRE(std::all_of(after.begin(), after.end(), [](uint8_t v) { return v == 1; }));
+        if (upper_target >= 0) {
+            REQUIRE(ReachableAtLevel(*index, 1)[upper_target] == 1);
+        }
+
+        params.efSearch = 50;
+        for (int target : {outlier_id, island_a, island_b}) {
+            index->search(1, data.data() + target * dim, 10, dis.data(), ids.data(), &params);
+            REQUIRE(ids[0] == target);
+        }
+        REQUIRE(index->repair_graph_connectivity() == 0);
+    }
+}
+
+TEST_CASE("FAISS HNSW repair handles binary, SQ, and SQ4U storage", "[faiss_hnsw][graph_repair]") {
+    constexpr int rows = 200, outlier_id = 16;
+
+    SECTION("Binary Hamming and Jaccard") {
+        constexpr int bin_dim = 64, code_size = bin_dim / 8;
+        std::mt19937 rng(2006);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        std::vector<float> data(rows * bin_dim, 0.0f);
+        for (int i = 0; i < rows; ++i) {
+            for (int b = 0; b < code_size; ++b) {
+                data[i * bin_dim + b] = static_cast<float>(byte_dist(rng));
+            }
+        }
+        for (const auto metric : {faiss::METRIC_Hamming, faiss::METRIC_Jaccard}) {
+            faiss::cppcontrib::knowhere::IndexHNSWBinary index(bin_dim, 8, metric);
+            index.hnsw.efConstruction = 64;
+            index.add(rows, data.data());
+            VerifyDisconnectAndRepair(index, rows, outlier_id);
+        }
+    }
+
+    SECTION("SQ8 and SQ4U") {
+        constexpr int dim = 16;
+        auto data = GenOutlierData(rows, dim, outlier_id, 2012);
+        auto check = [&](std::unique_ptr<HnswIdx> idx) {
+            idx->hnsw.efConstruction = 64;
+            idx->train(rows, data.data());
+            idx->add(rows, data.data());
+            VerifyDisconnectAndRepair(*idx, rows, outlier_id);
+        };
+        check(std::make_unique<faiss::cppcontrib::knowhere::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_8bit, 8,
+                                                                         faiss::METRIC_L2));
+        check(std::make_unique<faiss::cppcontrib::knowhere::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_8bit, 8,
+                                                                         faiss::METRIC_INNER_PRODUCT));
+        check(
+            std::make_unique<faiss::cppcontrib::knowhere::IndexHNSWSQCosine>(dim, faiss::ScalarQuantizer::QT_8bit, 8));
+        check(std::make_unique<faiss::cppcontrib::knowhere::IndexHNSWSQ4UniformIP>(
+            dim, faiss::ScalarQuantizer::QT_4bit_uniform, 8));
+        check(std::make_unique<faiss::cppcontrib::knowhere::IndexHNSWSQ4UniformCosine>(
+            dim, faiss::ScalarQuantizer::QT_4bit_uniform, 8));
+    }
+}
+
+TEST_CASE("FAISS HNSW repair handles keep_max_size_level0 and boundary cases", "[faiss_hnsw][graph_repair]") {
+    constexpr int rows = 200, dim = 4, outlier_id = 16;
+    auto data = GenOutlierData(rows, dim, outlier_id, 2007);
+
+    faiss::cppcontrib::knowhere::IndexHNSWFlat index(dim, 8, faiss::METRIC_L2);
+    index.keep_max_size_level0 = true;
+    index.hnsw.efConstruction = 64;
+    index.add(rows, data.data());
+    RequireValidGraph(index);
+
+    // Ensure every level-0 list is completely full (early parallel inserts can have < 2*M entries)
+    // and replace every incoming edge to outlier_id so Pass 2 is exercised deterministically.
+    for (int level = 0; level <= index.hnsw.max_level; ++level) {
+        for (faiss::idx_t i = 0; i < index.ntotal; ++i) {
+            if (index.hnsw.levels[i] <= level) {
+                continue;
+            }
+            size_t begin = 0, end = 0;
+            index.hnsw.neighbor_range(i, level, &begin, &end);
+            std::unordered_set<HnswId> existing(index.hnsw.neighbors.begin() + begin,
+                                                index.hnsw.neighbors.begin() + end);
+            for (size_t j = begin; j < end; ++j) {
+                const bool replace_outlier = (i != outlier_id && index.hnsw.neighbors[j] == outlier_id);
+                const bool fill_empty = (level == 0 && index.hnsw.neighbors[j] < 0);
+                if (replace_outlier || fill_empty) {
+                    for (int cand = 0; cand < rows; ++cand) {
+                        if (cand != i && cand != outlier_id && index.hnsw.levels[cand] > level &&
+                            existing.insert(cand).second) {
+                            index.hnsw.neighbors[j] = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    RequireValidGraph(index, true);
+
+    REQUIRE(ReachableAtLevel(index, 0)[outlier_id] == 0);
+    REQUIRE(index.repair_graph_connectivity() >= 1);
+    RequireValidGraph(index, true);
+    auto after = ReachableAtLevel(index, 0);
+    REQUIRE(std::all_of(after.begin(), after.end(), [](uint8_t v) { return v == 1; }));
+
+    faiss::cppcontrib::knowhere::SearchParametersHNSW params;
+    params.efSearch = 50;
+    std::vector<float> dis(10);
+    std::vector<faiss::idx_t> ids(10);
+    index.search(1, data.data() + outlier_id * dim, 10, dis.data(), ids.data(), &params);
+    REQUIRE(ids[0] == outlier_id);
+    REQUIRE(index.repair_graph_connectivity() == 0);
+
+    faiss::cppcontrib::knowhere::IndexHNSWFlat empty(dim, 8, faiss::METRIC_L2);
+    REQUIRE(empty.repair_graph_connectivity() == 0);
+
+    faiss::cppcontrib::knowhere::IndexHNSWFlat single(dim, 8, faiss::METRIC_L2);
+    single.add(1, data.data());
+    REQUIRE(single.repair_graph_connectivity() == 0);
+
+    faiss::cppcontrib::knowhere::IndexHNSWFlat no_level0(dim, 8, faiss::METRIC_L2);
+    no_level0.init_level0 = false;
+    no_level0.add(32, data.data());
+    REQUIRE(no_level0.repair_graph_connectivity() == 0);
+}
+
+TEST_CASE("FAISS HNSW AddInternal repairs graphs across Knowhere variants", "[faiss_hnsw][graph_repair]") {
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+#ifdef KNOWHERE_WITH_CARDINAL
+    const std::string hnsw_name = "HNSW_DEPRECATED";
+#else
+    const std::string hnsw_name = knowhere::IndexEnum::INDEX_HNSW;
+#endif
+    constexpr int rows = 600, outlier_id = 16;
+    auto check_build = [&](const std::string& type, int dim, knowhere::Json conf,
+                           const knowhere::BitsetView& bitset = nullptr,
+                           const std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>* scalar = nullptr) {
+        auto data = GenOutlierData(rows, dim, outlier_id, 2005);
+        auto base = knowhere::GenDataSet(rows, dim, data.data());
+        auto query = knowhere::GenDataSet(1, dim, data.data() + outlier_id * dim);
+        if (scalar != nullptr) {
+            base->Set(knowhere::meta::SCALAR_INFO, *scalar);
+        }
+        auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(type, version).value();
+        REQUIRE(idx.Build(base, conf) == knowhere::Status::success);
+        auto res = idx.Search(query, conf, bitset);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetIds()[0] == outlier_id);
+    };
+
+    check_build(hnsw_name, 4,
+                {{"dim", 4}, {"metric_type", "L2"}, {"M", 16}, {"efConstruction", 360}, {"k", 10}, {"ef", 50}});
+    check_build(hnsw_name, 4,
+                {{"dim", 4}, {"metric_type", "COSINE"}, {"M", 16}, {"efConstruction", 128}, {"k", 10}, {"ef", 50}});
+
+    std::vector<std::vector<uint32_t>> groups(2);
+    std::vector<uint8_t> bits((rows + 7) / 8, 0xff);
+    for (uint32_t i = 0; i < rows; ++i) {
+        groups[i < 300 ? 0 : 1].push_back(i);
+        if (i < 300) {
+            bits[i >> 3] &= static_cast<uint8_t>(~(1U << (i & 7)));
+        }
+    }
+    const std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> scalar_info = {{0, groups}};
+    check_build(hnsw_name, 4,
+                {{"dim", 4},
+                 {"metric_type", "L2"},
+                 {"M", 16},
+                 {"efConstruction", 128},
+                 {"k", 10},
+                 {"ef", 50},
+                 {knowhere::indexparam::PARTITION_KEY_ISOLATION_MIN_ROWS, 128}},
+                knowhere::BitsetView(bits.data(), rows, rows - 300), &scalar_info);
+
+    check_build(knowhere::IndexEnum::INDEX_HNSW_SQ, 4,
+                {{"dim", 4},
+                 {"metric_type", "L2"},
+                 {"sq_type", "SQ8"},
+                 {"refine", true},
+                 {"refine_type", "FLAT"},
+                 {"M", 16},
+                 {"efConstruction", 128},
+                 {"k", 10},
+                 {"ef", 50}});
+    check_build(knowhere::IndexEnum::INDEX_HNSW_PQ, 16,
+                {{"dim", 16},
+                 {"metric_type", "L2"},
+                 {"M", 16},
+                 {"efConstruction", 128},
+                 {"m", 4},
+                 {"nbits", 8},
+                 {"k", 10},
+                 {"ef", 50}});
+    check_build(knowhere::IndexEnum::INDEX_HNSW_PRQ, 16,
+                {{"dim", 16},
+                 {"metric_type", "L2"},
+                 {"M", 16},
+                 {"efConstruction", 128},
+                 {"m", 4},
+                 {"prq_num", 2},
+                 {"nbits", 4},
+                 {"k", 10},
+                 {"ef", 50}});
+    check_build(knowhere::IndexEnum::INDEX_HNSW_RABITQ, 64,
+                {{"dim", 64},
+                 {"metric_type", "L2"},
+                 {"M", 16},
+                 {"efConstruction", 128},
+                 {"rbq_bits", 8},
+                 {"rbq_bits_query", 0},
+                 {"k", 10},
+                 {"ef", 50}});
 }

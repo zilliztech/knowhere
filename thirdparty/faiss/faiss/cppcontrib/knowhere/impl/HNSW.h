@@ -221,6 +221,14 @@ struct HNSW {
             VisitedTable& vt,
             const SearchParametersHNSW* params = nullptr) const;
 
+    /// search candidate neighbors on `level` from the entry point, ordered
+    /// nearest-first, for repairing unreachable vertices after graph build
+    void search_repair_candidates(
+            DistanceComputer& qdis,
+            int level,
+            VisitedTable& vt,
+            std::vector<storage_idx_t>& out_candidates) const;
+
     void reset();
 
     void clear_neighbor_tables(int level);
