@@ -37,18 +37,18 @@ AbsorbUnderfilledBins(std::vector<GroupBin>& bins, uint64_t min_rows, uint64_t m
             continue;
         }
         GroupBin* target = nullptr;
-        float nearest = std::numeric_limits<float>::infinity();
+        float nearest = std::numeric_limits<float>::max();
         for (auto& candidate : bins) {
             if (&candidate == &tail || candidate.rows == 0 || candidate.rows > max_rows - tail.rows) {
                 continue;
             }
             const float d = static_cast<float>(distance(tail.anchor, candidate.anchor));
-            if (d < nearest) {
+            if (target == nullptr || d < nearest) {
                 nearest = d;
                 target = &candidate;
             }
         }
-        if (target) {
+        if (target != nullptr) {
             target->members.insert(target->members.end(), tail.members.begin(), tail.members.end());
             target->rows += tail.rows;
             tail.rows = 0;

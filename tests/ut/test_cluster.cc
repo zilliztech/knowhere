@@ -806,6 +806,19 @@ TEST_CASE("FaissKmeans normalizes COSINE inputs in place and uses L2 for assignm
         REQUIRE(static_cast<const uint32_t*>(assigned.value()->GetTensor())[0] == ids[0]);
     }
 
+    // Assign with an empty JSON config must inherit the trained metric rather than defaulting to L2,
+    // while an explicit mismatched metric_type must still be rejected.
+    std::vector<float> query_json = {1.5f, 0.25f};
+    auto assigned_json = cluster.Assign(*GenDataSet(1, 2, query_json.data()), Json::object());
+    REQUIRE(assigned_json.has_value());
+    REQUIRE(static_cast<const uint32_t*>(assigned_json.value()->GetTensor())[0] ==
+            static_cast<const uint32_t*>(assigned.value()->GetTensor())[0]);
+
+    const std::string other_metric = (metric_name == metric::L2) ? metric::COSINE : metric::L2;
+    auto mismatched = cluster.Assign(*GenDataSet(1, 2, query_json.data()), {{"metric_type", other_metric}});
+    REQUIRE(!mismatched.has_value());
+    REQUIRE(mismatched.error() == Status::invalid_args);
+
     std::vector<uint64_t> counts(3, 4);
     counts[ids[0]] = 6;
     auto plan = cluster.BuildCompactionPlan(counts, {{"compaction_max_rows", 10}, {"compaction_min_rows_ratio", 0.0f}});

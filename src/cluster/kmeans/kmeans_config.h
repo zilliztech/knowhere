@@ -20,9 +20,12 @@ class KmeansConfig : public BaseConfig {
     CFG_FLOAT compaction_min_rows_ratio;
 
     KNOWHERE_DECLARE_CONFIG(KmeansConfig) {
+        // Leave metric_type unset by default so Assign(dataset, json) inherits the trained metric when omitted,
+        // while Train() defaults an omitted metric_type to L2.
+        metric_type.reset();
         KNOWHERE_CONFIG_DECLARE_FIELD(metric_type)
-            .set_default("L2")
-            .description("metric type for clustering")
+            .allow_empty_without_default()
+            .description("metric type for clustering (L2, IP, COSINE); defaults to L2 in Train")
             .for_cluster();
         KNOWHERE_CONFIG_DECLARE_FIELD(num_build_thread)
             .description("number of build threads for clustering (0 uses the default)")

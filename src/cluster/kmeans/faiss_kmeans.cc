@@ -523,6 +523,10 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
             std::copy_n(state->float_centroids.data() + static_cast<size_t>(packable[i]) * state->dim, state->dim,
                         sub_centroids.data() + i * state->dim);
         }
+
+        // Grouping centroids by Euclidean proximity is intentional across all supported metrics:
+        // COSINE vectors are L2-normalized in place so L2 is equivalent, and IP clusters are also
+        // compacted by Euclidean centroid proximity rather than inner product.
         faiss::IndexFlatL2 sub_index(state->dim);
         sub_index.add(m, sub_centroids.data());
 
@@ -542,20 +546,23 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
         std::vector<faiss::idx_t> knn_idx(probe_k);
 
         for (size_t seed_local : order) {
-            if (used[seed_local]) {
+            if (used[seed_local] != 0) {
                 continue;
             }
+
             used[seed_local] = 1;
             const uint32_t seed_c = packable[seed_local];
             GroupBin bin{.rows = centroid_counts[seed_c], .anchor = seed_c, .members = {seed_c}};
 
             sub_index.search(1, sub_centroids.data() + seed_local * state->dim, probe_k, knn_dis.data(),
                              knn_idx.data());
+
             for (size_t j = 0; j < probe_k; ++j) {
                 const auto cand = knn_idx[j];
-                if (cand < 0 || std::cmp_greater_equal(cand, m) || used[cand]) {
+                if (cand < 0 || std::cmp_greater_equal(cand, m) || used[cand] != 0) {
                     continue;
                 }
+
                 const uint64_t cnt = centroid_counts[packable[cand]];
                 if (bin.rows + cnt <= max_rows) {
                     used[cand] = 1;
@@ -570,14 +577,16 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
             if (probe_k < m && bin.rows < max_rows) {
                 std::vector<std::pair<float, size_t>> rest;
                 for (size_t j = 0; j < m; ++j) {
-                    if (!used[j] && bin.rows + centroid_counts[packable[j]] <= max_rows) {
+                    if (used[j] == 0 && bin.rows + centroid_counts[packable[j]] <= max_rows) {
                         const float d =
                             faiss::cppcontrib::knowhere::fvec_L2sqr(sub_centroids.data() + seed_local * state->dim,
                                                                     sub_centroids.data() + j * state->dim, state->dim);
                         rest.emplace_back(d, j);
                     }
                 }
+
                 std::sort(rest.begin(), rest.end());
+
                 for (const auto& [_, cand] : rest) {
                     const uint64_t cnt = centroid_counts[packable[cand]];
                     if (bin.rows + cnt <= max_rows) {
@@ -590,6 +599,7 @@ FaissKmeansClusterNode<DataType>::BuildCompactionPlan(const std::vector<uint64_t
                     }
                 }
             }
+
             bins.push_back(std::move(bin));
         }
 
