@@ -2129,6 +2129,10 @@ namespace diskann {
     }
   }
 
+  template struct QueryScratch<float>;
+  template struct QueryScratch<knowhere::bf16>;
+  template struct QueryScratch<knowhere::fp16>;
+
   template struct IteratorWorkspace<float>;
   template struct IteratorWorkspace<knowhere::bf16>;
   template struct IteratorWorkspace<knowhere::fp16>;
