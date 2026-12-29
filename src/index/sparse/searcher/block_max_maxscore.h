@@ -140,10 +140,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     }
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter, typename BM25Ctx>
-#if defined(__GNUC__) || defined(__clang__)
-    __attribute__((noinline))
-#endif
-    void
+    __attribute__((noinline)) void
     run_sorted_linear_impl(const BM25Ctx& bm25) {
         auto upper_bounds = calc_upper_bounds();
 

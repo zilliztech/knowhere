@@ -60,10 +60,10 @@ class RowSumsStorage {
     };
 
     struct RowGroupMeta {
-        uint32_t byte_offset;
+        uint32_t byte_offset{0};
         // Low 5 bits: bit_width in [0..24] (0 means all values in the group equal min_val).
         // High 27 bits: min_val in [0..2^24-1].
-        uint32_t min_and_bits;
+        uint32_t min_and_bits{0};
     };
     static_assert(sizeof(RowGroupMeta) == 8);
 

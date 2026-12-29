@@ -119,10 +119,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     enum class VectorStatus : bool { Insert, Skip };
 
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter, typename BM25Ctx>
-#if defined(__GNUC__) || defined(__clang__)
-    __attribute__((noinline))
-#endif
-    void
+    __attribute__((noinline)) void
     run_sorted_linear_impl(std::vector<Cursor>& cursors, uint32_t max_vec_id, const BM25Ctx& bm25) {
         auto upper_bounds = calc_upper_bounds(cursors);
         auto above_threshold = [&](auto score) { return topk_.WouldEnter(score); };

@@ -240,6 +240,7 @@ class BlockMaxDataCursor {
             if (lower_bound <= cur_vec_id_ || cur_pos_ + 1 >= nr_blocks_) {
                 return;
             }
+
             // Fast 1-step check for sequential block transitions, then galloping + binary search on flat u32[].
             uint32_t pos = cur_pos_ + 1;
             if (load_compact_u32(compact_max_ids_, pos) < lower_bound) {
@@ -248,6 +249,7 @@ class BlockMaxDataCursor {
                     pos += step;
                     step <<= 1;
                 }
+
                 uint32_t lo = pos;
                 uint32_t hi = std::min(nr_blocks_ - 1U, pos + step);
                 while (lo < hi) {
@@ -258,16 +260,20 @@ class BlockMaxDataCursor {
                         hi = mid;
                     }
                 }
+
                 pos = lo;
             }
+
             cur_pos_ = pos;
             cur_vec_id_ = load_compact_u32(compact_max_ids_, cur_pos_);
             cur_score_ = load_fp16_score(cur_pos_);
             return;
         }
+
         if (mode_ == Mode::Single) {
             return;
         }
+
         while (cur_pos_ + 1 < block_max_ids_.size() && block_max_ids_[cur_pos_] < lower_bound) {
             cur_pos_++;
         }
