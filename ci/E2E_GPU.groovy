@@ -64,7 +64,7 @@ pipeline {
                         }
                     }
                     checkout([$class: 'GitSCM', branches: [[name: '*/main']], extensions: [],
-                    userRemoteConfigs: [[credentialsId: 'milvus-ci', url: 'https://github.com/milvus-io/knowhere-test.git']]])
+                    userRemoteConfigs: [[credentialsId: 'cardinal-github-read', url: 'https://github.com/zilliztech/knowhere-test.git']]])
                     dir('tests'){
                       unarchive mapping: ["${knowhere_wheel}": "${knowhere_wheel}"]
                       sh "apt-get update || true"

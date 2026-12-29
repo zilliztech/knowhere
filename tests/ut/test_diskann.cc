@@ -19,10 +19,14 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "diskann/aio_context_pool.h"
+#include "diskann/aisaq_pq_reader.h"
 #include "diskann/diskann_gpu.h"
+#include "diskann/pq_flash_index.h"
 #include "diskann/utils.h"
 #include "filemanager/FileManager.h"
 #include "filemanager/impl/LocalFileManager.h"
+#include "folly/ScopeGuard.h"
 #include "index/diskann/diskann_config.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/knowhere_check.h"
@@ -1550,4 +1554,98 @@ TEST_CASE("Test DiskANN Search Cancellation", "[diskann][cancellation]") {
 
     fs::remove_all(kDir);
     fs::remove(kDir);
+}
+
+TEST_CASE("AiSAQ reuses worker context across indexes and clears page cache on detach", "[diskann][scratch]") {
+    const auto path = fs::current_path() / "aisaq_rearranged_scratch.bin";
+    auto cleanup = folly::makeGuard([&] { fs::remove(path); });
+    auto pool = AioContextPool::GetGlobalAioPool();
+    auto io = pool->pop();
+    auto put = folly::makeGuard([&] { pool->push(io); });
+    diskann::AisaqPQReaderContext* ctx = nullptr;
+    auto destroy = folly::makeGuard([&] {
+        if (ctx) {
+            diskann::AisaqPQReader::destroy_context(*ctx);
+        }
+    });
+    for (uint8_t value : {42, 17, 42}) {
+        constexpr uint32_t page = diskann::defaults::SECTOR_LEN;
+        std::vector<uint8_t> bytes(2 * page, value);
+        const uint32_t meta[] = {3, 8, page};
+        std::memcpy(bytes.data(), meta, sizeof(meta));
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        std::unique_ptr<diskann::AisaqPQReader> reader(
+            diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), true));
+        REQUIRE(reader);
+        if (!ctx) {
+            ctx = reader->create_context(1);
+        }
+        REQUIRE(ctx);
+        REQUIRE(reader->compatible_context(*ctx, 1));
+        REQUIRE_FALSE(reader->compatible_context(*ctx, 2));
+        reader->set_io_ctx(*ctx, io);
+        REQUIRE(reader->set_page_cache_size(*ctx, page));
+        for (uint32_t expected_ios : {1, 0}) {
+            uint32_t id = 2, count = 0, pos = 0;
+            uint8_t* code = nullptr;
+            REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+            REQUIRE(count == expected_ios);
+            REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
+            REQUIRE(count == 1);
+            REQUIRE(code[7] == value);
+            reader->read_pq_vectors_done(*ctx);
+        }
+        reader->set_io_ctx(*ctx, nullptr);
+        reader.reset();
+        fs::remove(path);
+    }
+}
+
+TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {
+    constexpr auto sector = diskann::defaults::SECTOR_LEN;
+    char* buffer = nullptr;
+    {
+        diskann::ScratchGuard<float> first(128, sector);
+        auto& scratch = first.scratch;
+        buffer = scratch.sector_scratch;
+        scratch.sector_idx = 1;
+        scratch.visited.insert(42);
+        // A following 121-dimensional query will not write the last seven lanes.
+        scratch.aligned_query_T[127] = 1;
+        scratch.aligned_query_float[127] = 2;
+        scratch.coord_scratch[127] = 3;
+        {
+            diskann::ScratchGuard<float> nested(256, 2 * sector);
+            REQUIRE(nested.scratch.sector_scratch != buffer);
+        }
+        bool isolated = false;
+        std::thread other([&] {
+            diskann::ScratchGuard<float> guard(128, sector);
+            isolated = guard.scratch.sector_scratch != buffer && guard.scratch.visited.empty();
+        });
+        other.join();
+        REQUIRE(isolated);
+        REQUIRE(scratch.visited.count(42) == 1);
+        REQUIRE(scratch.aligned_query_T[127] == 1);
+    }
+    {
+        diskann::ScratchGuard<float> next(128, sector);
+        REQUIRE(next.scratch.sector_scratch == buffer);
+        REQUIRE(next.scratch.sector_idx == 0);
+        REQUIRE(next.scratch.visited.empty());
+        REQUIRE(next.scratch.aligned_query_T[127] == 0);
+        REQUIRE(next.scratch.aligned_query_float[127] == 0);
+        REQUIRE(next.scratch.coord_scratch[127] == 0);
+        next.scratch.visited.reserve(100000);
+    }
+    {
+        diskann::ScratchGuard<float> larger(256, 2 * sector);
+        REQUIRE(larger.scratch.visited.bucket_count() < 100000);
+        REQUIRE(larger.scratch.aligned_query_T[255] == 0);
+        REQUIRE(reinterpret_cast<uintptr_t>(larger.scratch.sector_scratch) % sector == 0);
+        buffer = larger.scratch.sector_scratch;
+        buffer[2 * sector * diskann::defaults::MAX_N_SECTOR_READS - 1] = 1;
+    }
+    diskann::ScratchGuard<float> smaller(64, sector);
+    REQUIRE(smaller.scratch.sector_scratch == buffer);
 }
