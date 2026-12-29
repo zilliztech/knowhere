@@ -31,8 +31,10 @@
 
 namespace knowhere::sparse::inverted {
 
-// Internal little-endian base-128 varint. Unlike unsigned LEB128 or Lucene VInt, bit 7 marks the final byte: it is
+// Little-endian VByte (MSB=1 terminator-bit variant, matching PISA TightVariableByte / FastPFor VariableByte).
+// Unlike unsigned LEB128 or Lucene VInt (where bit 7 is a continuation bit), bit 7 marks the final byte: it is
 // clear on continuation bytes and set on the terminator (for example, 0 -> 0x80 and 128 -> 0x00 0x81).
+// Reused from block_inverted_index.h (introduced in #1476) to preserve wire compatibility.
 inline void
 varint_encode(uint32_t val, std::vector<uint8_t>& out) {
     while (val >= 128) {
