@@ -129,31 +129,9 @@ class SparseInvertedIndexConfig : public BaseConfig {
             .description("legacy unused integer multiplier; SINDI refinement uses refine_k")
             .set_default(1)
             .for_search();
-        /**
-         * The term frequency part of score of BM25 is:
-         * tf * (k1 + 1) / (tf + k1 * (1 - b + b * (doc_len / avgdl)))
-         * WAND algorithm uses the max score of each dim for pruning, which is
-         * precomputed and cached in our implementation. The cached max score
-         * is actually not equal to the actual max score. Instead, it is a
-         * scaled one based on the dim_max_score_ratio.
-         * We should use different scale strategy for different reasons.
-         * 1. As more documents being added to the collection, avgdl could
-         *    be changed. Re-computing such score for each segment is
-         *    expensive. To avoid this, we should upscale the actual max score
-         *    by a ratio greater than 1.0 to compensate for avgdl changes.
-         *    This will make the cached max score larger than the actual max
-         *    score, so that it makes the filtering less aggressive, but
-         *    guarantees the correctness.
-         * 2. For dimension maxscore based algorithms like WAND and MaxScore,
-         *    they use the sum of the max scores to filter the candidate
-         *    vectors. If the sum is smaller than the threshold, skip current
-         *    vector. If approximate searching is accepted, we can make the
-         *    skipping more aggressive by downscaling the max score with a
-         *    ratio less than 1.0. Since the possibility that the max score
-         *    of all dims in the query appears on the same vector is
-         *    relatively small, it won't lead to a sharp decline in the
-         *    recall rate within a certain range.
-         */
+        // WAND and MaxScore prune with cached score bounds. For BM25, search raises ratios >= 1
+        // as needed to cover increases in average document length.
+        // A ratio below 1 explicitly trades recall for more aggressive pruning.
         KNOWHERE_CONFIG_DECLARE_FIELD(dim_max_score_ratio)
             .set_range(0.5, 1.3)
             .set_default(1.05)

@@ -366,7 +366,7 @@ TEST_CASE("DAAT WAND and MaxScore use the same configured dimension bound", "[sp
     }
 }
 
-TEST_CASE("Block-Max pruning scales BM25 bounds when the query avgdl increases", "[sparse][maxscore-filter]") {
+TEST_CASE("Sparse pruning scales BM25 bounds when the query avgdl increases", "[sparse][maxscore-filter]") {
     using Row = sparse::SparseRow<float>;
     const auto storage = GENERATE(std::string("Block"), std::string("Flatten"), std::string("Growable"));
     CAPTURE(storage);
@@ -378,6 +378,14 @@ TEST_CASE("Block-Max pruning scales BM25 bounds when the query avgdl increases",
         rows[0] = Row({{0, 10}, {2, 10}});
         rows[128] = Row({{0, 1}, {1, 1}, {2, 18}});
         query = Row({{0, 1}, {1, 0.94f}});
+    }
+    SECTION("The later document wins only at the longer search average") {
+        // At avgdl 20 the second term contributes at most 1.10. At 40 it scores
+        // 1.66, beating the first document's 1.58 even with the default 1.05 margin.
+        rows[0] = Row({{0, 1}, {2, 3}});
+        rows[128] = Row({{1, 1}, {2, 59}});
+        query = Row({{0, 1}, {1, 2}});
+        params["bm25_avgdl"] = 40.0;
     }
     SECTION("WAND needs the configured ratio on the block bound of a single term") {
         rows[0] = Row({{0, 1}, {1, 21}});
@@ -420,6 +428,9 @@ TEST_CASE("Block-Max pruning scales BM25 bounds when the query avgdl increases",
             REQUIRE(hits.value()->GetIds()[0] == exact.value()->GetIds()[0]);
             REQUIRE(hits.value()->GetDistance()[0] == Catch::Approx(exact.value()->GetDistance()[0]).epsilon(1e-5));
         };
+        check("DAAT_MAXSCORE", 0);
+        check("DAAT_MAXSCORE", 1000);
+        check("DAAT_WAND", 1000);
         check("BLOCK_MAX_MAXSCORE", 0);
         check("BLOCK_MAX_MAXSCORE", 1000);
         check("BLOCK_MAX_WAND", 1000);

@@ -1232,26 +1232,24 @@ class SparseInvertedIndexNode : public IndexNode {
                                                                                   "Invalid BM25 search scorer");
             }
             bm25.avgdl = std::max(bm25.avgdl, 1.0f);
-            if (PackedStorageEnabled()) {
-                const auto& stored = index_->get_scorer_config().scorer_params.bm25;
-                const auto& requested = search_params.scorer_config.scorer_params.bm25;
-                // avgdl is a query-time collection statistic, even for sealed segments.
-                // Allow it to vary using the existing dim_max_score_ratio pruning policy.
-                if (requested.k1 != stored.k1 || requested.b != stored.b) {
-                    return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
-                        Status::invalid_args, "Packed BM25 search parameters k1 and b must match the built index");
-                }
+            const auto& built = index_->get_scorer_config().scorer_params.bm25;
+            const bool same_parameters = bm25.k1 == built.k1 && bm25.b == built.b;
+            if (PackedStorageEnabled() && !same_parameters) {
+                return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
+                    Status::invalid_args, "Packed BM25 search parameters k1 and b must match the built index");
+            }
+            if (need_max_scores && !same_parameters) {
+                return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
+                    Status::invalid_value_in_json,
+                    "BM25 parameters k1 and b in search config must be same as built index");
             }
 
-            if (need_max_scores) {
-                if (search_params.scorer_config.scorer_params.bm25.k1 !=
-                        index_->get_scorer_config().scorer_params.bm25.k1 ||
-                    search_params.scorer_config.scorer_params.bm25.b !=
-                        index_->get_scorer_config().scorer_params.bm25.b) {
-                    return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
-                        Status::invalid_value_in_json,
-                        "BM25 parameters k1 and b in search config must be same as built index");
-                }
+            // With fixed k1 and b the denominator is A + B / avgdl, where A and B are nonnegative.
+            // Increasing avgdl by a factor r can increase any score by at most r. Apply that floor
+            // to both term and block bounds, preserving explicitly discounted (approximate) searches.
+            auto& ratio = search_params.approx.dim_max_score_ratio;
+            if (same_parameters && ratio >= 1.0f && bm25.k1 > 0 && bm25.b > 0 && bm25.avgdl > built.avgdl) {
+                ratio = std::max(ratio, bm25.avgdl / built.avgdl);
             }
         } else if (IsMetricType(config.metric_type.value(), metric::IP)) {
             if (index_->get_scorer_config().scorer_type != sparse::inverted::IndexScorerType::IP) {
