@@ -1,4 +1,4 @@
-// Fast-storage array that owns its elements or borrows a caller's read-only buffer (TieredQFastBlocks scans blocks in
+// Fast-storage array that owns its elements or borrows a caller's read-only buffer (ListBlocks scans blocks in
 // caller memory without copying). Readers see one interface; mutation is valid only while the array owns its data.
 #pragma once
 #include <cstddef>

@@ -1,6 +1,7 @@
 // Exact payload rows of an IVF index's stored documents (#23), recovered from its fast list storage
-// (tieredq_fast_rows.h), so rescoring tiers such as TieredQRefinement need no row-major copy of the codes.
+// (tieredq_fast_rows.h), so rescoring stages need no row-major copy of the codes.
 #include "tieredq/tieredq.h"
+#include "tieredq_fast_fine.h"
 #include "tieredq_fast_rows.h"
 
 namespace tq {
@@ -18,7 +19,6 @@ void TieredQIVFIndex::document_rows(const uint32_t* documents,size_t count,uint8
   if (!count) return;
   if (!documents || !rows) bad("null document buffer");
   const TieredQ& model=codec();
-  if (documents_.fine_tiers_) bad("document_rows does not serve fine-tier models");
   for (size_t i=0;i<count;++i)
     if (!live(documents[i])) bad("invalid stored document");
   std::vector<uint8_t> cids;
@@ -26,7 +26,18 @@ void TieredQIVFIndex::document_rows(const uint32_t* documents,size_t count,uint8
     cids.resize(count);
     for (size_t i=0;i<count;++i) cids[i]=uint8_t(place_of(documents[i]).list);
   }
-  tieredq_detail::read_fast_rows(*documents_.fast_,model.levels_,model.tiers_,model.coded_dimensions(),model.code_bytes(),
+  if (documents_.fine_tiers_) {
+    const auto& fine=*documents_.fine_tiers_;
+    const size_t pstride=fine.prefix.bytes_per_vector();
+    std::vector<uint8_t> prefix_rows(tieredq_detail::product(count,pstride));
+    fine.reader->read(*documents_.fast_,documents,count,prefix_rows.data(),cids.empty() ? nullptr : cids.data());
+    std::vector<uint8_t> fine_rows(tieredq_detail::product(count,fine.fine_bytes));
+    for (size_t i=0;i<count;++i)
+      std::memcpy(fine_rows.data()+i*fine.fine_bytes,documents_.fine_.data()+size_t(documents[i])*fine.fine_bytes,fine.fine_bytes);
+    fine.join(model,prefix_rows.data(),fine_rows.data(),count,rows);
+    return;
+  }
+  tieredq_detail::read_fast_rows(*documents_.fast_,model.coded_dimensions(),model.code_bytes(),
                                  model.bytes_per_vector(),documents,count,rows,cids.empty() ? nullptr : cids.data());
 }
 } // namespace tq

@@ -17,12 +17,12 @@
 //   centroid (no residuals); code_size is bytes_per_vector().
 // - Manifolds: each list holds rows of the manifold nearest its centroid, encoded by that manifold's sub-codec
 //   (ManifoldBlocks); a single-manifold codec puts every list in its one manifold.
-// - Lists: TieredQInvertedLists keeps each list in one TieredQFastBlocks block of its manifold, laid out for its
+// - Lists: TieredQInvertedLists keeps each list in one ListBlocks block of its manifold, laid out for its
 //   capacity (its rows rounded up to 16 after a bulk add, growing by half when appends fill it), so padding stays
-//   below 16 rows per list. Fine-tier codecs (inner product) store the scan prefix in the block and the remaining
+//   below 16 rows per list. Fine-tier codecs store the scan prefix in the block and the remaining
 //   fine bits of each row in a fine array beside it.
 // - Search: a list scanner scores each probed list in one call of TieredQ's fast kernels, with the query's tables of
-//   the list's manifold. With fine tiers, rows entering the query's running top fine_candidates(k) prefix scores are
+//   the list's manifold. With fine tiers, rows entering the query's running top candidate_depth(k) prefix scores are
 //   rescored exactly from their fine bits before they reach the result handler. Inner product returns
 //   similarities (larger is better), L2 squared distances (smaller is better). Cosine is inner product over rows and
 //   queries normalized by the caller.
@@ -33,7 +33,6 @@
 #include <faiss/IndexIVF.h>
 #include <faiss/utils/AlignedTable.h>
 #include <tieredq/tieredq.h>
-#include <tieredq/tieredq_blocks.h>
 
 #include <cstdint>
 #include <memory>
@@ -59,7 +58,7 @@ using faiss::idx_t;
 // that range switches every list to 64-bit ids.
 struct TieredQInvertedLists : faiss::InvertedLists {
     // Documents per vector of the fast kernels.
-    static constexpr size_t capacity_granularity = 16;
+    static constexpr size_t capacity_granularity = ListBlocks::capacity_granularity;
 
     // list_manifolds: each list's manifold (nlist entries).
     TieredQInvertedLists(size_t nlist, std::shared_ptr<const ManifoldBlocks> blocks,
@@ -166,7 +165,7 @@ struct TieredQInvertedLists : faiss::InvertedLists {
         std::vector<uint32_t> narrow_ids;  // while !wide_ids() && !is_mmap()
         std::vector<idx_t> wide_ids;
         // block_bytes(capacity) of the manifold's blocks, zeroed past the live rows.
-        faiss::AlignedTableTightAlloc<uint8_t, tq::TieredQFastBlocks::alignment> block;
+        faiss::AlignedTableTightAlloc<uint8_t, ListBlocks::alignment> block;
         // Fine tiers: capacity rows of the manifold's fine_bytes(), then fine_read_slack bytes; empty without them.
         std::vector<uint8_t> fine;
         // Read-only mmap views populated when is_mmap() is true.
@@ -187,18 +186,17 @@ struct TieredQInvertedLists : faiss::InvertedLists {
     bool wide_ids_ = false;
 };
 
-// TieredQ scanners kept between searches, per manifold: Faiss makes a list scanner per search and thread, and a fresh
-// TieredQ scanner copies the format's geometry, so list scanners borrow one here and reset it per query.
+// Scanners kept between searches, per manifold: Faiss makes a list scanner per search and thread, and a fresh
+// ListBlocks scanner copies the scan layout, so list scanners borrow one here and set its query.
 class ScannerPool {
  public:
     explicit ScannerPool(std::shared_ptr<const ManifoldBlocks> blocks)
         : blocks_(std::move(blocks)), free_(blocks_->manifolds()) {
     }
-    // weights: the query's blocks(manifold).codec().query_weights().
-    tq::TieredQFastBlocks::Scanner
-    take(size_t manifold, const tq::TieredQQuery& weights);
+    ListBlocks::Scanner
+    take(size_t manifold);
     void
-    give(size_t manifold, tq::TieredQFastBlocks::Scanner scanner);
+    give(size_t manifold, ListBlocks::Scanner scanner);
     const ManifoldBlocks&
     blocks() const {
         return *blocks_;
@@ -207,11 +205,11 @@ class ScannerPool {
  private:
     std::shared_ptr<const ManifoldBlocks> blocks_;
     std::mutex mutex_;
-    std::vector<std::vector<tq::TieredQFastBlocks::Scanner>> free_;
+    std::vector<std::vector<ListBlocks::Scanner>> free_;
 };
 
 // Search parameters search_preassigned hands its list scanners for a fine-tier codec: candidates is the depth of the
-// running prefix top list whose rows they rescore (TieredQFastBlocks::fine_candidates(k)). Scanners without it (range
+// running prefix top list whose rows they rescore (ListBlocks::candidate_depth). Scanners without it (range
 // search) rescore every row.
 struct FineSearchParameters : faiss::SearchParametersIVF {
     size_t candidates = 0;
@@ -236,11 +234,9 @@ struct IndexIVFTieredQ : faiss::IndexIVF {
     const tq::TieredQ&
     codec() const;
     // Installs a trained codec instead of train_encoder's; only on an empty index with a trained quantizer.
-    // formats: persisted block formats per manifold, empty for this CPU's. list_manifolds: each list's manifold, empty
-    // for the manifold nearest its centroid.
+    // list_manifolds: each list's manifold, empty for the manifold nearest its centroid.
     void
-    set_codec(const tq::TieredQ& codec, const std::vector<uint32_t>& formats = {},
-              const std::vector<uint8_t>& list_manifolds = {});
+    set_codec(const tq::TieredQ& codec, const std::vector<uint8_t>& list_manifolds = {});
     const ManifoldBlocks&
     blocks() const;
     TieredQInvertedLists&
@@ -281,9 +277,6 @@ struct IndexIVFTieredQ : faiss::IndexIVF {
     faiss::InvertedListScanner*
     get_InvertedListScanner(bool store_pairs = false, const faiss::IDSelector* sel = nullptr,
                             const faiss::IVFSearchParameters* params = nullptr) const override;
-    // Whether any manifold has fine tiers.
-    bool
-    fine_tiers() const;
 
  private:
     void

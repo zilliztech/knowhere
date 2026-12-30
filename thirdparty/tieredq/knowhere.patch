@@ -1,0 +1,240 @@
+--- pristine/include/tieredq/tieredq.h
++++ patched/include/tieredq/tieredq.h
+@@ -36,6 +36,8 @@
+ #include "tieredq/detail/tieredq_elias_fano.h"
+ #include "tieredq/detail/tieredq_shared_array.h"
+ 
++namespace knowhere::ivf_tieredq { class ListBlocks; }
++
+ namespace tq {
+ namespace tieredq_detail {
+ template<class T>
+@@ -302,6 +304,7 @@
+   friend class TieredQIVFIndex;
+   friend struct tieredq_detail::FastQueryBasis;
+   friend class TieredQNestedIVFIndex;
++  friend class knowhere::ivf_tieredq::ListBlocks;
+   friend struct tieredq_detail::TieredQAccess;
+   TieredQ() = default;
+   static TieredQ train_multi_manifold(TieredQConfig config, const float* sample, size_t rows, uint64_t seed);
+--- pristine/src/tieredq_block_array.h
++++ patched/src/tieredq_block_array.h
+@@ -0,0 +1,44 @@
++// Fast-storage array that owns its elements or borrows a caller's read-only buffer (ListBlocks scans blocks in
++// caller memory without copying). Readers see one interface; mutation is valid only while the array owns its data.
++#pragma once
++#include <cstddef>
++#include <stdexcept>
++#include <vector>
++
++namespace tq::tieredq_detail {
++template<class T>
++class BlockArray {
++ public:
++  using value_type = T;
++  BlockArray() = default;
++  BlockArray(std::vector<T> owned) : owned_(std::move(owned)) {}
++  const T* data() const { return borrowed_ ? borrowed_ : owned_.data(); }
++  T* data() { return mutable_owned().data(); }
++  size_t size() const { return borrowed_ ? borrowed_size_ : owned_.size(); }
++  bool empty() const { return size()==0; }
++  size_t max_size() const { return owned_.max_size(); }
++  const T& operator[](size_t i) const { return data()[i]; }
++  T& operator[](size_t i) { return mutable_owned()[i]; }
++  const T* begin() const { return data(); }
++  const T* end() const { return data()+size(); }
++  // Capacity of owned storage only: borrowed bytes belong to the caller.
++  size_t capacity() const { return borrowed_ ? 0 : owned_.capacity(); }
++  void reserve(size_t n) { mutable_owned().reserve(n); }
++  void resize(size_t n,T value=T()) { mutable_owned().resize(n,value); }
++  void assign(size_t n,T value) { mutable_owned().assign(n,value); }
++  void clear() { borrowed_=nullptr; borrowed_size_=0; owned_.clear(); }
++  void push_back(T value) { mutable_owned().push_back(value); }
++  // Points readers at count caller-owned elements, which must outlive every read; drops owned storage.
++  void borrow(const T* data,size_t count) { owned_.clear(); owned_.shrink_to_fit(); borrowed_=data; borrowed_size_=count; }
++  const std::vector<T>& owned() const { return owned_; }
++
++ private:
++  std::vector<T>& mutable_owned() {
++    if (borrowed_) throw std::logic_error("TieredQ: borrowed fast storage is read-only");
++    return owned_;
++  }
++  std::vector<T> owned_;
++  const T* borrowed_ = nullptr;
++  size_t borrowed_size_ = 0;
++};
++} // namespace tq::tieredq_detail
+--- pristine/src/tieredq_fast_rows.h
++++ patched/src/tieredq_fast_rows.h
+@@ -142,21 +142,22 @@
+     const auto& lookup=*cache.lookup;
+     const size_t pairs=lookup.pairs();
+     thread_local std::vector<uint32_t> packed; thread_local std::vector<uint8_t> gathered;
+-    thread_local std::vector<const uint8_t*> first;
++    thread_local std::vector<const uint8_t*> first; thread_local std::vector<size_t> strides;
+     const bool lanes=program_.contiguous && count>=min_lane_documents && lane_decoding_supported();
+     const size_t slots=lanes ? (count+decode_lanes-1)/decode_lanes*decode_lanes : count;
+-    packed.resize(ranks_); gathered.resize(slots*pairs); first.resize(count);
++    packed.resize(ranks_); gathered.resize(slots*pairs); first.resize(count); strides.resize(count);
+     for (size_t i=0;i<count;++i) {
+       const size_t block=docs[i]/lookup_block_docs;
+       first[i]=lookup.codes.data()+block*pairs*lookup_block_docs+docs[i]%lookup_block_docs;
++      strides[i]=lookup.stride(block);
+     }
+     // Pair-major copy: contiguous stores here, and each document decodes at stride `slots`.
+     constexpr size_t prefetch_pairs=16;
+     for (size_t p=0;p<pairs;++p) {
+       uint8_t* out=gathered.data()+p*slots;
+       for (size_t i=0;i<count;++i) {
+-        if (p+prefetch_pairs<pairs) __builtin_prefetch(first[i]+(p+prefetch_pairs)*lookup_block_docs);
+-        out[i]=first[i][p*lookup_block_docs];
++        if (p+prefetch_pairs<pairs) __builtin_prefetch(first[i]+(p+prefetch_pairs)*strides[i]);
++        out[i]=first[i][p*strides[i]];
+       }
+     }
+     if (lanes) {
+--- pristine/src/tieredq_fast_storage.h
++++ patched/src/tieredq_fast_storage.h
+@@ -129,7 +129,7 @@
+     write_fast_bytes(writer,cache.factor_q);
+     write_fast_bytes(writer,cache.correction_q);
+   } else {
+-    writer.halves(cache.factor);writer.halves(cache.correction);
++    writer.halves(cache.factor.owned());writer.halves(cache.correction.owned());
+   }
+   if (!(flags&fast_flag_implicit_centroid)) write_fast_bytes(writer,cache.centroid);
+   write_fast_bytes(writer,cache.lookup->codes);
+@@ -155,7 +155,7 @@
+     read_fast_bytes(reader,cache.factor_q,padded);
+     read_fast_bytes(reader,cache.correction_q,padded);
+   } else {
+-    auto halves=[&](std::vector<uint16_t>& values) {
++    auto halves=[&](BlockArray<uint16_t>& values) {
+       if (reader.u64()!=padded || padded>reader.remaining()/sizeof(uint16_t)) bad("invalid fast metadata length");
+       std::vector<uint8_t> bytes(product(padded,sizeof(uint16_t)));reader.bytes(bytes.data(),bytes.size());
+       values.resize(padded);
+--- pristine/src/tieredq_lookup_range.h
++++ patched/src/tieredq_lookup_range.h
+@@ -52,7 +52,8 @@
+ }
+ inline bool lookup_range_checkpoint_supported(const FastScanCache& cache,const std::vector<TieredQTier>& tiers,
+     size_t prefix_tiers=TieredQPruning::automatic_prefix,double confidence=0) {
+-  return lookup_prefix_sections(*cache.lookup,tiers,prefix_tiers,confidence)>0;
++  // Pruned scans assume whole lookup blocks; caller block views with a short tail use the unpruned kernels.
++  return cache.lookup->tail_block==SIZE_MAX && lookup_prefix_sections(*cache.lookup,tiers,prefix_tiers,confidence)>0;
+ }
+ inline LookupRangeBounds prepare_lookup_range_bounds(const FastScanCache& cache,const std::vector<TieredQTier>& tiers,
+     const FastScanLookupQuery& query,size_t prefix_tiers=TieredQPruning::automatic_prefix,double confidence=0) {
+--- pristine/src/tieredq_scan_int8_avx2.h
++++ patched/src/tieredq_scan_int8_avx2.h
+@@ -239,7 +239,7 @@
+   for (size_t doc=first;doc<end;) {
+     const size_t block=doc/lookup_block_docs;
+     const size_t block_end=std::min(end,(block+1)*lookup_block_docs);
+-    const size_t block_stride=lookup_block_docs;
++    const size_t block_stride=lookup.stride(block);
+     const uint8_t* codes=lookup_codes_avx2(lookup,doc);
+     if (doc+2*fast_lookup_avx2_docs<=block_end) {
+       __m256 dots0[fast_lookup_avx2_vectors],dots1[fast_lookup_avx2_vectors];
+@@ -281,7 +281,7 @@
+     for (auto& dot:dots0) dot=_mm256_setzero_ps();
+     for (auto& dot:dots1) dot=_mm256_setzero_ps();
+     lookup_sections_avx2_2q(lookup,q0,q1,lookup_codes_avx2(lookup,doc),0,sections,dots0,dots1,
+-                            lookup_block_docs);
++                            lookup.stride(doc/lookup_block_docs));
+     lookup_chunk_epilogue_avx2(cache,q0,doc,first,end,dots0,scores0,fixed_cid,cp0);
+     lookup_chunk_epilogue_avx2(cache,q1,doc,first,end,dots1,scores1,fixed_cid,cp1);
+   }
+--- pristine/src/tieredq_scan_int8.h
++++ patched/src/tieredq_scan_int8.h
+@@ -1,5 +1,6 @@
+ // Shared fast-cache geometry, metadata and builders for nibble lookup.
+ #pragma once
++#include "tieredq_block_array.h"
+ #include "tieredq_layout.h"
+ #include "tieredq_lookup_layout.h"
+ #include "tieredq/tieredq.h"
+@@ -18,11 +19,11 @@
+ struct FastScanCache {
+   size_t count = 0, dimensions = 0, blocks = 0;
+   std::shared_ptr<FastScanLookupCache> lookup; // query-specific byte tables for narrow tiers
+-  // Per-document scale and correction as binary16 bits (legacy) or compact per-centroid
++  // Per-document scale and correction as binary16 bits (legacy / ListBlocks) or compact per-centroid
+   // 8+8 metadata: y = f_lo[cid] + f_step[cid] * factor_q, factor = y * y; correction = c_lo[cid] + c_step[cid] * correction_q.
+   bool compact_meta = false;
+-  std::vector<uint16_t> factor, correction;
+-  std::vector<uint8_t> factor_q, correction_q;
++  BlockArray<uint16_t> factor, correction;
++  BlockArray<uint8_t> factor_q, correction_q;
+   std::vector<float> f_lo, f_step, c_lo, c_step;
+   std::vector<uint8_t> cal_seen;
+   float factor_at(size_t doc, int fixed_cid = -1) const {
+@@ -36,7 +37,7 @@
+     const size_t cid = fixed_cid >= 0 ? size_t(fixed_cid) : size_t(centroid[doc]);
+     return c_lo[cid] + c_step[cid] * float(correction_q[doc]);
+   }
+-  std::vector<uint8_t> centroid;
++  BlockArray<uint8_t> centroid;
+ };
+ 
+ inline uint32_t read_code(const uint8_t* doc, uint32_t offset, uint32_t bits) {
+--- pristine/src/tieredq_scan_lookup_avx512.h
++++ patched/src/tieredq_scan_lookup_avx512.h
+@@ -103,7 +103,7 @@
+   const auto& lookup=*c.lookup;
+   __m512 dots[Chunks][4];
+   lookup_chunks_avx512<Chunks>(lookup,q,lookup.codes.data()+block*lookup.pairs()*lookup_block_docs,first_chunk,dots,
+-                               lookup_block_docs);
++                               lookup.stride(block));
+   for(size_t chunk=0;chunk<Chunks;++chunk)for(size_t t=0;t<4;++t){
+     const size_t doc=block*lookup_block_docs+(first_chunk+chunk)*lookup_chunk_docs+t*lookup_vector_docs;
+     if(doc>=first && doc<first+count)lookup_epilogue(c,q,doc,dots[chunk][t],out,first,first+count,fixed_cid);
+--- pristine/src/tieredq_scan_lookup_neon.h
++++ patched/src/tieredq_scan_lookup_neon.h
+@@ -106,7 +106,7 @@
+   float32x4_t dots[Vectors][lookup_neon_quarters];
+   for (auto& vector:dots) for (auto& dot:vector) dot=vdupq_n_f32(0);
+   lookup_sections_neon<Vectors>(*cache.lookup,q,base,0,cache.lookup->section_ends.size(),dots,
+-                                lookup_block_docs);
++                                cache.lookup->stride(doc/lookup_block_docs));
+   for (size_t v=0;v<Vectors && doc+v*lookup_vector_docs<end;++v) {
+     const size_t at=doc+v*lookup_vector_docs;
+     lookup_epilogue_neon(cache,q,at,dots[v],out+v*lookup_vector_docs,std::min(lookup_vector_docs,end-at),fixed_cid);
+--- pristine/src/tieredq_scan_lookup_x86.h
++++ patched/src/tieredq_scan_lookup_x86.h
+@@ -26,12 +26,16 @@
+ struct FastScanLookupCache {
+   FastQueryProjection projection;
+   std::vector<FastLookupGroup> groups;
+-  std::vector<uint8_t> codes;
++  BlockArray<uint8_t> codes;
+   std::vector<std::vector<float>> levels;
+   std::vector<std::vector<float>> tier_levels; // optional per-tier prefix codebooks for narrow bit-splits
+   AdditiveSplits splits; // per code width, present when that codebook is additive
+   std::vector<uint32_t> section_ends; // exclusive last group of each section of groups sharing a table scale
+   std::vector<float> code_probability; // per group and nibble code, for unit-Gaussian coordinates (pruning bounds)
++  // A view of one caller block (ListBlocks) may end on a shorter block: tail_block's pair rows are tail_docs
++  // apart (a multiple of lookup_vector_docs, with read slack after it); every other block keeps lookup_block_docs.
++  size_t tail_block = SIZE_MAX, tail_docs = lookup_block_docs;
++  size_t stride(size_t block) const { return block==tail_block ? tail_docs : lookup_block_docs; }
+   size_t pairs() const { return lookup_group_bytes(groups.size()); }
+   size_t allocated_bytes() const {
+     size_t bytes=sizeof(*this)+projection.allocated_bytes()+groups.capacity()*sizeof(FastLookupGroup)+codes.capacity();
+@@ -108,7 +112,7 @@
+ }
+ inline size_t fast_lookup_position(const FastScanLookupCache& cache,size_t doc,size_t group) {
+   const size_t block=doc/lookup_block_docs;
+-  return block*cache.pairs()*lookup_block_docs+group/lookup_pair_groups*lookup_block_docs+doc%lookup_block_docs;
++  return block*cache.pairs()*lookup_block_docs+group/lookup_pair_groups*cache.stride(block)+doc%lookup_block_docs;
+ }
+ // Hoists split-table pointers out of the per-document packing loop for one nibble group.
+ struct FastGroupPacker {
+@@ -164,7 +168,7 @@
+     const size_t i0 = lead + b * lookup_block_docs;
+     const size_t n = std::min(lookup_block_docs, rest - b * lookup_block_docs);
+     const size_t block_idx = (start_doc / lookup_block_docs) + b;
+-    const size_t block_stride = lookup_block_docs;
++    const size_t block_stride = lookup.stride(block_idx);
+     uint8_t* block_dst = lookup.codes.data() + block_idx * pairs * lookup_block_docs;
+     for (size_t p = 0; p < pairs; ++p) {
+       uint8_t* dst = block_dst + p * block_stride;

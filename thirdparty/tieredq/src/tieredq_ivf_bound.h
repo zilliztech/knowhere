@@ -37,11 +37,25 @@ __attribute__((target("avx512f"))) inline float half_row_dot_avx512(const float*
   for (;k<depth;++k) total+=row[k]*half_decode(halves[k]);
   return total;
 }
+#elif defined(__aarch64__)
+inline float half_row_dot_neon(const float* row,const uint16_t* halves,size_t depth) {
+  constexpr size_t lanes=4,chains=4;
+  float32x4_t sums[chains];
+  for (auto& chain:sums) chain=vdupq_n_f32(0);
+  size_t k=0;
+  for (;k+chains*lanes<=depth;k+=chains*lanes) for (size_t c=0;c<chains;++c)
+    sums[c]=vfmaq_f32(sums[c],vld1q_f32(row+k+c*lanes),load_panel_neon(halves+k+c*lanes));
+  float total=vaddvq_f32(vaddq_f32(vaddq_f32(sums[0],sums[1]),vaddq_f32(sums[2],sums[3])));
+  for (;k<depth;++k) total+=row[k]*half_decode(halves[k]);
+  return total;
+}
 #endif
 inline float half_row_dot(const float* row,const uint16_t* halves,size_t depth) {
 #ifdef TQ_FLOAT_X86
   static const bool avx512=__builtin_cpu_supports("avx512f") && !std::getenv("TQ_NO_AVX512");
   if (avx512) return half_row_dot_avx512(row,halves,depth);
+#elif defined(__aarch64__)
+  return half_row_dot_neon(row,halves,depth);
 #endif
   return half_row_dot_scalar(row,halves,depth);
 }

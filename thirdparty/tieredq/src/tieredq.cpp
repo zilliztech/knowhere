@@ -2,14 +2,16 @@
 #include "tieredq/tieredq.h"
 #include "tieredq_layout.h"
 #include "tieredq_basis_panels.h"
+#include "tieredq_centroid_dots.h"
+#include "tieredq_query_decoder.h"
 #include "tieredq_search.h"
 #include "tieredq_io.h"
 #include "tieredq_encode.h"
 #include "tieredq_encode_float.h"
 #include "tieredq_profile.h"
 #include "tieredq_scan_int8.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_train_linalg.h"
+#include "tieredq_train_emeans.h"
 #include "tieredq_train_kmeans.h"
 #include "tieredq_train_stats.h"
 #include "tieredq_train_residuals.h"
@@ -34,7 +36,7 @@
 #include <limits>
 #include <numeric>
 #include <mutex>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <stdexcept>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -48,7 +50,16 @@
 #define TQ_NEON 1
 #endif
 #include "tieredq_scan_groups.h"
+#include "ivf_graph_state.h"
 namespace tq {
+
+namespace tieredq_detail {
+void TieredQAccess::release_encoder(TieredQ& c) { c.encoder_ = std::make_shared<LazyEncoder>(); }
+}  // namespace tieredq_detail
+
+void set_num_threads(size_t threads) { tieredq_detail::set_max_threads(threads); }
+size_t get_num_threads() { return tieredq_detail::max_threads(); }
+
 namespace {
 using tieredq_detail::Layout;
 #ifdef TQ_X86
@@ -62,15 +73,20 @@ using tieredq_detail::save_file;
 using tieredq_detail::load_file;
 void finite_rows(const float* x, size_t n) {
   if (n && !x) bad("null vector data");
-  if (n < 65536 || omp_in_parallel()) {
+  if (n < 65536 || tieredq_detail::in_parallel()) {
     for (size_t i = 0; i < n; ++i) if (!std::isfinite(x[i])) bad("nonfinite vector data");
     return;
   }
   int bad_found = 0;
-#pragma omp parallel for schedule(static) reduction(|:bad_found)
-  for (size_t i = 0; i < n; ++i) {
-    if (!std::isfinite(x[i])) bad_found = 1;
-  }
+  std::mutex reduction_mutex;
+  tieredq_detail::parallel_for_chunks(n, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+    auto local_bad_found = 0;
+    for (size_t i = chunk_begin; i < chunk_end; ++i) {
+      if (!std::isfinite(x[i])) local_bad_found = 1;
+    }
+    std::lock_guard<std::mutex> lock(reduction_mutex);
+    bad_found |= local_bad_found;
+  });
   if (bad_found) bad("nonfinite vector data");
 }
 // ---- Dense float GEMM: C[rows x padded columns] = A[rows x depth] * B (packed panels) ----
@@ -82,13 +98,12 @@ using tieredq_detail::pack_panels;
 void multiply(const float* a, int m, int k, const float* b, int n, float* c) {
   const auto panels = pack_panels(k, n, [&](size_t i, size_t j) { return b[i * n + j]; });
   const size_t width = panels.padded_columns(), blocks = (size_t(m) + BLOCK_ROWS - 1) / BLOCK_ROWS;
-#pragma omp parallel for schedule(dynamic) if(blocks > 1)
-  for (size_t blk = 0; blk < blocks; ++blk) {
+  tieredq_detail::parallel_for_dynamic(blocks, 1, [&](size_t blk) {
     const size_t r0 = blk * BLOCK_ROWS, rows = std::min(BLOCK_ROWS, size_t(m) - r0);
     std::vector<float> wide(rows * width);
     float_matrix(a + r0 * k, rows, k, panels, wide.data(), width);
     for (size_t r = 0; r < rows; ++r) std::copy_n(wide.data() + r * width, n, c + (r0 + r) * n);
-  }
+  }, blocks > 1 ? 0 : 1);
 }
 // Squared-distance argmin via |c|^2 / 2 - <x, c>; ties keep the lowest centroid id.
 uint32_t argmin_centroid(const float* dots, const float* half_norms, size_t k) {
@@ -108,21 +123,20 @@ std::vector<float> half_norms(const std::vector<float>& centroids,size_t k,size_
   const auto exact=exact_half_norms(centroids,k,d);
   return {exact.begin(),exact.end()};
 }
-size_t nearest_centroids(const tieredq_detail::TrainingRows& x, size_t rows, size_t d, const std::vector<float>& centroids,
-                         size_t k, uint32_t* ids, bool track_changes = false) {
+void nearest_centroids(const tieredq_detail::TrainingRows& x, size_t rows, size_t d, const std::vector<float>& centroids,
+                         size_t k, uint32_t* ids) {
   const auto half = half_norms(centroids, k, d);
   const auto& linalg = tieredq_detail::TrainingLinalg::get();
-  size_t changed = 0;
-  // Use single-threaded BLAS sgemm inside OpenMP workers for larger problems (faster than panel GEMM, zero oversubscription).
+  // Use single-threaded BLAS sgemm inside thread pool workers for larger problems (faster than panel GEMM, zero oversubscription).
   if (linalg.gemm && k >= 16 && rows >= 256 && d >= 64) {
     constexpr size_t block_rows = 128;
     const size_t blocks = (rows + block_rows - 1) / block_rows;
-    const tieredq_detail::BlasThreads single_blas(1);
-#pragma omp parallel if(blocks > 1 && !omp_in_parallel()) reduction(+:changed)
-    {
+    std::atomic<size_t> next{0};
+    tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks, blocks > 1 ? 0 : 1), [&](size_t) {
       std::vector<float> dots(std::min(rows, block_rows) * k), buffer;
-#pragma omp for schedule(dynamic)
-      for (size_t blk = 0; blk < blocks; ++blk) {
+      while (true) {
+        const size_t blk = next.fetch_add(1, std::memory_order_relaxed);
+        if (blk >= blocks) break;
         const size_t r0 = blk * block_rows, n = std::min(block_rows, rows - r0);
         const float* rows_ptr = x.block(r0, n, buffer);
         const char transposed = 'T', normal = 'N';
@@ -130,28 +144,22 @@ size_t nearest_centroids(const tieredq_detail::TrainingRows& x, size_t rows, siz
         const float one = 1.0f, zero = 0.0f;
         linalg.gemm(&transposed, &normal, &ik, &in, &id, &one, centroids.data(), &id, rows_ptr, &id, &zero, dots.data(), &ik);
         for (size_t r = 0; r < n; ++r) {
-          const uint32_t next_id = argmin_centroid(dots.data() + r * k, half.data(), k);
-          if (track_changes && ids[r0 + r] != next_id) ++changed;
-          ids[r0 + r] = next_id;
-        }
+          ids[r0 + r] = argmin_centroid(dots.data() + r * k, half.data(), k);
       }
-    }
-    return changed;
+      }
+    });
+    return;
   }
   const auto panels = pack_panels(d, k, [&](size_t i, size_t c) { return centroids[c * d + i]; });
   const size_t width = panels.padded_columns(), blocks = (rows + BLOCK_ROWS - 1) / BLOCK_ROWS;
-#pragma omp parallel for schedule(dynamic) if(blocks > 1 && !omp_in_parallel()) reduction(+:changed)
-  for (size_t blk = 0; blk < blocks; ++blk) {
+  tieredq_detail::parallel_for_dynamic(blocks, 1, [&](size_t blk) {
     const size_t r0 = blk * BLOCK_ROWS, n = std::min(BLOCK_ROWS, rows - r0);
     std::vector<float> dots(n * width), buffer;
     float_matrix(x.block(r0, n, buffer), n, d, panels, dots.data(), width);
     for (size_t r = 0; r < n; ++r) {
-      const uint32_t next_id = argmin_centroid(dots.data() + r * width, half.data(), k);
-      if (track_changes && ids[r0 + r] != next_id) ++changed;
-      ids[r0 + r] = next_id;
+      ids[r0 + r] = argmin_centroid(dots.data() + r * width, half.data(), k);
     }
-  }
-  return changed;
+  }, blocks > 1 ? 0 : 1);
 }
 // Rows per covariance chunk: a d x chunk f64 block (3 MiB at d = 1536) replaces a d x rows copy of the sample.
 constexpr size_t COVARIANCE_CHUNK_ROWS = 256;
@@ -163,13 +171,13 @@ std::vector<double> chunked_covariance(int d, size_t rows, Fill fill) {
   for (size_t r0 = 0; r0 < rows; r0 += COVARIANCE_CHUNK_ROWS) {
     const size_t n = std::min(COVARIANCE_CHUNK_ROWS, rows - r0);
     fill(r0, n, chunk.data());
-#pragma omp parallel for schedule(dynamic)
-    for (int i = 0; i < d; ++i) for (int j = 0; j <= i; ++j) {
+    tieredq_detail::parallel_for_dynamic(d, 1, [&](int i) {
+      for (int j = 0; j <= i; ++j) {
       const double* a = chunk.data() + size_t(i) * n; const double* b = chunk.data() + size_t(j) * n; double s = 0;
-#pragma omp simd reduction(+:s)
       for (size_t r = 0; r < n; ++r) s += a[r] * b[r];
       cov[size_t(j) * d + i] += s;
     }
+    });
   }
   const double alpha = 1.0 / double(rows - 1);
   for (int i = 0; i < d; ++i) for (int j = 0; j <= i; ++j) cov[size_t(i) * d + j] = cov[size_t(j) * d + i] *= alpha;
@@ -339,7 +347,7 @@ bool same_scan_geometry(const TieredQQuery& a,const TieredQQuery& b) {
          std::equal(a.scan_groups.begin(),a.scan_groups.end(),b.scan_groups.begin(),tieredq_detail::same_group);
 }
 } // namespace
-// Tier rotation for other translation units (TieredQRefinement's suffix-only runs).
+// Tier rotation for other translation units.
 std::vector<float> tieredq_detail::seeded_rotation(int n,uint64_t seed) { return rotation(n,seed,tieredq_detail::TrainingLinalg::get()); }
 TieredQConfig TieredQConfig::target_bytes(uint32_t d,uint32_t bytes) {
   if (bytes>UINT32_MAX/8) bad("byte budget overflow"); return target_code_bits(d,bytes*8);
@@ -401,15 +409,14 @@ TieredQ TieredQ::train(TieredQConfig config,const float* sample,size_t rows,uint
       finite_rows(model_rows.data(),model_rows.size());
       model_sample=tieredq_detail::TrainingRows{model_rows.data(),lifted.model_dimensions()};
     }
-    // Additive wide tiers lost up to 0.72 pt R@10 on SIFT1M under L2, so its whitened queries keep Lloyd-Max books (#13).
-    auto c=train_model(model_config,model_sample,rows,config.metric!=TieredQMetric::l2,seed);
+    auto c=train_model(model_config,model_sample,rows,seed);
     c.config_.dimensions=config.dimensions; c.config_.metric=config.metric; c.config_.allocation_power=config.allocation_power;
     c.lift_scale_=lifted.lift_scale_; c.lift_base_map_=std::move(lifted.lift_base_map_);
     c.prepare_lift(); c.validate_model();
     return c;
   }
   finite_rows(sample,product(rows,config.dimensions));
-  return train_model(config,tieredq_detail::TrainingRows{sample,config.dimensions},rows,true,seed);
+  return train_model(config,tieredq_detail::TrainingRows{sample,config.dimensions},rows,seed);
 }
 TieredQ TieredQ::train_sampled(TieredQConfig config,const float* data,size_t count,const uint32_t* sample_ids,
                                size_t sample_rows,uint64_t seed) {
@@ -426,34 +433,38 @@ TieredQ TieredQ::train_sampled(TieredQConfig config,const float* data,size_t cou
     return train(config,gathered.data(),sample_rows,seed);
   }
   const tieredq_detail::TrainingRows rows{data,config.dimensions,sample_ids,{}};
-  if (sample_rows>=512 && !omp_in_parallel()) {
+  if (sample_rows>=512 && !tieredq_detail::in_parallel()) {
     bool all_finite=true;
-#pragma omp parallel for schedule(static) reduction(&:all_finite)
-    for (size_t i=0;i<sample_rows;++i) {
-      if (!all_finite) continue;
-      const float* row=rows.row(i);
-      for (size_t j=0;j<config.dimensions;++j)
-        if (!std::isfinite(row[j])) { all_finite=false; break; }
-    }
+    std::mutex reduction_mutex;
+    tieredq_detail::parallel_for_chunks(sample_rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+      auto local_all_finite = true;
+      for (size_t i = chunk_begin; i < chunk_end; ++i) {
+        if (!local_all_finite) continue;
+        const float* row=rows.row(i);
+        for (size_t j=0;j<config.dimensions;++j)
+          if (!std::isfinite(row[j])) { local_all_finite=false; break; }
+      }
+      std::lock_guard<std::mutex> lock(reduction_mutex);
+      all_finite &= local_all_finite;
+    });
     if (!all_finite) bad("nonfinite vector data");
   } else {
     for (size_t i=0;i<sample_rows;++i) finite_rows(rows.row(i),config.dimensions);
   }
-  if (config.metric==TieredQMetric::inner_product) return train_model(config,rows,sample_rows,true,seed);
+  if (config.metric==TieredQMetric::inner_product) return train_model(config,rows,sample_rows,seed);
   auto model_config=config;
   model_config.metric=TieredQMetric::inner_product;
-  auto c=train_model(model_config,rows.normalized(sample_rows),sample_rows,config.metric!=TieredQMetric::l2,seed);
+  auto c=train_model(model_config,rows.normalized(sample_rows),sample_rows,seed);
   c.config_.metric=config.metric; c.config_.allocation_power=config.allocation_power;
   c.prepare_lift(); c.validate_model();
   return c;
 }
 // Inner-product training on model-space rows, which the caller has checked to be finite.
-TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::TrainingRows& sample,size_t rows,bool additive_wide_tiers,uint64_t seed) {
+TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::TrainingRows& sample,size_t rows,uint64_t seed) {
   const int d=int(config.dimensions), n=int(rows); const unsigned k=config.num_centroids;
   tieredq_detail::StageProfile profile;
   const auto& linalg=tieredq_detail::TrainingLinalg::get();
   TieredQ c; c.config_=config;
-  tieredq_detail::TrainingRng rng(seed); auto initial=rng.choice(rows,k);
   // Materialize scattered/normalized training rows once when within a bounded 256 MiB footprint so k-means and
   // covariance read contiguous rows instead of re-gathering on every iteration.
   constexpr size_t max_gathered_floats=64*1024*1024;
@@ -462,15 +473,13 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   if (k>1 && (sample.ids || !sample.norms.empty()) && product(rows,size_t(d))<=max_gathered_floats) {
     gathered.resize(product(rows,size_t(d)));
     sample.visit([&](auto value) {
-#pragma omp parallel for schedule(static) if(rows>=512 && !omp_in_parallel())
-      for (size_t i=0;i<rows;++i)
+      tieredq_detail::parallel_for(rows, [&](size_t i) {
         for (int j=0;j<d;++j) gathered[i*size_t(d)+size_t(j)]=value(i,size_t(j));
+      }, rows>=512 ? 0 : 1);
     });
     active_sample=tieredq_detail::TrainingRows{gathered.data(),size_t(d),nullptr,{}};
   }
   std::vector<float> centroids(product(k,d));
-  std::vector<float> buffer;
-  for (unsigned j=0;j<k;++j) std::copy_n(active_sample.block(initial[j],1,buffer),d,centroids.data()+size_t(j)*d);
   std::vector<uint32_t> ids(rows,UINT32_MAX);
   profile.mark("init");
   if (k==1) {
@@ -478,14 +487,15 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     active_sample.visit([&](auto value) { tieredq_detail::update_centroids_with(value,rows,d,ids.data(),centroids); });
     profile.mark("kmeans_update");
   } else {
-    constexpr int kmeans_iterations=20;
-    for (int it=0;it<kmeans_iterations;++it) {
-      const size_t changed=nearest_centroids(active_sample,rows,d,centroids,k,ids.data(),it>0);
-      profile.mark("kmeans_assign");
-      if (it>0 && !changed) break;
-      active_sample.visit([&](auto value) { tieredq_detail::update_centroids_with(value,rows,d,ids.data(),centroids); });
-      profile.mark("kmeans_update");
-    }
+    const auto source=[&](const uint32_t* positions,size_t count,float* out) {
+      active_sample.visit([&](auto value) {
+        tieredq_detail::parallel_for(count, [&](size_t i) {
+          for (int j=0;j<d;++j) out[i*size_t(d)+size_t(j)]=value(positions[i],size_t(j));
+        }, count>=1024 ? 0 : 1);
+      });
+    };
+    centroids=tieredq_detail::EmeansTrainer(source,rows,size_t(d),k,seed,tieredq_detail::codec_emeans_epochs).train();
+    profile.mark("kmeans_train");
   }
   const bool spectral_stats=!std::getenv("TQ_REFERENCE_STATS");
   bool use_parallel_fp64_pca=false;
@@ -494,21 +504,25 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   constexpr int parallel_fp64_min_dimensions=512;
   constexpr int parallel_fp64_min_workers=8;
   use_parallel_fp64_pca=linalg.syrk && linalg.eigen && __builtin_cpu_supports("avx512f") &&
-                        d>=parallel_fp64_min_dimensions && !omp_in_parallel() &&
-                        omp_get_max_threads()>=parallel_fp64_min_workers;
+                        d>=parallel_fp64_min_dimensions && !tieredq_detail::in_parallel() &&
+                        int(tieredq_detail::max_threads())>=parallel_fp64_min_workers;
 #endif
   const bool use_fp32_pca=spectral_stats && linalg.syrk_f32 && linalg.eigen_f32 && d>256 && rows>=4096 &&
                           !std::getenv("TQ_TRAIN_DUMP") && !use_parallel_fp64_pca;
   std::vector<double> residual,mean,cov;
   std::vector<float> cov_f32;
-  if (k>1) nearest_centroids(active_sample,rows,d,centroids,k,ids.data());
+  if (k>1) {
+    nearest_centroids(active_sample,rows,d,centroids,k,ids.data());
+    // E-means sums in FP32. Exact FP64 means keep rounding noise out of the residuals of duplicate rows, where it would
+    // pass for observed variance.
+    active_sample.visit([&](auto value) { tieredq_detail::update_centroids_with(value,rows,d,ids.data(),centroids); });
+  }
   profile.mark("kmeans_assign");
   if (use_fp32_pca) {
     active_sample.visit([&](auto value) {
       constexpr size_t col_tile=16;
       mean.assign(d,0);
-#pragma omp parallel for schedule(static) if(!omp_in_parallel())
-      for (size_t blk=0;blk<(size_t(d)+col_tile-1)/col_tile;++blk) {
+      tieredq_detail::parallel_for((size_t(d)+col_tile-1)/col_tile, [&](size_t blk) {
         const size_t begin=blk*col_tile,width=std::min(col_tile,size_t(d)-begin);
         std::array<double,col_tile> sums{};
         for (size_t i=0;i<rows;++i) {
@@ -516,19 +530,19 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
           for (size_t j=0;j<width;++j) sums[j]+=double(value(i,begin+j))-cen[j];
         }
         for (size_t j=0;j<width;++j) mean[begin+j]=sums[j]/double(rows);
-      }
+      });
       std::vector<float> mean_f32(d);
       for (int j=0;j<d;++j) mean_f32[j]=float(mean[j]);
       profile.mark("residual");
-      const tieredq_detail::BlasThreads blas_threads;
-      cov_f32=linalg.covariance_chunked_f32(d,rows,[&](size_t r0,size_t cn,float* out) {
-#pragma omp parallel for schedule(static) if(!omp_in_parallel())
-        for (size_t i=0;i<cn;++i) {
+      const bool parallel_covariance=linalg.supports_worker_blas();
+      const auto fill=[&](size_t r0,size_t cn,float* out) {
+        tieredq_detail::parallel_for(cn, [&](size_t i) {
           const float* cen=centroids.data()+size_t(ids[r0+i])*size_t(d);
           float* dst=out+i*size_t(d);
           for (int j=0;j<d;++j) dst[j]=(value(r0+i,size_t(j))-cen[j])-mean_f32[j];
-        }
-      });
+        });
+      };
+      cov_f32=parallel_covariance ? linalg.covariance_parallel_f32(d,rows,fill) : linalg.covariance_chunked_f32(d,rows,fill);
     });
   } else if (spectral_stats && linalg.syrk && linalg.small_covariance(d)) {
     auto centered=active_sample.visit([&](auto value) {
@@ -541,8 +555,7 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     active_sample.visit([&](auto value) {
       constexpr size_t col_tile=16;
       mean.assign(d,0);
-#pragma omp parallel for schedule(static) if(rows*size_t(d)>=65536 && !omp_in_parallel())
-      for (size_t blk=0;blk<(size_t(d)+col_tile-1)/col_tile;++blk) {
+      tieredq_detail::parallel_for((size_t(d)+col_tile-1)/col_tile, [&](size_t blk) {
         const size_t begin=blk*col_tile,width=std::min(col_tile,size_t(d)-begin);
         std::array<double,col_tile> sums{};
         for (size_t i=0;i<rows;++i) {
@@ -550,17 +563,14 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
           for (size_t j=0;j<width;++j) sums[j]+=double(value(i,begin+j))-cen[j];
         }
         for (size_t j=0;j<width;++j) mean[begin+j]=sums[j]/double(rows);
-      }
+      }, rows*size_t(d)>=65536 ? 0 : 1);
       profile.mark("residual");
-      const bool parallel_covariance=use_parallel_fp64_pca && tieredq_detail::BlasThreads::can_limit() &&
-                                     linalg.covariance_gemm==&dgemm_;
-      const tieredq_detail::BlasThreads blas_threads(parallel_covariance ? 1 : tieredq_detail::query_blas_threads());
+      const bool parallel_covariance=use_parallel_fp64_pca && linalg.supports_worker_dgemm();
       auto fill=[&](size_t r0,size_t cn,double* out) {
-#pragma omp parallel for schedule(static) if(!omp_in_parallel())
-        for (size_t i=0;i<cn;++i) {
+        tieredq_detail::parallel_for(cn, [&](size_t i) {
           const float* cen=centroids.data()+size_t(ids[r0+i])*size_t(d);
           for (int j=0;j<d;++j) out[i*size_t(d)+size_t(j)]=(double(value(r0+i,size_t(j)))-cen[j])-mean[j];
-        }
+        });
       };
       if (parallel_covariance)
         cov=linalg.covariance_parallel(d,rows,fill);
@@ -605,7 +615,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   if (use_fp32_eigen) {
     std::vector<float> evals_f32(d);
     int lwork=-1,liwork=-1,info=0,iquery=0; float fquery=0;
-    const tieredq_detail::BlasThreads blas_threads;
     linalg.eigen_f32(&vectors,&lower,&d,cov_f32.data(),&d,evals_f32.data(),&fquery,&lwork,&iquery,&liwork,&info);
     if (info) bad("PCA workspace failed"); lwork=int(fquery); liwork=iquery;
     std::vector<float> fwork(lwork); std::vector<int> iwork(liwork);
@@ -615,7 +624,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   } else {
     tieredq_detail::dump_training_stage("covariance.f64",cov);
     int lwork=-1,liwork=-1,info,iquery; double query;
-    const tieredq_detail::BlasThreads blas_threads(tieredq_detail::query_blas_threads());
     linalg.eigen(&vectors,&lower,&d,cov.data(),&d,eigenvalues.data(),&query,&lwork,&iquery,&liwork,&info);
     if (info) bad("PCA workspace failed"); lwork=int(query); liwork=iquery;
     std::vector<double> work(lwork); std::vector<int> iwork(liwork);
@@ -630,22 +638,13 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   tieredq_detail::DistortionTable gaussian{1};
   for (unsigned b=1;b<=tieredq_detail::widest_code_bits;++b) { c.levels_[b]=tieredq_detail::gaussian_codebooks()[b]; gaussian[b]=tieredq_detail::distortion(c.levels_[b]); }
   auto additive_gaussian=gaussian; additive_gaussian[tieredq_detail::split_code_bits]=tieredq_detail::distortion(additive);
-  // Automatic max_scan_bits keeps fast IP/cosine models below fine-section widths: RaBitQ's 4-bit recall on OpenAI then took
-  // -0.3/+1.2% code bits and ran 1.4-1.7x faster (#13). Budgets above that per rank still get the width they need.
-  const bool fast_additive=config.target_mode==TieredQIndexMode::fast && additive_wide_tiers;
-  if (!config.max_scan_bits)
-    config.max_scan_bits=fast_additive
-        ? std::max(tieredq_detail::additive_wide_max_bits,(config.code_bits+uint32_t(d)-1)/uint32_t(d))
-        : tieredq_detail::widest_code_bits;
-  // Fine tiers (#26, #31, #80) refine the prefix book: additive for fast IP/cosine targets, and Lloyd-Max for full
-  // IP/cosine targets (exact fast scores) and L2 (whose wide tiers stay Lloyd-Max).
-  const bool lloyd_max_fine=!fast_additive;
-  const bool fine_possible=config.max_scan_bits>=tieredq_detail::additive_wide_max_bits;
+  if (!config.max_scan_bits) config.max_scan_bits=tieredq_detail::widest_code_bits;
+  const bool fine_possible=config.max_scan_bits>=tieredq_detail::min_fine_prefix_bits;
   const bool fine_tiers=fine_possible && config.fine_tiers && config.max_tier_bits>config.max_scan_bits;
   tieredq_detail::AllocationModel allocation{std::vector<double>(d),std::vector<uint32_t>(d),std::vector(d,gaussian)};
   for (int j=0;j<d;++j) {
     allocation.variance[j]=eigenvalues[d-1-j];
-    allocation.cap[j]=uint32_t(j)<config.wide_dims ? config.max_scan_bits : std::min<uint32_t>(config.max_scan_bits,6);
+    allocation.cap[j]=uint32_t(j)<config.wide_dims ? config.max_scan_bits : std::min<uint32_t>(config.max_scan_bits,tieredq_detail::min_fine_prefix_bits);
   }
   auto bits=tieredq_detail::greedy_allocation(allocation,config.code_bits,false);
   // Allocation uses variance^1.5 instead of the MSE-optimal variance by default from 1 bit per dimension up: for
@@ -676,23 +675,7 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     auto fast=tieredq_detail::exact_lookup_allocation(weighted.variance,additive_gaussian,limit,config.max_scan_bits);
     if (fast.additive_three) c.levels_[3]=additive;
     bits=std::move(fast.bits);
-  } else if (fast_target && additive_wide_tiers) {
-    // Wide tiers use additive books so every code scores through nibble tables (#13). Allocation sees their distortion.
-    for (auto& table:weighted.error) {
-      table[tieredq_detail::split_code_bits]=tieredq_detail::distortion(additive);
-      for (unsigned b=tieredq_detail::lookup_code_bits+1;b<=tieredq_detail::widest_code_bits;++b)
-        table[b]=tieredq_detail::distortion(tieredq_detail::additive_wide_codebook(b));
-    }
-    c.levels_[tieredq_detail::split_code_bits]=additive;
-    for (unsigned b=tieredq_detail::lookup_code_bits+1;b<=tieredq_detail::widest_code_bits;++b)
-      c.levels_[b]=tieredq_detail::additive_wide_codebook(b);
-    bits=tieredq_detail::additive_wide_allocation(weighted,config.code_bits);
-    if (fine_tiers) {
-      auto books=tieredq_detail::fine_codebooks(tieredq_detail::additive_wide_codebook(config.max_scan_bits),config.max_scan_bits);
-      if (auto fine=tieredq_detail::additive_fine_allocation(weighted,books,config.max_tier_bits,config.wide_dims,config.code_bits))
-        use_fine_tiers(std::move(*fine),std::move(books));
-    }
-  } else if (fine_tiers && lloyd_max_fine) {
+  } else if (fine_tiers) {
     auto books=tieredq_detail::fine_codebooks(c.levels_[config.max_scan_bits],config.max_scan_bits);
     if (auto fine=tieredq_detail::lloyd_max_fine_allocation(weighted,books,config.max_tier_bits,config.wide_dims,config.code_bits))
       use_fine_tiers(std::move(*fine),std::move(books));
@@ -725,16 +708,14 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   std::vector<float> basis=pca_basis;
   profile.mark("basis");
   {
-    const tieredq_detail::BlasThreads single_blas(1);
-#pragma omp parallel for schedule(dynamic) if(config.rotate_tiers && c.tiers_.size()>1 && !omp_in_parallel())
-    for (size_t ti=0;ti<c.tiers_.size();++ti) {
+    tieredq_detail::parallel_for_dynamic(c.tiers_.size(), 1, [&](size_t ti) {
       const auto& t=c.tiers_[ti];
       const int width=int(t.dimensions);
       std::vector<float> q(product(width,width),0);
       if (config.rotate_tiers) q=rotation(width,seed,linalg);
       else for (int j=0;j<width;++j) q[size_t(j)*width+j]=1;
       rotations[ti]=std::move(q);
-    }
+    }, config.rotate_tiers && c.tiers_.size()>1 ? 0 : 1);
   }
   profile.mark("tier_rotation");
   for (size_t ti=0;ti<c.tiers_.size();++ti) {
@@ -866,7 +847,7 @@ void TieredQ::encode_block(const float* rows,size_t count,uint8_t* out,float* co
   (void)profile;
   encode_rows(rows,count,out,corrections);
 }
-// Each OpenMP worker runs row-order-invariant float_matrix on a cache-resident row block, then immediately quantizes
+// Each thread pool worker runs row-order-invariant float_matrix on a cache-resident row block, then immediately quantizes
 // that block with its persistent workspace (batch-size invariant, zero per-block threshold rebuilds).
 void TieredQ::encode_rows(const float* rows,size_t count,uint8_t* out,float* corrections) const {
   if (!count) return;
@@ -876,16 +857,17 @@ void TieredQ::encode_rows(const float* rows,size_t count,uint8_t* out,float* cor
   const tieredq_detail::EncodingModel model{d,centroids_,mean_,sigma_,levels_,tiers_,config_.scale_search_stride};
   const auto& encoder=encoder_->get([&] { return build_encoder(); });
   const size_t fused_stride=encoder.fused_panels.padded_columns(),pstride=encoder.projection_stride();
-  const TieredQKernel kernel=kernel_available(TieredQKernel::neon) ? TieredQKernel::neon : TieredQKernel::automatic;
+  constexpr TieredQKernel kernel=TieredQKernel::automatic;
   tieredq_detail::StageProfile profile("tieredq_encode_worker_seconds");
 
   constexpr size_t worker_block_rows=64;
   const size_t blocks=(count+worker_block_rows-1)/worker_block_rows;
-  const bool nested_parallel=omp_in_parallel();
+  const bool nested_parallel=tieredq_detail::in_parallel();
   std::exception_ptr failure;
+  std::mutex failure_mutex;
 
-#pragma omp parallel if(!nested_parallel && blocks>1)
-  {
+  std::atomic<size_t> next{0};
+  tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks, !nested_parallel && blocks>1 ? 0 : 1), [&](size_t) {
     tieredq_detail::StageProfile local_profile("tieredq_encode_worker_seconds",&profile);
     const size_t max_blk=std::min(count,worker_block_rows);
     std::vector<float> lifted,fused(product(max_blk,fused_stride));
@@ -894,8 +876,9 @@ void TieredQ::encode_rows(const float* rows,size_t count,uint8_t* out,float* cor
     tieredq_detail::EncodingWorkspace work(model,encoder.codebooks.get());
     local_profile.mark("workspace");
 
-#pragma omp for schedule(dynamic)
-    for (size_t blk=0;blk<blocks;++blk) {
+    while (true) {
+      const size_t blk = next.fetch_add(1, std::memory_order_relaxed);
+      if (blk >= blocks) break;
       try {
         const size_t r0=blk*worker_block_rows,cn=std::min(worker_block_rows,count-r0);
         const float* chunk_rows=rows+r0*in_d;
@@ -933,11 +916,11 @@ void TieredQ::encode_rows(const float* rows,size_t count,uint8_t* out,float* cor
         }
         local_profile.mark("quantization_correction");
       } catch (...) {
-#pragma omp critical(tieredq_encode_failure)
+        std::lock_guard<std::mutex> lock(failure_mutex);
         { if (!failure) failure=std::current_exception(); }
-      }
     }
-  }
+    }
+  });
   if (failure) std::rethrow_exception(failure);
 }
 void TieredQ::encode(const float* rows,size_t count,uint8_t* out,float* corrections) const {
@@ -969,77 +952,43 @@ TieredQQuery TieredQ::model_query(const float* vector) const {
   return q;
 }
 namespace {
-// Queries per projection tile and interleaved centroid reductions; tiles share each basis row and run
-// centroid dots across query lanes. Every output keeps its per-query summation order (input dimensions
-// ascending), so batching never changes a weight or score.
-constexpr size_t query_weight_tile=8,query_centroid_chains=4;
-template<size_t Chains>
-void centroid_dot_tile(const float* lanes,const float* centroids,size_t d,size_t first,float (&dots)[Chains][query_weight_tile]) {
-  for (auto& chain:dots) std::fill(std::begin(chain),std::end(chain),0.0f);
-  for (size_t i=0;i<d;++i) {
-    const float* lane=lanes+i*query_weight_tile;
-    for (size_t chain=0;chain<Chains;++chain) {
-      const float value=centroids[(first+chain)*d+i];
-      for (size_t row=0;row<query_weight_tile;++row) dots[chain][row]+=lane[row]*value;
-    }
-  }
-}
+// Queries per projection tile; tiles share each basis row and run centroid dots across query lanes. Every output keeps
+// its per-query summation order (input dimensions ascending), so batching never changes a weight or score.
+constexpr size_t query_weight_tile=tieredq_detail::centroid_query_lanes;
 } // namespace
 void TieredQ::set_query_decoder(QueryDecoder decoder) const {
+  if (manifolds()>1) bad("query decoder is not supported for multi-manifold models");
   if (fast_prefix_bits_)
     bad("query decoder applies to the code the index scans; this model scans a fine-tier prefix");
   const size_t m=coded_dimensions(),d=model_dimensions(),c=config_.num_centroids;
-  if (decoder.basis.size()!=d*m || decoder.centroids.size()!=c*d || decoder.corr_dirs.size()!=c*d ||
+  const bool bad_axes=(decoder.basis_rows && (decoder.basis_rows!=d || decoder.basis_cols!=m)) ||
+                      (decoder.centroids_rows && (decoder.centroids_rows!=c || decoder.centroids_cols!=d)) ||
+                      (decoder.corr_dirs_rows && (decoder.corr_dirs_rows!=c || decoder.corr_dirs_cols!=d));
+  if (bad_axes || decoder.basis.size()!=d*m || decoder.centroids.size()!=c*d || decoder.corr_dirs.size()!=c*d ||
       decoder.scale.size()!=m || decoder.offset.size()!=m)
     bad("query decoder shape mismatch: expected basis ("+std::to_string(d)+", "+std::to_string(m)+
         "), centroids ("+std::to_string(c)+", "+std::to_string(d)+"), corr_dirs ("+std::to_string(c)+", "+
         std::to_string(d)+"), scale ("+std::to_string(m)+",), offset ("+std::to_string(m)+",)");
-  query_decoder_=std::make_shared<const QueryDecoder>(std::move(decoder));
-}
-// Learned query side: weights_r = (B'^T q)_r * scale_r * sigma_r multiply the stored levels (times the row
-// factor, as in score()); the constant sum_r (B'^T q)_r (scale_r * mean_r + offset_r) and <q, C'[id]> form the
-// centroid scores; <q, U'[id]> weights the stored correction. Scan kernels are unchanged.
-void TieredQ::project_query_tile_learned(const QueryDecoder& dec,const float* vectors,size_t rows,TieredQQuery* out) const {
-  const size_t m=coded_dimensions(),d=model_dimensions(),centroids=config_.num_centroids;
-  for (size_t row=0;row<rows;++row) {
-    const float* q=vectors+row*d;
-    std::vector<float> projected(m,0);
-    for (size_t i=0;i<d;++i) {
-      const float value=q[i]; const float* basis=dec.basis.data()+i*m;
-      for (size_t j=0;j<m;++j) projected[j]+=value*basis[j];
-    }
-    auto& t=out[row];
-    t.weights.resize(m);
-    double constant=0;
-    for (size_t r=0;r<m;++r) {
-      t.weights[r]=projected[r]*dec.scale[r]*sigma_[r];
-      constant+=double(projected[r])*(double(dec.scale[r])*mean_[r]+dec.offset[r]);
-    }
-    t.centroid_scores.assign(centroids,0); t.correction_weights.assign(centroids,0);
-    for (size_t id=0;id<centroids;++id) {
-      const float* cen=dec.centroids.data()+id*d; const float* dir=dec.corr_dirs.data()+id*d;
-      float dot=0,cdot=0;
-      for (size_t i=0;i<d;++i) { dot+=q[i]*cen[i]; cdot+=q[i]*dir[i]; }
-      t.centroid_scores[id]=float(dot+constant);
-      t.correction_weights[id]=cdot;
-    }
-  }
+  query_decoder_=std::make_shared<const tieredq_detail::PackedQueryDecoder>(
+      tieredq_detail::pack_query_decoder(std::move(decoder),d,sigma_,mean_));
 }
 void TieredQ::project_query_tile(const float* vectors,size_t rows,TieredQQuery* out) const {
-  if (const auto decoder=query_decoder_) { project_query_tile_learned(*decoder,vectors,rows,out); return; }
+  if (const auto decoder=query_decoder_) { tieredq_detail::project_learned_queries(*decoder,vectors,rows,out); return; }
+  std::array<float,query_weight_tile> correction;
+  project_query_ranks(vectors,rows,out,correction.data());
+  tieredq_detail::for_each_centroid_dot(vectors,rows,centroids_.data(),config_.num_centroids,model_dimensions(),
+      [&](size_t id,size_t row,float dot) { set_centroid_terms(id,dot,correction[row],out[row]); });
+}
+void TieredQ::set_centroid_terms(size_t id,float dot,float correction,TieredQQuery& query) const {
+  const float norm=2*centroid_half_norms_[id];
+  query.centroid_scores[id]=dot+correction;
+  query.correction_weights[id]=norm>0 ? dot/norm : 0;
+}
+void TieredQ::project_query_ranks(const float* vectors,size_t rows,TieredQQuery* out,float* correction) const {
   const size_t m=coded_dimensions(),d=model_dimensions(),centroids=config_.num_centroids;
   std::vector<float> transformed(rows*m,0);
-  if (!basis_half_.empty())
-    tieredq_detail::project_basis_panels({basis_half_.data(),d,m,nullptr,vectors,d,transformed.data(),m},rows);
-  else for (size_t i=0;i<d;++i) {
-    const float* basis=basis_.data()+i*m;
-    for (size_t row=0;row<rows;++row) {
-      const float value=vectors[row*d+i];
-      float* projected=transformed.data()+row*m;
-      for (size_t j=0;j<m;++j) projected[j]+=value*basis[j];
-    }
-  }
-  std::array<float,query_weight_tile> correction{};
+  tieredq_detail::project_basis_panels({basis_half_.data(),d,m,nullptr,vectors,d,transformed.data(),m},rows);
+  std::fill_n(correction,rows,0.0f);
   for (size_t row=0;row<rows;++row) {
     const float* projected=transformed.data()+row*m;
     auto& q=out[row];
@@ -1050,26 +999,6 @@ void TieredQ::project_query_tile(const float* vectors,size_t rows,TieredQQuery* 
   }
   for (size_t row=0;row<rows;++row) {
     out[row].centroid_scores.assign(centroids,0); out[row].correction_weights.assign(centroids,0);
-  }
-  std::vector<float> lanes(d*query_weight_tile,0); // input dimension major, zero padded query lanes
-  for (size_t row=0;row<rows;++row) for (size_t i=0;i<d;++i) lanes[i*query_weight_tile+row]=vectors[row*d+i];
-  auto finish=[&](size_t id,const float* dots) {
-    const float norm=2*centroid_half_norms_[id];
-    for (size_t row=0;row<rows;++row) {
-      out[row].centroid_scores[id]=dots[row]+correction[row];
-      out[row].correction_weights[id]=norm>0 ? dots[row]/norm : 0;
-    }
-  };
-  size_t id=0;
-  for (;id+query_centroid_chains<=centroids;id+=query_centroid_chains) {
-    float dots[query_centroid_chains][query_weight_tile];
-    centroid_dot_tile(lanes.data(),centroids_.data(),d,id,dots);
-    for (size_t chain=0;chain<query_centroid_chains;++chain) finish(id+chain,dots[chain]);
-  }
-  for (;id<centroids;++id) {
-    float dots[1][query_weight_tile];
-    centroid_dot_tile(lanes.data(),centroids_.data(),d,id,dots);
-    finish(id,dots[0]);
   }
 }
 TieredQQuery TieredQ::query_weights(const float* vector) const {
@@ -1117,24 +1046,22 @@ void TieredQ::gemm_rows(const float* a,size_t rows,size_t inner,const float* b,s
   const int n_rows=int(rows),ki=int(inner),wi=int(width);
   const float one=1,zero=0;
   const char normal='N';
-  const tieredq_detail::BlasThreads threads(tieredq_detail::query_blas_threads());
   tieredq_detail::TrainingLinalg::get().gemm(&normal,&normal,&wi,&n_rows,&ki,&one,b,&wi,a,&ki,&zero,out,&wi);
 }
 const std::vector<float>& TieredQ::gemm_basis() const {
-  if (auto cached=std::atomic_load(&gemm_basis_)) return *cached;
+  if (auto cached=gemm_basis_.load()) return *cached;
   static std::mutex build_mutex;
   std::lock_guard<std::mutex> lock(build_mutex);
-  if (auto cached=std::atomic_load(&gemm_basis_)) return *cached;
+  if (auto cached=gemm_basis_.load()) return *cached;
   const size_t d=model_dimensions(),m=coded_dimensions(),c=config_.num_centroids,width=m+c;
   std::vector<float> right(d*width);  // [basis | centroids^T] in model space
   for (size_t i=0;i<d;++i) {
     for (size_t r=0;r<m;++r)
-      right[i*width+r]=basis_half_.empty() ? basis_[i*m+r]
-                                           : tieredq_detail::half_decode(basis_half_[tieredq_detail::basis_panel_position(d,i,r)]);
+      right[i*width+r]=basis_value(i*m+r);
     for (size_t id=0;id<c;++id) right[i*width+m+id]=centroids_[id*d+i];
   }
   std::shared_ptr<const std::vector<float>> frozen=std::make_shared<const std::vector<float>>(fuse_query_columns(std::move(right),width));
-  std::atomic_store(&gemm_basis_,frozen);
+  gemm_basis_.store(frozen);
   return *frozen;
 }
 std::vector<TieredQQuery> TieredQ::query_weights_gemm(const float* vectors,size_t rows) const {
@@ -1170,10 +1097,9 @@ std::vector<TieredQQuery> TieredQ::model_query_weights(const float* vectors,size
   finite_rows(vectors,product(rows,model_dimensions()));
   std::vector<TieredQQuery> queries(rows);
   const size_t tile=tieredq_detail::query_tile_height(rows,query_weight_tile),tiles=(rows+tile-1)/tile;
-  const size_t workers=std::max<size_t>(1,std::min(tiles,size_t(omp_get_max_threads())));
+  const size_t workers=std::max<size_t>(1,std::min(tiles,tieredq_detail::max_threads()));
   std::exception_ptr failure; std::mutex failure_mutex;
-#pragma omp parallel for schedule(static) num_threads(workers) if(tiles>1 && !omp_in_parallel())
-  for (size_t index=0;index<tiles;++index) {
+  tieredq_detail::parallel_for(tiles, [&](size_t index) {
     try {
       const size_t first=index*tile;
       project_query_tile(vectors+first*model_dimensions(),std::min(tile,rows-first),queries.data()+first);
@@ -1181,7 +1107,7 @@ std::vector<TieredQQuery> TieredQ::model_query_weights(const float* vectors,size
       std::lock_guard<std::mutex> lock(failure_mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, tiles>1 ? workers : 1);
   if (failure) std::rethrow_exception(failure);
   return queries;
 }
@@ -1210,12 +1136,16 @@ void TieredQ::score(const uint8_t* payload,size_t count,const TieredQQuery& q,fl
   if (q.lut.size()!=expected) bad("query LUT size mismatch");
   if (!q.scan_groups.empty() && !tieredq_detail::scan_groups_match(tiers_,q))
     bad("query scan group mismatch");
-  if (kernel==TieredQKernel::automatic) kernel=kernel_available(TieredQKernel::avx512) ? TieredQKernel::avx512 : kernel_available(TieredQKernel::avx2) ? TieredQKernel::avx2 : TieredQKernel::scalar;
+  if (kernel==TieredQKernel::automatic) kernel=kernel_available(TieredQKernel::avx512) ? TieredQKernel::avx512 : kernel_available(TieredQKernel::avx2) ? TieredQKernel::avx2 : kernel_available(TieredQKernel::neon) ? TieredQKernel::neon : TieredQKernel::scalar;
   if (!kernel_available(kernel)) bad("requested scoring kernel is unavailable");
   if (has_three_byte_codes(tiers_)) kernel=TieredQKernel::scalar;
   if (!count) return;
   const size_t stride=bytes_per_vector();
   size_t begin=0;
+#ifdef TQ_NEON
+  if (kernel==TieredQKernel::neon)
+    begin=tieredq_detail::scan_neon_rows(payload,count,stride,tiers_,q,layout,config_.num_centroids,scores);
+#endif
 #ifdef TQ_X86
   if (kernel==TieredQKernel::avx512) {
     begin=scan16<false,4>(payload,count,stride,code_bytes(),tiers_,q,layout,config_.num_centroids,scores);
@@ -1250,11 +1180,10 @@ void TieredQ::validate_model() const {
   const size_t tables=(fast_prefix_bits_ ? tieredq_detail::widest_fine_code_bits : tieredq_detail::widest_code_bits)+1;
   if (!m || m>d || tiers_.empty() || tiers_.size()>tieredq_detail::widest_fine_code_bits || levels_.size()!=tables)
     bad("invalid model layout");
-  if (fast_prefix_bits_ && (fast_prefix_bits_<tieredq_detail::additive_wide_max_bits || fast_prefix_bits_>tieredq_detail::widest_code_bits ||
+  if (fast_prefix_bits_ && (fast_prefix_bits_<tieredq_detail::min_fine_prefix_bits || fast_prefix_bits_>tieredq_detail::widest_code_bits ||
       tiers_.front().bits<=fast_prefix_bits_))
     bad("invalid fine-tier prefix");
-  if (!basis_.empty() && !basis_half_.empty()) bad("model holds two basis encodings");
-  const bool basis_shape=basis_half_.empty() ? basis_.size()==product(d,m) :
+  const bool basis_shape=
       basis_half_.size()==tieredq_detail::basis_panel_size(d,m) && tieredq_detail::basis_panel_padding_zero(basis_half_,d,m);
   if (centroids_.size()!=product(config_.num_centroids,d) || !basis_shape || mean_.size()!=m) bad("invalid model array shape");
   uint32_t rank=0; uint64_t offset=0;
@@ -1267,7 +1196,7 @@ void TieredQ::validate_model() const {
   if (!levels_[0].empty()) bad("invalid zero-bit table");
   for (unsigned b=1;b<levels_.size();++b) if (levels_[b].size()!=(size_t(1)<<b) || !std::is_sorted(levels_[b].begin(),levels_[b].end())) bad("invalid Lloyd-Max table");
   for (float s:sigma_) if (!(s>0) || !std::isfinite(s)) bad("invalid sigma");
-  for (const std::vector<float>* a:{&centroids_.get(),&basis_.get(),&mean_}) finite_rows(a->data(),a->size());
+  for (const std::vector<float>* a:{&centroids_.get(),&mean_}) finite_rows(a->data(),a->size());
   for (uint16_t v:basis_half_) if (!std::isfinite(tieredq_detail::half_decode(v))) bad("nonfinite model");
   for (const auto& a:levels_) finite_rows(a.data(),a.size());
 }
@@ -1275,15 +1204,13 @@ std::vector<uint8_t> TieredQ::serialize() const {
   if (!manifolds_.empty()) return serialize_multi_manifold();
   validate_model(); Writer w;
   w.u32(config_.dimensions); w.u32(config_.code_bits); w.u32(config_.num_centroids);
-  const bool half_basis=!basis_half_.empty();
   const bool metric=config_.metric!=TieredQMetric::inner_product;
-  if (metric && !half_basis) bad("metric models need a binary16 basis");
-  w.u32(config_.rotate_tiers); w.u32(metric ? metric_model_format : half_basis ? model_format : fp32_basis_model_format);
+  w.u32(config_.rotate_tiers); w.u32(metric ? metric_model_format : model_format);
   w.u32(uint32_t(code_bytes())); w.u32(uint32_t(bytes_per_vector()));
   w.u32(uint32_t(tiers_.size()));
   for (const auto& t:tiers_) { w.u32(t.start); w.u32(t.dimensions); w.u32(t.bits); w.u32(t.scale_group); w.u32(t.bit_offset); }
   w.floats(centroids_);
-  if (half_basis) w.halves(tieredq_detail::basis_rows_from_panels(basis_half_,model_dimensions(),coded_dimensions())); else w.floats(basis_);
+  w.halves(tieredq_detail::basis_rows_from_panels(basis_half_,model_dimensions(),coded_dimensions()));
   w.floats(mean_); w.floats(sigma_);
   w.u32(uint32_t(levels_.size())); for (const auto& l:levels_) w.floats(l);
   // Fine-tier models (#26) alone hold the wider tables, followed by their prefix width.
@@ -1306,10 +1233,22 @@ TieredQ TieredQ::prefix_view(std::vector<TieredQTier> tiers) const {
   view.config_.dimensions=config_.dimensions; view.config_.num_centroids=config_.num_centroids;
   view.config_.rotate_tiers=config_.rotate_tiers; view.config_.metric=config_.metric;
   view.config_.code_bits=0;
-  for (const auto& t:tiers) view.config_.code_bits+=t.dimensions*t.bits;
+  size_t scan_dims=0;
+  for (const auto& t:tiers) {
+    view.config_.code_bits+=t.dimensions*t.bits;
+    scan_dims=std::max<size_t>(scan_dims,size_t(t.start)+t.dimensions);
+  }
+  const size_t full_dims=coded_dimensions();
   view.tiers_=std::move(tiers);
   view.fast_prefix_bits_=0;
   view.levels_.resize(tieredq_detail::widest_code_bits+1);
+  if (scan_dims<full_dims) {
+    // basis_half_ is rank-panel-major so the leading scan_dims ranks share the parent's SharedVector with zero copy.
+    view.mean_.resize(scan_dims);
+    view.sigma_.resize(scan_dims);
+    view.prepare_serving();
+    return view;
+  }
   view.validate_model(); view.prepare_serving();
   return view;
 }
@@ -1319,12 +1258,12 @@ TieredQ TieredQ::deserialize(const std::vector<uint8_t>& data) {
   const auto rotate=r.u32(); if (rotate>1) bad("invalid rotation flag"); c.config_.rotate_tiers=rotate;
   const auto format=r.u32();
   if (format==multi_manifold_model_format) return deserialize_multi_manifold(r,c.config_);
-  if (format!=metric_model_format && format!=model_format && format!=fp32_basis_model_format) bad("unsupported codec format");
+  if (format!=metric_model_format && format!=model_format) bad("unsupported codec format");
   c.config_.validate();
   auto cb=r.u32(),pb=r.u32(),nt=r.u32(); if (cb!=c.code_bytes() || nt==0 || nt>tieredq_detail::widest_fine_code_bits) bad("invalid layout header");
   for (uint32_t i=0;i<nt;++i) c.tiers_.push_back({r.u32(),r.u32(),r.u32(),r.u32(),r.u32()});
   c.centroids_=r.floats();
-  if (format==fp32_basis_model_format) c.basis_=r.floats(); else c.basis_half_=r.halves();
+  c.basis_half_=r.halves();
   c.mean_=r.floats(); c.sigma_=r.floats();
   const uint32_t table_count=r.u32();
   if (table_count!=tieredq_detail::widest_code_bits+1 && table_count!=tieredq_detail::widest_fine_code_bits+1)
@@ -1348,10 +1287,8 @@ TieredQ TieredQ::deserialize(const std::vector<uint8_t>& data) {
   }
   if (r.pos!=data.size() || pb!=c.bytes_per_vector()) bad("metadata length mismatch");
   // The metric fixes the model dimensions, so the file's row-major basis becomes panels last.
-  if (!c.basis_half_.empty()) {
-    if (c.basis_half_.size()!=product(c.model_dimensions(),c.coded_dimensions())) bad("invalid model array shape");
-    c.basis_half_=tieredq_detail::basis_panels_from_rows(c.basis_half_,c.model_dimensions(),c.coded_dimensions());
-  }
+  if (c.basis_half_.size()!=product(c.model_dimensions(),c.coded_dimensions())) bad("invalid model array shape");
+  c.basis_half_=tieredq_detail::basis_panels_from_rows(c.basis_half_,c.model_dimensions(),c.coded_dimensions());
   c.validate_model(); c.prepare_serving(); return c;
 }
 void TieredQ::save(const std::string& path) const { save_file(path,serialize(),{},0,tieredq_detail::codec_file_kind); }
@@ -1455,7 +1392,6 @@ void TieredQ::unpack(const uint8_t* planes,size_t count,uint8_t* rows) const {
     rows[i*stride+b]=planes[(i/16)*16*stride+b*16+i%16];
 }
 float TieredQ::basis_value(size_t index) const {
-  if (basis_half_.empty()) return basis_[index];
   const size_t m=coded_dimensions();
   return tieredq_detail::half_decode(basis_half_[tieredq_detail::basis_panel_position(model_dimensions(),index/m,index%m)]);
 }
@@ -1466,19 +1402,18 @@ size_t TieredQ::memory_bytes() const {
     return n;
   }
   size_t n=sizeof(*this)+tiers_.capacity()*sizeof(TieredQTier);
-  n+=centroids_.bytes()+basis_.bytes()+basis_half_.bytes();
+  n+=centroids_.bytes()+basis_half_.bytes();
   for (const auto* v:{&mean_,&sigma_}) n+=v->capacity()*sizeof(float);
   n+=levels_.capacity()*sizeof(std::vector<float>);
   for (const auto& v:levels_) n+=v.capacity()*sizeof(float);
   n+=centroid_half_norms_.capacity()*sizeof(float)+scan_plan_.capacity()*sizeof(tieredq_detail::ScanGroupPlan);
   n+=lift_base_map_.bytes()+lift_query_map_.bytes();
-  if (const auto cached=std::atomic_load(&gemm_basis_)) n+=cached->capacity()*sizeof(float);  // built on first use
+  if (const auto cached=gemm_basis_.load()) n+=cached->capacity()*sizeof(float);  // built on first use
   return n+encoder_->bytes();
 }
 size_t TieredQ::memory_bytes_beyond(const TieredQ& owner) const {
   size_t shared=0;
   if (centroids_.shares(owner.centroids_)) shared+=centroids_.bytes();
-  if (basis_.shares(owner.basis_)) shared+=basis_.bytes();
   if (basis_half_.shares(owner.basis_half_)) shared+=basis_half_.bytes();
   if (lift_base_map_.shares(owner.lift_base_map_)) shared+=lift_base_map_.bytes();
   if (lift_query_map_.shares(owner.lift_query_map_)) shared+=lift_query_map_.bytes();

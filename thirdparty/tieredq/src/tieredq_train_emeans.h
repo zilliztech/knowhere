@@ -24,7 +24,7 @@
 #include <optional>
 #include <random>
 #include <vector>
-#include <omp.h>
+#include "tieredq_parallel.h"
 
 namespace tq::tieredq_detail {
 namespace emeans {
@@ -102,8 +102,9 @@ using TrainingRowSource=std::function<void(const uint32_t* positions,size_t coun
 
 inline TrainingRowSource sample_source(const float* sample,size_t dimensions) {
   return [sample,dimensions](const uint32_t* positions,size_t count,float* out) {
-#pragma omp parallel for schedule(static) if(count>=1024 && !omp_in_parallel())
-    for (size_t i=0;i<count;++i) std::copy_n(sample+size_t(positions[i])*dimensions,dimensions,out+i*dimensions);
+    tieredq_detail::parallel_for(count, [&](size_t i) {
+      std::copy_n(sample+size_t(positions[i])*dimensions,dimensions,out+i*dimensions);
+    }, count>=1024 ? 0 : 1);
   };
 }
 
@@ -139,27 +140,27 @@ class SuperRestriction {
     follow(centroids);
   }
   void follow(const float* centroids) {
-#pragma omp parallel for schedule(static)
-    for (size_t s=0;s<supers_;++s) {
-      const size_t begin=member_offsets_[s],count=member_offsets_[s+1]-begin;
-      if (!count) continue;
-      float* mean=means_.data()+s*d_;
-      std::fill_n(mean,d_,0.0f);
-      for (size_t m=begin;m<begin+count;++m) {
-        const float* centroid=centroids+size_t(members_[m])*d_;
-        for (size_t j=0;j<d_;++j) mean[j]+=centroid[j];
+    tieredq_detail::parallel_for_chunks(supers_, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+      for (size_t s = chunk_begin; s < chunk_end; ++s) {
+        const size_t begin=member_offsets_[s],count=member_offsets_[s+1]-begin;
+        if (!count) continue;
+        float* mean=means_.data()+s*d_;
+        std::fill_n(mean,d_,0.0f);
+        for (size_t m=begin;m<begin+count;++m) {
+          const float* centroid=centroids+size_t(members_[m])*d_;
+          for (size_t j=0;j<d_;++j) mean[j]+=centroid[j];
+        }
+        for (size_t j=0;j<d_;++j) mean[j]/=float(count);
       }
-      for (size_t j=0;j<d_;++j) mean[j]/=float(count);
-    }
+    });
   }
   void prepare(const float* centroids,const float* centroid_half_norms) {
     grouped_.resize(product(lists_,d_));
     grouped_half_norms_.resize(lists_);
-#pragma omp parallel for schedule(static)
-    for (size_t m=0;m<lists_;++m) {
+    tieredq_detail::parallel_for(lists_, [&](size_t m) {
       std::copy_n(centroids+size_t(members_[m])*d_,d_,grouped_.data()+m*d_);
       grouped_half_norms_[m]=centroid_half_norms[members_[m]];
-    }
+    });
   }
 
   // Nearest prepared centroid per row among its probed supers' members; ties keep the lowest centroid id.
@@ -180,16 +181,17 @@ class SuperRestriction {
       for (size_t at=begin[s];at<begin[s+1];at+=block_rows) work.push_back({s,at,std::min(block_rows,begin[s+1]-at)});
     best_.assign(probed_.size(),-std::numeric_limits<float>::infinity());
     best_ids_.assign(probed_.size(),std::numeric_limits<uint32_t>::max());
-    const BlasThreads single(1);  // each worker's sgemm stays on its own thread
-#pragma omp parallel
-    {
+    std::atomic<size_t> next{0};
+    tieredq_detail::parallel_workers(tieredq_detail::choose_workers(work.size()), [&](size_t) {
       std::vector<float> block,dots;
-#pragma omp for schedule(dynamic,1)
-      for (size_t item=0;item<work.size();++item)
+      while (true) {
+        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= work.size()) break;
+        const size_t item = index;
         score(work[item].super,slots_.data()+work[item].first,work[item].count,rows,block,dots);
-    }
-#pragma omp parallel for schedule(static)
-    for (size_t row=0;row<n;++row) {
+      }
+    });
+    tieredq_detail::parallel_for(n, [&](size_t row) {
       float best=-std::numeric_limits<float>::infinity();
       uint32_t label=std::numeric_limits<uint32_t>::max();
       for (size_t p=0;p<probes_;++p) {
@@ -197,17 +199,16 @@ class SuperRestriction {
         if (best_[slot]>best || (best_[slot]==best && best_ids_[slot]<label)) { best=best_[slot]; label=best_ids_[slot]; }
       }
       ids[row]=label;
-    }
+    });
   }
 
   static void half_norms(const float* centroids,size_t count,size_t d,float* out) {
-#pragma omp parallel for schedule(static)
-    for (size_t c=0;c<count;++c) {
+    tieredq_detail::parallel_for(count, [&](size_t c) {
       const float* centroid=centroids+c*d;
       double sum=0;
       for (size_t j=0;j<d;++j) sum+=double(centroid[j])*centroid[j];
       out[c]=float(sum/2);
-    }
+    });
   }
 
  private:
@@ -219,17 +220,14 @@ class SuperRestriction {
     std::vector<float> half(supers_),closeness(product(std::min(chunk_rows,n),supers_));
     half_norms(means_.data(),supers_,d_,half.data());
     for (size_t s=0;s<supers_;++s) if (member_offsets_[s]==member_offsets_[s+1]) half[s]=std::numeric_limits<float>::infinity();
-    const BlasThreads threads;
     const auto& linalg=TrainingLinalg::get();
     for (size_t first=0;first<n;first+=chunk_rows) {
       const size_t m=std::min(chunk_rows,n-first);
       const int si=int(supers_),mi=int(m),di=int(d_); const float one=1,zero=0; const char transposed='T',normal='N';
       linalg.gemm(&transposed,&normal,&si,&mi,&di,&one,means_.data(),&di,rows+first*d_,&di,&zero,closeness.data(),&si);
-#pragma omp parallel
-      {
+      tieredq_detail::parallel_for_chunks(m, [&](size_t chunk_begin, size_t chunk_end, size_t) {
         std::vector<uint32_t> order(supers_);
-#pragma omp for schedule(static)
-        for (size_t r=0;r<m;++r) {
+        for (size_t r = chunk_begin; r < chunk_end; ++r) {
           float* score=closeness.data()+r*supers_;
           for (size_t s=0;s<supers_;++s) score[s]-=half[s];
           std::iota(order.begin(),order.end(),0u);
@@ -238,7 +236,7 @@ class SuperRestriction {
           });
           std::copy_n(order.begin(),probes_,probed_.begin()+ptrdiff_t((first+r)*probes_));
         }
-      }
+      });
     }
   }
 
@@ -378,17 +376,16 @@ class EmeansTrainer {
       auto cursor=chunk_offsets_;
       for (size_t i=0;i<m;++i) members_[cursor[labels_[i]]++]=uint32_t(i);
     }
-#pragma omp parallel for schedule(dynamic,64)
-    for (size_t c=0;c<k_;++c) {
+    tieredq_detail::parallel_for_dynamic(k_, 64, [&](size_t c) {
       const size_t begin=chunk_offsets_[c],count=chunk_offsets_[c+1]-begin;
-      if (!count) continue;
+      if (!count) return;
       float* sum=sums_.data()+c*d_;
       for (size_t i=begin;i<begin+count;++i) {
         const float* row=chunk_.data()+size_t(members_[i])*d_;
         for (size_t j=0;j<d_;++j) sum[j]+=row[j];
       }
       counts_[c]+=uint32_t(count);
-    }
+    });
   }
 
   // Equation 2 per cluster, with mass N and centroid c = S / N: N' = (1 - alpha) N + alpha n_j and
@@ -397,11 +394,10 @@ class EmeansTrainer {
   void apply_batch(double alpha,bool closing) {
     const bool replace=alpha>=1;
     const double decay=1.0-alpha;
-#pragma omp parallel for schedule(dynamic,64)
-    for (size_t c=0;c<k_;++c) {
+    tieredq_detail::parallel_for_dynamic(k_, 64, [&](size_t c) {
       const size_t count=counts_[c];
       const double retained=replace ? 0.0 : usage_[c]*decay;
-      if (!count) { if (!replace) usage_[c]=retained; continue; }
+      if (!count) { if (!replace) usage_[c]=retained; return; }
       float* sum=sums_.data()+c*d_;
       const double mass=retained+alpha*double(count);
       const double weight=alpha*double(count)/mass;
@@ -418,7 +414,7 @@ class EmeansTrainer {
       }
       std::fill_n(sum,d_,0.0f);
       counts_[c]=0;
-    }
+    });
   }
 
   // Clusters below unused_threshold x the mean mass take half of a heavy donor: donors are drawn without replacement
@@ -465,12 +461,13 @@ class EmeansTrainer {
 
   // Algorithm 1, line 12: unweighted means of the closing pass's assignments; never-assigned centroids stay.
   void close() {
-#pragma omp parallel for schedule(static)
-    for (size_t c=0;c<k_;++c) {
-      if (!pass_counts_[c]) continue;
-      const float inverse=1.0f/float(pass_counts_[c]);
-      for (size_t j=0;j<d_;++j) centroids_[c*d_+j]=pass_sums_[c*d_+j]*inverse;
-    }
+    tieredq_detail::parallel_for_chunks(k_, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+      for (size_t c = chunk_begin; c < chunk_end; ++c) {
+        if (!pass_counts_[c]) continue;
+        const float inverse=1.0f/float(pass_counts_[c]);
+        for (size_t j=0;j<d_;++j) centroids_[c*d_+j]=pass_sums_[c*d_+j]*inverse;
+      }
+    });
   }
 
   TrainingRowSource source_;
@@ -494,6 +491,10 @@ inline std::vector<float> train_emeans(const float* sample,size_t rows,size_t di
 inline size_t emeans_probes(const TieredQCoarseTraining& training) {
   return training.emeans_probes ? training.emeans_probes : training.assignment_probes;
 }
+
+// Passes over the training sample for a codec's residual centroids and its split into manifolds: they reach the
+// recall@10 of 20 Lloyd iterations.
+constexpr double codec_emeans_epochs=2.5;
 
 // List training as TieredQCoarseTraining says: e-means (emeans_epochs > 0) or Lloyd iterations, each with exact or
 // restricted (assignment_supers > 0) assignment.

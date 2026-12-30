@@ -1,4 +1,4 @@
-// Exact/fast index persistence: legacy packed rows or a self-contained fast representation.
+// Index persistence: self-contained fast storage (with optional FastFine tiers) or full bit-plane payloads.
 #include "tieredq/tieredq.h"
 #include "tieredq_heap.h"
 #include "tieredq_index_read.h"
@@ -11,18 +11,18 @@ using tieredq_detail::save_file;
 std::vector<uint8_t> TieredQIndex::fast_payload() const {
   auto storage=fast_ ? fast_ : make_fast_storage(nullptr,0);
   const bool implicit=storage->centroid.empty() && storage->count;
-  uint32_t version=tieredq_detail::fast_payload_version,flags=0;
-  if (storage->compact_meta) {
-    version=tieredq_detail::fast_compact_meta_version;
-    if (implicit && !fine_tiers_) flags|=tieredq_detail::fast_flag_implicit_centroid;
-    if (fine_tiers_) flags|=tieredq_detail::fast_flag_fine_tiers;
-  } else {
-    version=fine_tiers_ ? tieredq_detail::fine_payload_version
-        : implicit ? tieredq_detail::fast_implicit_centroid_version
-        : tieredq_detail::fast_payload_version;
+  uint32_t flags=0;
+  if (implicit) flags|=tieredq_detail::fast_flag_implicit_centroid;
+  if (fine_tiers_) flags|=tieredq_detail::fast_flag_fine_tiers;
+  if (storage->compact_meta) flags|=tieredq_detail::fast_flag_compact_meta;
+  std::vector<std::pair<uint32_t,uint8_t>> pieces;
+  if (fine_tiers_ && (external_fine_ || target_prefix_bits_)) {
+    flags|=tieredq_detail::fast_flag_custom_split;
+    if (external_fine_) flags|=tieredq_detail::fast_flag_external_fine;
+    for (const auto& t:fine_tiers_->tiers) pieces.emplace_back(t.dimensions,uint8_t(t.prefix_bits));
   }
-  auto payload=tieredq_detail::serialize_fast_storage(*storage,version,flags);
-  if (!fine_tiers_) return payload;
+  auto payload=tieredq_detail::serialize_fast_storage(*storage,flags,pieces);
+  if (!fine_tiers_ || external_fine_) return payload;
   tieredq_detail::Writer fine{std::move(payload)};
   tieredq_detail::write_fast_bytes(fine,std::span(fine_).first(product(size(),fine_tiers_->fine_bytes)));
   return std::move(fine.data);

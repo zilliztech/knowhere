@@ -93,7 +93,7 @@ class IVFGraphIndex {
   // landmark-nomic-768 / DBpedia-1536 / SIFT-1M / GloVe-1.18M frontiers; recall is data dependent.
   IVFGraphSearch search_params(double effort = 1.0) const;
   // Results are rows x k, row-major: scores -|q - x|^2 from the final store, best first; slots past the found rows hold
-  // id UINT32_MAX and score -inf. Queries are split across OpenMP workers.
+  // id UINT32_MAX and score -inf. Queries are split across TieredQ's native thread pool.
   void search(const float* queries, size_t rows, size_t k, const IVFGraphSearch& params, float* scores,
               uint32_t* ids) const;
   void search(const float* queries, size_t rows, size_t k, double effort, float* scores, uint32_t* ids) const {

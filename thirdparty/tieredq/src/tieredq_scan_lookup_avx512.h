@@ -62,12 +62,14 @@ inline void lookup_sections_avx512(const FastScanLookupCache& lookup, const Fast
     __m512i sum[Chunks][2];
     for(size_t chunk=0;chunk<Chunks;++chunk)for(auto& x:sum[chunk])x=_mm512_setzero_si512();
     const size_t end = lookup.section_ends[section];
-    for (size_t g = start; g < end; g += lookup_pair_groups) {
-      const auto t0 = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q.tables.data()+g*lookup_table_entries)));
-      const auto t1 = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q.tables.data()+(g+1)*lookup_table_entries)));
+    const uint8_t* pair = base + (start / lookup_pair_groups) * stride;
+    const int8_t* tbl = q.tables.data() + start * lookup_table_entries;
+    for (size_t g = start; g < end; g += lookup_pair_groups, pair += stride, tbl += 2 * lookup_table_entries) {
+      const auto t0 = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl)));
+      const auto t1 = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl + lookup_table_entries)));
 #pragma GCC unroll 4
       for(size_t chunk=0;chunk<Chunks;++chunk){
-        const auto packed = _mm512_loadu_si512(base+g/lookup_pair_groups*stride+chunk*lookup_chunk_docs);
+        const auto packed = _mm512_loadu_si512(pair + chunk*lookup_chunk_docs);
         const auto v0 = _mm512_shuffle_epi8(t0,_mm512_and_si512(packed,mask));
         const auto v1 = _mm512_shuffle_epi8(t1,_mm512_and_si512(_mm512_srli_epi16(packed,lookup_code_bits),mask));
         sum[chunk][0] = _mm512_add_epi16(sum[chunk][0],_mm512_maddubs_epi16(ones,_mm512_unpacklo_epi8(v0,v1)));

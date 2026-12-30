@@ -15,8 +15,10 @@
 #include <faiss/impl/FaissAssert.h>
 #include <faiss/impl/mapped_io.h>
 #include <faiss/invlists/DirectMap.h>
+#include <omp.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 #include <optional>
@@ -38,6 +40,12 @@ constexpr idx_t assign_chunk_rows = idx_t(1) << 20;
 // Lists past capacity grow by half (amortized appends); lists shrunk below half their capacity give it back.
 constexpr size_t growth_divisor = 2;
 constexpr size_t shrink_divisor = 2;
+
+// TieredQ trains and encodes on its own thread pool; Knowhere limits build threads through OpenMP.
+void
+follow_openmp_threads() {
+    tq::set_num_threads(size_t(omp_get_max_threads()));
+}
 
 size_t
 round_up(size_t value, size_t multiple) {
@@ -247,11 +255,11 @@ TieredQInvertedLists::set_capacity(size_t list_no, size_t rows_wanted) {
     FAISS_THROW_IF_NOT(capacity >= size);
     // The layout depends on the capacity, so live rows move by decoding and rewriting them.
     const auto kept = rows(list_no);
-    faiss::AlignedTableTightAlloc<uint8_t, tq::TieredQFastBlocks::alignment> block(
+    faiss::AlignedTableTightAlloc<uint8_t, ListBlocks::alignment> block(
         blocks->blocks(list.manifold).block_bytes(capacity));
     std::memset(block.data(), 0, block.nbytes());
-    const size_t fine_bytes = blocks->fine_bytes(list.manifold);
-    std::vector<uint8_t> fine(fine_bytes ? capacity * fine_bytes + tq::TieredQFastBlocks::fine_read_slack : 0);
+    const size_t fine_bytes = blocks->blocks(list.manifold).fine_bytes();
+    std::vector<uint8_t> fine(fine_bytes ? capacity * fine_bytes + ListBlocks::fine_read_slack : 0);
     for (size_t slot = 0; slot < size; ++slot) {
         blocks->write_row(list.manifold, block.data(), fine.data(), capacity, slot, kept.data() + slot * code_size);
     }
@@ -314,7 +322,7 @@ TieredQInvertedLists::allocated_bytes() const {
     size_t bytes = 0;
     if (is_mmap()) {
         for (const auto& list : lists) {
-            bytes += list.mmap_block_nbytes + list.mmap_count * blocks->fine_bytes(list.manifold) +
+            bytes += list.mmap_block_nbytes + list.mmap_count * blocks->blocks(list.manifold).fine_bytes() +
                      list.mmap_count * (wide_ids_ ? sizeof(idx_t) : sizeof(uint32_t));
         }
         return bytes;
@@ -326,28 +334,22 @@ TieredQInvertedLists::allocated_bytes() const {
     return bytes;
 }
 
-tq::TieredQFastBlocks::Scanner
-ScannerPool::take(size_t manifold, const tq::TieredQQuery& weights) {
-    const auto& blocks = blocks_->blocks(manifold);
-    std::optional<tq::TieredQFastBlocks::Scanner> pooled;
+ListBlocks::Scanner
+ScannerPool::take(size_t manifold) {
     {
         std::lock_guard lock(mutex_);
         auto& free = free_[manifold];
         if (!free.empty()) {
-            pooled.emplace(std::move(free.back()));
+            auto scanner = std::move(free.back());
             free.pop_back();
+            return scanner;
         }
     }
-    // Query tables are built outside the lock, so concurrent searches prepare them in parallel.
-    if (!pooled) {
-        return blocks.scanner(weights);
-    }
-    blocks.reset(*pooled, weights);
-    return std::move(*pooled);
+    return ListBlocks::Scanner(blocks_->blocks(manifold));
 }
 
 void
-ScannerPool::give(size_t manifold, tq::TieredQFastBlocks::Scanner scanner) {
+ScannerPool::give(size_t manifold, ListBlocks::Scanner scanner) {
     std::lock_guard lock(mutex_);
     free_[manifold].push_back(std::move(scanner));
 }
@@ -410,18 +412,17 @@ IndexIVFTieredQ::install(std::shared_ptr<const ManifoldBlocks> blocks, std::vect
 }
 
 void
-IndexIVFTieredQ::set_codec(const tq::TieredQ& codec, const std::vector<uint32_t>& formats,
-                           const std::vector<uint8_t>& list_manifolds) {
-    install(std::make_shared<const ManifoldBlocks>(codec, formats), list_manifolds);
+IndexIVFTieredQ::set_codec(const tq::TieredQ& codec, const std::vector<uint8_t>& list_manifolds) {
+    install(std::make_shared<const ManifoldBlocks>(codec), list_manifolds);
     is_trained = quantizer->is_trained && quantizer->ntotal == idx_t(nlist);
 }
 
 void
 IndexIVFTieredQ::train_encoder(idx_t n, const float* x, const idx_t*) {
+    follow_openmp_threads();
     auto config = tq::TieredQConfig::target_code_bits(uint32_t(d), code_bits);
     config.metric = metric_type == faiss::METRIC_L2 ? tq::TieredQMetric::l2 : tq::TieredQMetric::inner_product;
     config.manifolds = manifolds;
-    config.max_scan_bits = tq::TieredQIVFIndex::automatic_scan_bits(config);
     const auto ids = codec_training_sample(size_t(n), training_rows);
     config.num_centroids = std::max(1u, std::min(maximum_centroids, uint32_t(ids.size() / 2)));
     install(std::make_shared<const ManifoldBlocks>(
@@ -533,6 +534,7 @@ void
 IndexIVFTieredQ::add_core(idx_t n, const float* x, const idx_t* xids, const idx_t* precomputed_idx, void*) {
     FAISS_THROW_IF_NOT(is_trained);
     direct_map.check_can_add(xids);
+    follow_openmp_threads();
     std::vector<uint8_t> codes(size_t(n) * code_size);
     encode_vectors(n, x, precomputed_idx, codes.data());
     std::vector<idx_t> ids(n);
@@ -557,9 +559,8 @@ void
 IndexIVFTieredQ::merge_from(faiss::Index& other_index, idx_t add_id) {
     check_compatible_for_merge(other_index);
     auto& other = static_cast<IndexIVFTieredQ&>(other_index);
-    FAISS_THROW_IF_NOT_MSG(
-        other.codec().model_id() == codec().model_id() && other.blocks().formats() == blocks().formats(),
-        "can only merge IndexIVFTieredQ with the same codec and block formats");
+    FAISS_THROW_IF_NOT_MSG(other.codec().model_id() == codec().model_id(),
+                           "can only merge IndexIVFTieredQ with the same codec");
     auto& from = other.lists();
     // One add_codes call for all rows, so every list grows once.
     std::vector<uint8_t> rows;
@@ -637,22 +638,12 @@ IndexIVFTieredQ::storage_bytes() const {
     return blocks().memory_bytes() + lists().allocated_bytes();
 }
 
-bool
-IndexIVFTieredQ::fine_tiers() const {
-    const auto& manifold_blocks = blocks();
-    for (size_t m = 0; m < manifold_blocks.manifolds(); ++m) {
-        if (manifold_blocks.fine_bytes(m) != 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void
 IndexIVFTieredQ::search_preassigned(idx_t n, const float* x, idx_t k, const idx_t* assign, const float* centroid_dis,
                                     float* distances, idx_t* labels, bool store_pairs,
                                     const faiss::IVFSearchParameters* params, faiss::IndexIVFStats* stats) const {
-    if (!fine_tiers()) {
+    const auto& manifold_blocks = blocks();
+    if (!manifold_blocks.fine_tiers()) {
         IndexIVF::search_preassigned(n, x, k, assign, centroid_dis, distances, labels, store_pairs, params, stats);
         return;
     }
@@ -663,7 +654,12 @@ IndexIVFTieredQ::search_preassigned(idx_t n, const float* x, idx_t k, const idx_
         fine.nprobe = nprobe;
         fine.max_codes = max_codes;
     }
-    fine.candidates = tq::TieredQFastBlocks::fine_candidates(size_t(k));
+    // The depth follows the rows a query is expected to scan, not the whole index.
+    const double probed_share = std::min(1.0, double(fine.nprobe) / double(nlist));
+    const auto scanned_rows = std::max(size_t(k), size_t(std::ceil(double(ntotal) * probed_share)));
+    for (size_t m = 0; m < manifold_blocks.manifolds(); ++m) {
+        fine.candidates = std::max(fine.candidates, manifold_blocks.blocks(m).candidate_depth(size_t(k), scanned_rows));
+    }
     IndexIVF::search_preassigned(n, x, k, assign, centroid_dis, distances, labels, store_pairs, &fine, stats);
 }
 

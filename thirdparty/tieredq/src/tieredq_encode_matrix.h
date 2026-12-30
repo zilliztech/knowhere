@@ -22,7 +22,8 @@ inline TieredQKernel encoding_kernel(TieredQKernel kernel) {
 #else
   constexpr bool aarch64=false;
 #endif
-  if (kernel==TieredQKernel::automatic) return avx512 ? TieredQKernel::avx512 : avx2 ? TieredQKernel::avx2 : TieredQKernel::scalar;
+  if (kernel==TieredQKernel::automatic) return avx512 ? TieredQKernel::avx512 : avx2 ? TieredQKernel::avx2 :
+                                                 aarch64 ? TieredQKernel::neon : TieredQKernel::scalar;
   if (kernel==TieredQKernel::neon && !aarch64)
     throw std::runtime_error("TieredQ: requested encoder kernel is unavailable");
   if ((kernel==TieredQKernel::avx512 && !avx512) || (kernel==TieredQKernel::avx2 && !avx2))
@@ -39,7 +40,6 @@ template<bool centroid=false> inline void ordered_matrix_scalar(const double* in
       for (size_t k=0;k<panels.depth;++k) {
         for (size_t i=0;i<row_tile;++i) {
           const double value=input[std::min(first+i,rows-1)*panels.depth+k];
-#pragma omp simd
           for (size_t j=0;j<column_tile;++j) {
             const double b=basis[k*panel_width+j];
             if constexpr (centroid) sums[i][j]+=b*b/2-value*b;

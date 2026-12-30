@@ -9,23 +9,22 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
-// ManifoldBlocks: a TieredQ codec with one TieredQFastBlocks per manifold.
+// ManifoldBlocks: a TieredQ codec with one ListBlocks per manifold.
 // A multi-manifold codec (automatic local PCA) encodes each row with one manifold's sub-codec, and fast blocks scan
 // rows of one sub-codec only. So each IVF list holds rows of a single manifold, the one nearest its centroid (as
 // TieredQ's own IVF assigns lists), stored in that manifold's blocks as the sub-codec's encode() rows.
 // Rows crossing the Faiss interface are the codec's encode() rows: their centroid id names the manifold, so the codec
 // decodes and scores them without knowing their list. A single-manifold codec is its own only manifold and its rows
 // pass through unchanged.
-// Fine tiers (inner product): a manifold's blocks hold its sub-codec's fast-scan prefix rows, and each stored row keeps
-// fine_bytes(manifold) more bytes in a fine array beside its block; reads join the two back into codec rows.
 #pragma once
 
 #include <tieredq/tieredq.h>
-#include <tieredq/tieredq_blocks.h>
 
 #include <cstdint>
 #include <memory>
 #include <vector>
+
+#include "index/ivf/tieredq/list_blocks.h"
 
 namespace knowhere::ivf_tieredq {
 
@@ -34,8 +33,7 @@ class ManifoldBlocks {
     // Rows of one manifold gathered per encode() step, bounding its scratch copies of the input.
     static constexpr size_t encode_chunk_rows = size_t(1) << 14;
 
-    // formats: persisted block formats, one per manifold; empty for this CPU's.
-    explicit ManifoldBlocks(const tq::TieredQ& codec, const std::vector<uint32_t>& formats = {});
+    explicit ManifoldBlocks(const tq::TieredQ& codec);
 
     const tq::TieredQ&
     codec() const {
@@ -45,12 +43,10 @@ class ManifoldBlocks {
     manifolds() const {
         return blocks_.size();
     }
-    const tq::TieredQFastBlocks&
+    const ListBlocks&
     blocks(size_t manifold) const {
         return *blocks_[manifold];
     }
-    std::vector<uint32_t>
-    formats() const;
     // The manifold nearest each of count rows (e.g. list centroids).
     std::vector<uint8_t>
     assign(const float* rows, size_t count) const;
@@ -58,12 +54,9 @@ class ManifoldBlocks {
     // Codec rows of count vectors, row i encoded by the sub-codec of manifolds[i].
     void
     encode(const float* x, size_t count, const uint8_t* manifolds, uint8_t* rows) const;
-    // Bytes of a row's fine array entry in a manifold (0 without fine tiers); fine arrays keep
-    // TieredQFastBlocks::fine_read_slack readable bytes past their last entry.
-    size_t
-    fine_bytes(size_t manifold) const {
-        return blocks_[manifold]->fine_bytes();
-    }
+    // Whether any manifold's codes split into a scanned prefix and fine rows.
+    bool
+    fine_tiers() const;
     // Stores a codec row in slot of a manifold's block laid out for capacity documents and its fine array. A row of
     // another manifold is decoded and encoded again by this one.
     void
@@ -91,7 +84,7 @@ class ManifoldBlocks {
     to_global(size_t manifold, const uint8_t* local, uint8_t* row) const;
 
     tq::TieredQ codec_;
-    std::vector<std::unique_ptr<const tq::TieredQFastBlocks>> blocks_;
+    std::vector<std::unique_ptr<const ListBlocks>> blocks_;
 };
 
 }  // namespace knowhere::ivf_tieredq

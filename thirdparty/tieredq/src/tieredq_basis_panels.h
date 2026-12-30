@@ -12,6 +12,9 @@
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define TQ_BASIS_X86 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define TQ_BASIS_NEON 1
 #endif
 
 namespace tq::tieredq_detail {
@@ -136,6 +139,50 @@ __attribute__((target("avx2,f16c"))) inline void project_queries_avx2(const Basi
 }
 #endif
 
+#ifdef TQ_BASIS_NEON
+// Same layout as AVX2 with four quarters per panel. Separate multiplies and adds: a fused product would change the bits.
+template<size_t Queries,size_t Panels>
+inline void project_panel_block_neon(const BasisProjection& p,size_t panel) {
+  constexpr size_t lanes=4,quarters=basis_panel_ranks/lanes;
+  float32x4_t acc[Queries][Panels*quarters];
+  for (auto& row:acc) for (auto& value:row) value=vdupq_n_f32(0);
+  float sigma[Panels*basis_panel_ranks]={};
+  if (p.sigma) for (size_t r=panel*basis_panel_ranks;r<std::min(p.ranks,(panel+Panels)*basis_panel_ranks);++r)
+    sigma[r-panel*basis_panel_ranks]=p.sigma[r];
+  const uint16_t* base=p.panels+panel*p.inputs*basis_panel_ranks;
+  for (size_t i=0;i<p.inputs;++i) {
+    float32x4_t x[Queries];
+    for (size_t q=0;q<Queries;++q) x[q]=vdupq_n_f32(p.vectors[q*p.vector_stride+i]);
+    for (size_t h=0;h<Panels*quarters;++h) {
+      const size_t b=h/quarters,offset=h%quarters*lanes;
+      auto c=vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(base+(b*p.inputs+i)*basis_panel_ranks+offset)));
+      if (p.sigma) c=vmulq_f32(c,vld1q_f32(sigma+h*lanes));
+      for (size_t q=0;q<Queries;++q) acc[q][h]=vaddq_f32(acc[q][h],vmulq_f32(x[q],c));
+    }
+  }
+  for (size_t q=0;q<Queries;++q) {
+    float values[Panels*basis_panel_ranks];
+    for (size_t h=0;h<Panels*quarters;++h) vst1q_f32(values+h*lanes,acc[q][h]);
+    const size_t rank=panel*basis_panel_ranks,live=std::min(p.ranks-rank,Panels*basis_panel_ranks);
+    std::copy_n(values,live,p.out+q*p.out_stride+rank);
+  }
+}
+template<size_t Queries> constexpr size_t neon_block_panels=Queries>=4 ? 1 : Queries>=2 ? 2 : 4;
+template<size_t Queries,size_t Panels=neon_block_panels<Queries>>
+inline void project_panel_tail_neon(const BasisProjection& p,size_t panel,size_t live) {
+  if constexpr (Panels>1) if (live<Panels) return project_panel_tail_neon<Queries,Panels-1>(p,panel,live);
+  project_panel_block_neon<Queries,Panels>(p,panel);
+}
+template<size_t Queries>
+inline void project_queries_neon(const BasisProjection& p) {
+  constexpr size_t block=neon_block_panels<Queries>;
+  const size_t panels=basis_panel_count(p.ranks);
+  size_t panel=0;
+  for (;panel+block<=panels;panel+=block) project_panel_block_neon<Queries,block>(p,panel);
+  if (panel<panels) project_panel_tail_neon<Queries>(p,panel,panels-panel);
+}
+#endif
+
 inline void project_queries_scalar(const BasisProjection& p,size_t rows) {
   for (size_t q=0;q<rows;++q) {
     float* out=p.out+q*p.out_stride;
@@ -154,7 +201,8 @@ inline void project_queries_scalar(const BasisProjection& p,size_t rows) {
 // Projects `rows` vectors in query tiles of up to basis_query_tile, writing out[row * out_stride + rank].
 inline void project_basis_panels(BasisProjection p,size_t rows) {
 #ifdef TQ_BASIS_X86
-  const bool avx512=__builtin_cpu_supports("avx512f"),avx2=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  static const bool avx512=__builtin_cpu_supports("avx512f");
+  static const bool avx2=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
   if (avx512 || avx2) {
     while (rows) {
       const size_t tile=rows>=8 && avx512 ? 8 : rows>=4 ? 4 : rows>=2 ? 2 : 1;
@@ -168,6 +216,13 @@ inline void project_basis_panels(BasisProjection p,size_t rows) {
     }
     return;
   }
+#elif defined(TQ_BASIS_NEON)
+  while (rows) {
+    const size_t tile=rows>=4 ? 4 : rows>=2 ? 2 : 1;
+    if (tile==4) project_queries_neon<4>(p); else if (tile==2) project_queries_neon<2>(p); else project_queries_neon<1>(p);
+    p.vectors+=tile*p.vector_stride; p.out+=tile*p.out_stride; rows-=tile;
+  }
+  return;
 #endif
   project_queries_scalar(p,rows);
 }

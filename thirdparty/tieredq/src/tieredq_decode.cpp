@@ -1,13 +1,13 @@
 // TieredQ row reconstruction: unpack a block of codes to projected residuals, multiply by the basis, add the centroid
 // and invert the metric's lift. Multi-manifold models route rows to their manifold's codec, which reads and writes them
-// in place. Workers follow the caller's OpenMP settings and own one bounded scratch block each; no BLAS is involved.
+// in place. Workers follow the caller's thread pool settings and own one bounded scratch block each; no BLAS is involved.
 #include "tieredq/tieredq.h"
 #include "tieredq_decode.h"
 #include "tieredq_io.h"
 #include "tieredq_layout.h"
 #include <algorithm>
 #include <numeric>
-#include <omp.h>
+#include "tieredq_parallel.h"
 
 namespace tq {
 using tieredq_detail::bad;
@@ -25,15 +25,16 @@ void TieredQ::decode_rows(const DecodeRows& in,TieredQReconstruction mode) const
   for (size_t i=0;i<in.count;++i) if (in.centroid(i)>=config_.num_centroids) bad("invalid centroid id");
   if (!in.count) return;
   const size_t blocks=(in.count+decode_block_rows-1)/decode_block_rows;
-  const size_t workers=omp_in_parallel() ? 1 : std::min(blocks,size_t(std::max(1,omp_get_max_threads())));
+  const size_t workers=tieredq_detail::in_parallel() ? 1 : std::min(blocks,size_t(std::max(1,int(tieredq_detail::max_threads()))));
   // Allocated before the parallel region, whose body cannot throw.
   std::vector<DecodeScratch> scratch(workers,DecodeScratch(std::min(in.count,decode_block_rows),coded_dimensions(),
                                                            model_dimensions(),config_.metric==TieredQMetric::l2));
-#pragma omp parallel for schedule(static) num_threads(int(workers)) if(workers>1)
-  for (size_t block=0;block<blocks;++block) {
-    const size_t first=block*decode_block_rows;
-    decode_block(in,first,std::min(decode_block_rows,in.count-first),mode,scratch[workers>1 ? omp_get_thread_num() : 0]);
-  }
+  tieredq_detail::parallel_for_chunks(blocks, [&](size_t chunk_begin, size_t chunk_end, size_t wid) {
+    for (size_t block = chunk_begin; block < chunk_end; ++block) {
+      const size_t first=block*decode_block_rows;
+      decode_block(in,first,std::min(decode_block_rows,in.count-first),mode,scratch[wid]);
+    }
+  }, workers);
 }
 void TieredQ::decode_block(const DecodeRows& in,size_t first,size_t count,TieredQReconstruction mode,
                            DecodeScratch& scratch) const {
@@ -52,8 +53,7 @@ void TieredQ::decode_block(const DecodeRows& in,size_t first,size_t count,Tiered
   }
   tieredq_detail::multiply_map_panels(scratch.projected.data(),count,m,model_d,scratch,kernel,
     [&](size_t output,size_t live,float* panel) {
-      if (basis_half_.empty()) tieredq_detail::gather_map_panel(basis_.data(),m,output,live,panel);
-      else tieredq_detail::gather_half_basis_panel(basis_half_.data(),model_d,m,output,live,panel);
+      tieredq_detail::gather_half_basis_panel(basis_half_.data(),model_d,m,output,live,panel);
     },
     [&](size_t i,size_t output,size_t live,const float* residual) {
       const float* centroid=centroids_.data()+size_t(in.centroid(first+i))*model_d+output;

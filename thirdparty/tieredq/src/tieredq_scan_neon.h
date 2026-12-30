@@ -1,5 +1,7 @@
-// AArch64 grouped FP32 scoring directly over sixteen-row byte planes.
+// AArch64 FP32 scoring over sixteen-row byte planes: grouped tables for stored planes, one table per coordinate for
+// row-major payloads, which are transposed a block at a time.
 #pragma once
+#include "tieredq_fast_rows_lanes.h"
 #include "tieredq_layout.h"
 #include "tieredq_scan_groups.h"
 #include <arm_neon.h>
@@ -12,6 +14,23 @@ constexpr size_t neon_float_lanes = sizeof(float32x4_t)/sizeof(float);
 constexpr size_t neon_score_vectors = neon_block_docs/neon_float_lanes;
 constexpr int neon_byte_bits = 8;
 using NeonBlockScores = std::array<float32x4_t,neon_score_vectors>;
+
+// The codes of up to eight bits at one bit offset, for all sixteen documents of a block.
+__attribute__((always_inline)) inline std::array<uint32x4_t,neon_score_vectors> neon_block_codes(const uint8_t* block,
+    uint32_t bit_offset,uint32_t bits) {
+  const size_t byte=bit_offset/8;
+  const int shift=bit_offset%8;
+  const auto low=vld1q_u8(block+byte*neon_block_docs);
+  uint16x8_t codes[2]={vmovl_u8(vget_low_u8(low)),vmovl_u8(vget_high_u8(low))};
+  if (shift+bits>8) {
+    const auto high=vld1q_u8(block+(byte+1)*neon_block_docs);
+    codes[0]=vorrq_u16(codes[0],vshlq_n_u16(vmovl_u8(vget_low_u8(high)),8));
+    codes[1]=vorrq_u16(codes[1],vshlq_n_u16(vmovl_u8(vget_high_u8(high)),8));
+  }
+  for (auto& code:codes) code=vandq_u16(vshlq_u16(code,vdupq_n_s16(-shift)),vdupq_n_u16((1u<<bits)-1));
+  return {vmovl_u16(vget_low_u16(codes[0])),vmovl_u16(vget_high_u16(codes[0])),
+          vmovl_u16(vget_low_u16(codes[1])),vmovl_u16(vget_high_u16(codes[1]))};
+}
 
 __attribute__((always_inline)) inline float32x4_t neon_lookup(const float* table, uint32x4_t codes, uint32_t bits) {
   const uint8x16_t byte_offsets = {0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3};
@@ -131,20 +150,8 @@ __attribute__((always_inline)) inline void neon_score_query_group_impl(const Tie
 template<bool Simple,size_t Q>
 __attribute__((always_inline)) inline void neon_score_group_batch(const uint8_t* block,const TieredQScanGroup& group,
     const TieredQQuery* queries,NeonBatchScores<Q>& sums) {
-  const size_t byte=group.bit_offset/8;
-  const int shift=group.bit_offset%8;
-  const auto low=vld1q_u8(block+byte*neon_block_docs);
-  uint16x8_t codes[2]={vmovl_u8(vget_low_u8(low)),vmovl_u8(vget_high_u8(low))};
-  if (shift+group.bits>8) {
-    const auto high=vld1q_u8(block+(byte+1)*neon_block_docs);
-    codes[0]=vorrq_u16(codes[0],vshlq_n_u16(vmovl_u8(vget_low_u8(high)),8));
-    codes[1]=vorrq_u16(codes[1],vshlq_n_u16(vmovl_u8(vget_high_u8(high)),8));
-  }
-  for (auto& code:codes)
-    code=vandq_u16(vshlq_u16(code,vdupq_n_s16(-shift)),vdupq_n_u16((1u<<group.bits)-1));
-  const uint32x4_t ids[4]={vmovl_u16(vget_low_u16(codes[0])),vmovl_u16(vget_high_u16(codes[0])),
-                           vmovl_u16(vget_low_u16(codes[1])),vmovl_u16(vget_high_u16(codes[1]))};
-  neon_score_query_group_impl<Simple,Q>(group,queries,ids,sums,std::make_index_sequence<Q>{});
+  const auto ids=neon_block_codes(block,group.bit_offset,group.bits);
+  neon_score_query_group_impl<Simple,Q>(group,queries,ids.data(),sums,std::make_index_sequence<Q>{});
 }
 
 template<size_t Q,size_t... I>
@@ -192,19 +199,8 @@ inline size_t scan_neon_impl(const uint8_t* payload,size_t count,size_t stride,
 #pragma clang loop unroll_count(8)
     for (size_t gi=0;gi<q.scan_groups.size();++gi) {
       const auto& group=q.scan_groups[gi];
-      const size_t byte=group.bit_offset/8;
-      const int shift=group.bit_offset%8;
-      const auto low=vld1q_u8(block+byte*neon_block_docs);
-      uint16x8_t codes[2]={vmovl_u8(vget_low_u8(low)),vmovl_u8(vget_high_u8(low))};
-      if (shift+group.bits>8) {
-        const auto high=vld1q_u8(block+(byte+1)*neon_block_docs);
-        codes[0]=vorrq_u16(codes[0],vshlq_n_u16(vmovl_u8(vget_low_u8(high)),8));
-        codes[1]=vorrq_u16(codes[1],vshlq_n_u16(vmovl_u8(vget_high_u8(high)),8));
-      }
-      for (auto& code:codes) code=vandq_u16(vshlq_u16(code,vdupq_n_s16(-shift)),vdupq_n_u16((1u<<group.bits)-1));
-      const uint32x4_t ids[4]={vmovl_u16(vget_low_u16(codes[0])),vmovl_u16(vget_high_u16(codes[0])),
-                              vmovl_u16(vget_low_u16(codes[1])),vmovl_u16(vget_high_u16(codes[1]))};
-      neon_score_query_group<Simple>(group,q,ids,sums);
+      const auto ids=neon_block_codes(block,group.bit_offset,group.bits);
+      neon_score_query_group<Simple>(group,q,ids.data(),sums);
     }
     neon_finish(block,q,layout,centroids,sums,scores+begin);
   }
@@ -216,5 +212,41 @@ inline size_t scan_neon(const uint8_t* payload,size_t count,size_t stride,
   if (neon_plan_simple(q.scan_groups))
     return scan_neon_impl<true>(payload,count,stride,q,layout,centroids,scores);
   return scan_neon_impl<false>(payload,count,stride,q,layout,centroids,scores);
+}
+
+// Sixteen row-major documents -> byte planes.
+inline void neon_transpose_block(const uint8_t* rows,size_t stride,uint8_t* block) {
+  size_t byte=0;
+  for (;byte+neon_block_docs<=stride;byte+=neon_block_docs) {
+    uint8x16_t planes[neon_block_docs];
+    fast_rows::transpose_bytes_16(rows+byte,stride,planes);
+    for (size_t i=0;i<neon_block_docs;++i) vst1q_u8(block+(byte+i)*neon_block_docs,planes[i]);
+  }
+  for (;byte<stride;++byte) for (size_t doc=0;doc<neon_block_docs;++doc) block[byte*neon_block_docs+doc]=rows[doc*stride+byte];
+}
+
+// Row-major payloads, whole blocks only. Coordinates add in ascending order, so scores equal the scalar scorer's.
+// Codes span at most two bytes.
+inline size_t scan_neon_rows(const uint8_t* payload,size_t count,size_t stride,const std::vector<TieredQTier>& tiers,
+    const TieredQQuery& q,const Layout& layout,uint32_t centroids,float* scores) {
+  constexpr uint32_t widest_register_bits=short_table_bits+1;
+  std::vector<uint8_t> block(stride*neon_block_docs);
+  size_t begin=0;
+  for (;count-begin>=neon_block_docs;begin+=neon_block_docs) {
+    neon_transpose_block(payload+begin*stride,stride,block.data());
+    NeonBlockScores sums;
+    for (auto& sum:sums) sum=vdupq_n_f32(0);
+    for (const auto& tier:tiers) for (uint32_t j=0;j<tier.dimensions;++j) {
+      const auto ids=neon_block_codes(block.data(),tier.bit_offset+j*tier.bits,tier.bits);
+      const float* table=q.lut.data()+q.offsets[tier.start+j];
+      float padded[1u<<short_table_bits]={};  // register lookups read sixteen entries
+      if (tier.bits<short_table_bits) { std::copy_n(table,size_t(1)<<tier.bits,padded); table=padded; }
+      for (size_t lane=0;lane<neon_score_vectors;++lane)
+        sums[lane]=vaddq_f32(sums[lane],tier.bits<=widest_register_bits ? neon_lookup(table,ids[lane],tier.bits)
+                                                                       : neon_gather(table,ids[lane]));
+    }
+    neon_finish(block.data(),q,layout,centroids,sums,scores+begin);
+  }
+  return begin;
 }
 } // namespace tq::tieredq_detail

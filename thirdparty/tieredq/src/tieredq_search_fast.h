@@ -2,6 +2,7 @@
 // Documents are split into segments when query tiles alone cannot occupy every worker; per-segment
 // top-k lists merge with the same score/id order, so results do not depend on the split.
 #pragma once
+#include "tieredq_parallel.h"
 #include "tieredq_search.h"
 
 namespace tq::tieredq_detail {
@@ -29,8 +30,7 @@ void search_fast_document_tiles(const std::vector<Prepared>& queries,size_t docu
   std::vector<std::vector<TieredQHit>> partial(segments*queries.size());
   std::exception_ptr failure;
   std::mutex failure_mutex;
-#pragma omp parallel for schedule(static) num_threads(workers) if(workers>1 && !omp_in_parallel())
-  for (size_t task=0;task<tasks;++task) {
+  tieredq_detail::parallel_for(tasks, [&](size_t task) {
     try {
       const size_t tile=task/segments,segment=task%segments;
       const size_t first=tile*query_tile,rows=std::min(query_tile,queries.size()-first);
@@ -54,7 +54,7 @@ void search_fast_document_tiles(const std::vector<Prepared>& queries,size_t docu
       std::lock_guard lock(failure_mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, workers);
   if (failure) std::rethrow_exception(failure);
   for (size_t row=0;row<queries.size();++row) {
     if (segments==1) { finish(row,std::move(partial[row])); continue; }
@@ -72,7 +72,7 @@ template<class Prepared,class Scan,class Finish>
 void search_fast_tiles(const std::vector<Prepared>& queries,size_t documents,size_t k,
     size_t query_tile,Scan scan,Finish finish) {
   if (queries.empty()) return;
-  const size_t available=omp_in_parallel() ? 1 : std::max<size_t>(1,size_t(omp_get_max_threads()));
+  const size_t available=tieredq_detail::in_parallel() ? 1 : std::max<size_t>(1,tieredq_detail::max_threads());
   if (available>1)
     search_fast_document_tiles<fast_search_parallel_document_tile>(queries,documents,k,query_tile,available,scan,finish);
   else search_fast_document_tiles<fast_search_document_tile>(queries,documents,k,query_tile,available,scan,finish);

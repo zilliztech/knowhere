@@ -1,5 +1,6 @@
 // Center residuals without storing an intermediate matrix; each coordinate sums rows in input order.
 #pragma once
+#include "tieredq_parallel.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -13,8 +14,7 @@ CenteredResiduals centered_residuals_with(Value value,size_t rows,size_t dimensi
                                           const std::vector<float>& centroids) {
   constexpr size_t column_tile=16;
   CenteredResiduals result; result.mean.resize(dimensions);
-#pragma omp parallel for schedule(static)
-  for (size_t block=0;block<(dimensions+column_tile-1)/column_tile;++block) {
+  tieredq_detail::parallel_for((dimensions+column_tile-1)/column_tile, [&](size_t block) {
     const size_t begin=block*column_tile,width=std::min(column_tile,dimensions-begin);
     std::array<double,column_tile> sums{};
     for (size_t i=0;i<rows;++i) {
@@ -22,14 +22,13 @@ CenteredResiduals centered_residuals_with(Value value,size_t rows,size_t dimensi
       for (size_t j=0;j<width;++j) sums[j]+=double(value(i,begin+j))-center[j];
     }
     for (size_t j=0;j<width;++j) result.mean[begin+j]=sums[j]/rows;
-  }
+  });
   result.values.resize(rows*dimensions);
-#pragma omp parallel for schedule(static)
-  for (size_t i=0;i<rows;++i) {
+  tieredq_detail::parallel_for(rows, [&](size_t i) {
     const float* center=centroids.data()+size_t(ids[i])*dimensions;
     for (size_t j=0;j<dimensions;++j)
       result.values[i*dimensions+j]=(double(value(i,j))-center[j])-result.mean[j];
-  }
+  });
   return result;
 }
 inline CenteredResiduals centered_residuals(const float* sample,size_t rows,size_t dimensions,

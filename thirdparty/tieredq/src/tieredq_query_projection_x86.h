@@ -9,26 +9,25 @@
 #include <cmath>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include <stdexcept>
 #include <vector>
 
 namespace tq::tieredq_detail {
 // Borrow only for a query call: caches may outlive, move or copy their model.
-// Exactly one of basis (FP32 row-major, format 2) and basis_half (binary16 rank panels, format 3) is populated.
 struct FastQueryBasis {
-  const std::vector<float>& basis;
   const std::vector<uint16_t>& basis_half;
   const std::vector<float>& sigma;
   const std::vector<float>& centroids;
   const std::vector<float>& half_norms;
   size_t inputs;
   static FastQueryBasis from(const TieredQ& codec) {
-    return {codec.basis_,codec.basis_half_,codec.sigma_,codec.centroids_,codec.centroid_half_norms_,codec.model_dimensions()};
+    return {codec.basis_half_,codec.sigma_,codec.centroids_,codec.centroid_half_norms_,codec.model_dimensions()};
   }
-  bool half() const { return !basis_half.empty(); }
   float at(size_t input,size_t rank) const {
-    return half() ? half_decode(basis_half[basis_panel_position(inputs,input,rank)]) : basis[input*sigma.size()+rank];
+    return half_decode(basis_half[basis_panel_position(inputs,input,rank)]);
   }
 };
 // Centroid outputs are regenerated from the model per query; only the per-dimension mean shift is kept.
@@ -86,11 +85,27 @@ inline float fast_query_dot_avx512(const float* a,const float* b,size_t n) {
   }
   return _mm512_reduce_add_ps(_mm512_add_ps(low,high));
 }
+#elif defined(__aarch64__)
+inline float fast_query_dot_neon(const float* a,const float* b,size_t n) {
+  constexpr size_t lanes=4,chains=4;  // the chains hide the latency of the fused additions
+  float32x4_t sums[chains];
+  for (auto& chain:sums) chain=vdupq_n_f32(0);
+  size_t i=0;
+  for (;i+chains*lanes<=n;i+=chains*lanes) for (size_t c=0;c<chains;++c)
+    sums[c]=vfmaq_f32(sums[c],vld1q_f32(a+i+c*lanes),vld1q_f32(b+i+c*lanes));
+  float sum=vaddvq_f32(vaddq_f32(vaddq_f32(sums[0],sums[1]),vaddq_f32(sums[2],sums[3])));
+  for (;i<n;++i) sum+=a[i]*b[i];
+  return sum;
+}
 #endif
 inline float fast_query_dot(const float* a,const float* b,size_t n) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("avx512f")) return fast_query_dot_avx512(a,b,n);
-  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return fast_query_dot_avx2(a,b,n);
+  static const bool has_avx512=__builtin_cpu_supports("avx512f");
+  static const bool has_avx2_fma=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  if (has_avx512) return fast_query_dot_avx512(a,b,n);
+  if (has_avx2_fma) return fast_query_dot_avx2(a,b,n);
+#elif defined(__aarch64__)
+  return fast_query_dot_neon(a,b,n);
 #endif
   float sum=0;
   for (size_t i=0;i<n;++i) sum+=a[i]*b[i];
@@ -108,51 +123,6 @@ inline void project_fast_centroids(const FastQueryProjection& map,const float* v
     output[k+cid]=norm>0 ? dot/norm : 0;
   }
 }
-// Regenerate basis*sigma before multiplying by the query, preserving the old FP32 rounding. A binary16 basis
-// projects through its rank panels (tieredq_basis_panels.h) with the same arithmetic; the FP32 basis of format-2
-// models keeps its row order.
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("avx2")))
-inline void project_fast_weights_avx2(const FastQueryProjection& map,const float* vector,
-    FastQueryBasis source,float* output) {
-  constexpr size_t lanes=8;
-  for (size_t i=0;i<map.dimensions;++i) {
-    const auto query=_mm256_set1_ps(vector[i]);
-    const size_t row=i*map.weights;
-    size_t rank=0;
-    for (;rank+lanes<=map.weights;rank+=lanes) {
-      const auto coefficient=_mm256_mul_ps(_mm256_loadu_ps(source.basis.data()+row+rank),_mm256_loadu_ps(source.sigma.data()+rank));
-      _mm256_storeu_ps(output+rank,_mm256_add_ps(_mm256_loadu_ps(output+rank),_mm256_mul_ps(query,coefficient)));
-    }
-    for (;rank<map.weights;++rank)
-      output[rank]+=vector[i]*(source.basis[row+rank]*source.sigma[rank]);
-  }
-}
-__attribute__((target("avx512f")))
-inline void project_fast_weights_avx512(const FastQueryProjection& map,const float* vector,
-    FastQueryBasis source,float* output) {
-  constexpr size_t lanes=16;
-  for (size_t i=0;i<map.dimensions;++i) {
-    const auto query=_mm512_set1_ps(vector[i]);
-    const size_t row=i*map.weights;
-    for (size_t rank=0;rank<map.weights;rank+=lanes) {
-      const auto mask=__mmask16((1u<<std::min(lanes,map.weights-rank))-1);
-      const auto coefficient=_mm512_mul_ps(_mm512_maskz_loadu_ps(mask,source.basis.data()+row+rank),
-          _mm512_maskz_loadu_ps(mask,source.sigma.data()+rank));
-      const auto sum=_mm512_add_ps(_mm512_maskz_loadu_ps(mask,output+rank),_mm512_mul_ps(query,coefficient));
-      _mm512_mask_storeu_ps(output+rank,mask,sum);
-    }
-  }
-}
-#endif
-inline void project_fast_weights_fp32(const FastQueryProjection& map,const float* vector,FastQueryBasis source,float* output) {
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("avx512f")) return project_fast_weights_avx512(map,vector,source,output);
-  if (__builtin_cpu_supports("avx2")) return project_fast_weights_avx2(map,vector,source,output);
-#endif
-  for (size_t i=0;i<map.dimensions;++i) for (size_t rank=0;rank<map.weights;++rank)
-    output[rank]+=vector[i]*(source.basis[i*map.weights+rank]*source.sigma[rank]);
-}
 // Per query: weights [0, m), centroid scores [m, m + k) and correction weights [m + k, m + 2k). A binary16
 // basis projects up to basis_query_tile queries per pass over the basis.
 inline std::vector<std::vector<float>> project_fast_queries(const FastQueryProjection& map,const float* vectors,
@@ -161,10 +131,6 @@ inline std::vector<std::vector<float>> project_fast_queries(const FastQueryProje
   for (size_t row=0;row<rows;++row) {
     outputs[row].assign(map.weights+2*map.centroids,0);
     project_fast_centroids(map,vectors+row*map.dimensions,source,outputs[row].data()+map.weights);
-  }
-  if (!source.half()) {
-    for (size_t row=0;row<rows;++row) project_fast_weights_fp32(map,vectors+row*map.dimensions,source,outputs[row].data());
-    return outputs;
   }
   std::vector<float> weights(std::min(rows,basis_query_tile)*map.weights);
   for (size_t first=0;first<rows;first+=basis_query_tile) {

@@ -12,7 +12,7 @@
 // IVF_TIEREDQ: build, search, range search, AnnIterator, bitset filtering, refine + HasRawData/GetVectorByIds,
 // serialization/mmap and config checks, plus the Faiss-level IndexIVFTieredQ's merge_from (which the knowhere API does
 // not reach) and fine-tier search/iterator/mmap on steep-spectrum data.
-// Recall bounds are loose on purpose: TieredQ training follows the toolchain's and BLAS's numerics, so trained models
+// Recall bounds are loose on purpose: TieredQ training follows the toolchain's and CPU's numerics, so trained models
 // differ slightly between hosts.
 
 #include <faiss/IndexFlat.h>
@@ -588,6 +588,42 @@ TEST_CASE("Test ManifoldBlocks chunked encode", "[ivf_tieredq]") {
     REQUIRE(chunked == batched);
 }
 
+TEST_CASE("Test IndexIVFTieredQ mmap with empty lists", "[ivf_tieredq]") {
+    using knowhere::ivf_tieredq::IndexIVFTieredQ;
+    constexpr faiss::idx_t stored_rows = 3;  // fewer than lists, so most lists never get a block
+    const auto train_ds = GenDataSet(kRows, kDim, 7);
+    const auto* x = static_cast<const float*>(train_ds->GetTensor());
+    IndexIVFTieredQ index(new faiss::IndexFlat(kDim, faiss::METRIC_L2), kDim, kNlist, uint32_t(kBitsPerDim * kDim),
+                          faiss::METRIC_L2);
+    index.own_fields = true;
+    index.manifolds = 1;
+    index.train(kRows, x);
+    index.add(stored_rows, x);
+    index.nprobe = kNlist;
+    std::vector<float> distances(stored_rows);
+    std::vector<faiss::idx_t> labels(stored_rows);
+    index.search(1, x, stored_rows, distances.data(), labels.data());
+
+    faiss::VectorIOWriter writer;
+    knowhere::ivf_tieredq::write_index_tieredq(index, &writer);
+    {
+        std::ofstream out(kIndexFile, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(writer.data.data()), writer.data.size());
+        REQUIRE(out.good());
+    }
+    {
+        faiss::MappedFileIOReader reader(std::make_shared<faiss::MmappedFileMappingOwner>(kIndexFile));
+        const auto mapped = knowhere::ivf_tieredq::read_index_tieredq(&reader);
+        mapped->nprobe = kNlist;
+        std::vector<float> mapped_distances(stored_rows);
+        std::vector<faiss::idx_t> mapped_labels(stored_rows);
+        mapped->search(1, x, stored_rows, mapped_distances.data(), mapped_labels.data());
+        REQUIRE(mapped_labels == labels);
+        REQUIRE(mapped_distances == distances);
+    }
+    std::remove(kIndexFile);
+}
+
 TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
     using knowhere::ivf_tieredq::IndexIVFTieredQ;
     // Steep spectra make models code top ranks wider than the fast-scan prefix, so they get fine tiers.
@@ -611,7 +647,7 @@ TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
     index->manifolds = manifolds;
     index->train(kRows, x);
     index->add(kRows, x);
-    REQUIRE(index->fine_tiers());
+    REQUIRE(index->blocks().fine_tiers());
     index->nprobe = kNlist;
     std::vector<float> distances(kQueries * kTopk);
     std::vector<faiss::idx_t> labels(kQueries * kTopk);
@@ -679,11 +715,11 @@ TEST_CASE("Test IndexIVFTieredQ fine tiers", "[ivf_tieredq]") {
         faiss::MappedFileIOReader mapped_reader(owner);
         auto mmapped = knowhere::ivf_tieredq::read_index_tieredq(&mapped_reader);
         REQUIRE(mmapped->lists().is_mmap());
-        REQUIRE(mmapped->fine_tiers());
+        REQUIRE(mmapped->blocks().fine_tiers());
         for (size_t list = 0; list < mmapped->nlist; ++list) {
             if (mmapped->lists().block_nbytes(list) > 0) {
                 const auto addr = reinterpret_cast<uintptr_t>(mmapped->lists().block_data(list));
-                REQUIRE(addr % tq::TieredQFastBlocks::alignment == 0);
+                REQUIRE(addr % knowhere::ivf_tieredq::ListBlocks::alignment == 0);
             }
         }
         REQUIRE_THROWS(mmapped->lists().resize(0, 0));

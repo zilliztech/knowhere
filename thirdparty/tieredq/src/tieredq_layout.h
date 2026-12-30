@@ -7,6 +7,8 @@
 #include <stdexcept>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace tq::tieredq_detail {
@@ -47,7 +49,7 @@ inline float half_decode(uint16_t value) {
   if (!exponent) return std::bit_cast<float>(sign|std::bit_cast<uint32_t>(float(mantissa)*subnormal_unit));
   return std::bit_cast<float>(sign|((uint32_t(value&0x7fff)<<float_mantissa_shift)+rebias));
 }
-// Binary16 to FP32 is exact, so the F16C and portable paths produce identical values.
+// Binary16 to FP32 is exact, so the F16C, NEON and portable paths produce identical values.
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx,f16c")))
 inline void half_decode_row_f16c(const uint16_t* in,float* out,size_t count) {
@@ -57,10 +59,24 @@ inline void half_decode_row_f16c(const uint16_t* in,float* out,size_t count) {
     _mm256_storeu_ps(out+i,_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in+i))));
   for (;i<count;++i) out[i]=half_decode(in[i]);
 }
+#elif defined(__aarch64__)
+inline void half_decode_row_neon(const uint16_t* in,float* out,size_t count) {
+  constexpr size_t lanes=8;
+  size_t i=0;
+  for (;i+lanes<=count;i+=lanes) {
+    const float16x8_t halves=vreinterpretq_f16_u16(vld1q_u16(in+i));
+    vst1q_f32(out+i,vcvt_f32_f16(vget_low_f16(halves)));
+    vst1q_f32(out+i+lanes/2,vcvt_high_f32_f16(halves));
+  }
+  for (;i<count;++i) out[i]=half_decode(in[i]);
+}
 #endif
 inline void half_decode_row(const uint16_t* in,float* out,size_t count) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("f16c")) return half_decode_row_f16c(in,out,count);
+  static const bool has_f16c=__builtin_cpu_supports("f16c");
+  if (has_f16c) return half_decode_row_f16c(in,out,count);
+#elif defined(__aarch64__)
+  return half_decode_row_neon(in,out,count);
 #endif
   for (size_t i=0;i<count;++i) out[i]=half_decode(in[i]);
 }

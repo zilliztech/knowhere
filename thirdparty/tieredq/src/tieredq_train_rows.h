@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <vector>
 
 namespace tq::tieredq_detail {
@@ -18,13 +18,12 @@ struct TrainingRows {
   const float* row(size_t sample_row) const { return data+size_t(ids ? ids[sample_row] : sample_row)*dimensions; }
   TrainingRows normalized(size_t rows) const {
     TrainingRows result=*this; result.norms.resize(rows);
-#pragma omp parallel for schedule(static) if(rows>=1024 && !omp_in_parallel())
-    for (size_t i=0;i<rows;++i) {
+    tieredq_detail::parallel_for(rows, [&](size_t i) {
       const float* x=row(i);
       double square=0;
       for (size_t j=0;j<dimensions;++j) square+=double(x[j])*x[j];
       result.norms[i]=std::sqrt(square);
-    }
+    }, rows>=1024 ? 0 : 1);
     return result;
   }
   // Calls f with value(row, j), the sample row's model-space coordinate; one callable type per representation.

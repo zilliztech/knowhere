@@ -27,36 +27,20 @@ namespace {
 constexpr size_t trailing_metadata_bytes = tq::TieredQ::metadata_bytes - 1;
 constexpr size_t max_manifolds = size_t(std::numeric_limits<uint8_t>::max()) + 1;
 
-// Per-thread scratch rows: write_row runs once per stored row.
-enum ScratchRow { scratch_local, scratch_scan, scratch_rows };
-std::vector<uint8_t>&
-scratch_row(ScratchRow which, size_t bytes) {
-    thread_local std::vector<uint8_t> rows[scratch_rows];
-    rows[which].resize(bytes);
-    return rows[which];
-}
 }  // namespace
 
-ManifoldBlocks::ManifoldBlocks(const tq::TieredQ& codec, const std::vector<uint32_t>& formats) : codec_(codec) {
+ManifoldBlocks::ManifoldBlocks(const tq::TieredQ& codec) : codec_(codec) {
     const size_t count = codec_.manifolds();
     FAISS_THROW_IF_NOT_MSG(count <= max_manifolds, "IndexIVFTieredQ supports at most 256 manifolds");
-    FAISS_THROW_IF_NOT_MSG(formats.empty() || formats.size() == count, "one block format per manifold");
     blocks_.reserve(count);
     for (size_t m = 0; m < count; ++m) {
-        const auto& sub = codec_.manifold(m);
-        blocks_.push_back(formats.empty() ? std::make_unique<const tq::TieredQFastBlocks>(sub)
-                                          : std::make_unique<const tq::TieredQFastBlocks>(sub, formats[m]));
+        blocks_.push_back(std::make_unique<const ListBlocks>(codec_.manifold(m)));
     }
 }
 
-std::vector<uint32_t>
-ManifoldBlocks::formats() const {
-    std::vector<uint32_t> out;
-    out.reserve(blocks_.size());
-    for (const auto& blocks : blocks_) {
-        out.push_back(blocks->format());
-    }
-    return out;
+bool
+ManifoldBlocks::fine_tiers() const {
+    return std::any_of(blocks_.begin(), blocks_.end(), [](const auto& blocks) { return blocks->fine_bytes() != 0; });
 }
 
 std::vector<uint8_t>
@@ -137,54 +121,38 @@ void
 ManifoldBlocks::write_row(size_t manifold, uint8_t* block, uint8_t* fine, size_t capacity, size_t slot,
                           const uint8_t* row) const {
     const auto& blocks = *blocks_[manifold];
-    const uint8_t* model_row = row;
-    if (multi()) {
-        const auto& sub = codec_.manifold(manifold);
-        auto& local = scratch_row(scratch_local, sub.bytes_per_vector());
-        if (manifold_of(row) == manifold) {
-            to_local(row, local.data());
-        } else {
-            std::vector<float> decoded(codec_.config().dimensions);
-            codec_.decode(row, 1, decoded.data());
-            sub.encode(decoded.data(), 1, local.data());
-        }
-        model_row = local.data();
-    }
-    if (blocks.fine_bytes() == 0) {
-        blocks.write_row(block, capacity, slot, model_row);
+    if (!multi()) {
+        blocks.write_row(block, fine, capacity, slot, row);
         return;
     }
-    auto& scan_row = scratch_row(scratch_scan, blocks.codec().bytes_per_vector());
-    blocks.split(model_row, 1, scan_row.data(), fine + slot * blocks.fine_bytes());
-    blocks.write_row(block, capacity, slot, scan_row.data());
+    const auto& sub = blocks.codec();
+    // Per thread, as this runs once per stored row.
+    thread_local std::vector<uint8_t> local;
+    local.resize(sub.bytes_per_vector());
+    if (manifold_of(row) == manifold) {
+        to_local(row, local.data());
+    } else {
+        std::vector<float> decoded(codec_.config().dimensions);
+        codec_.decode(row, 1, decoded.data());
+        sub.encode(decoded.data(), 1, local.data());
+    }
+    blocks.write_row(block, fine, capacity, slot, local.data());
 }
 
 void
 ManifoldBlocks::read_rows(size_t manifold, const uint8_t* block, const uint8_t* fine, size_t capacity,
                           const uint32_t* slots, size_t count, uint8_t* rows) const {
     const auto& blocks = *blocks_[manifold];
-    const size_t model_stride = blocks.model().bytes_per_vector();
-    // Sub-codec rows: written in place for a single manifold, else converted to codec rows below.
-    std::vector<uint8_t> local(multi() ? count * model_stride : 0);
-    uint8_t* model_rows = multi() ? local.data() : rows;
-    const size_t fine_stride = blocks.fine_bytes();
-    if (fine_stride == 0) {
-        blocks.rows(block, capacity, slots, count, model_rows);
-    } else {
-        std::vector<uint8_t> scan_rows(count * blocks.codec().bytes_per_vector());
-        std::vector<uint8_t> fine_rows(count * fine_stride);
-        blocks.rows(block, capacity, slots, count, scan_rows.data());
-        for (size_t i = 0; i < count; ++i) {
-            std::memcpy(fine_rows.data() + i * fine_stride, fine + size_t(slots[i]) * fine_stride, fine_stride);
-        }
-        blocks.join(scan_rows.data(), fine_rows.data(), count, model_rows);
-    }
     if (!multi()) {
+        blocks.read_rows(block, fine, capacity, slots, count, rows);
         return;
     }
+    const size_t local_stride = blocks.codec().bytes_per_vector();
     const size_t stride = codec_.bytes_per_vector();
+    std::vector<uint8_t> local(count * local_stride);
+    blocks.read_rows(block, fine, capacity, slots, count, local.data());
     for (size_t i = 0; i < count; ++i) {
-        to_global(manifold, local.data() + i * model_stride, rows + i * stride);
+        to_global(manifold, local.data() + i * local_stride, rows + i * stride);
     }
 }
 
@@ -195,7 +163,7 @@ ManifoldBlocks::memory_bytes() const {
         return bytes;
     }
     for (const auto& blocks : blocks_) {
-        bytes += blocks->model().memory_bytes();
+        bytes += blocks->codec().memory_bytes();
     }
     return bytes;
 }

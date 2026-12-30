@@ -10,12 +10,12 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
 // IndexIVFTieredQ serialization (v4): a header, the coarse quantizer as faiss::write_index bytes, the TieredQ codec,
-// its block format per manifold, each list's manifold and (count, capacity) directory, followed by three aligned
+// each list's manifold and (count, capacity) directory, followed by three aligned
 // contiguous bulk sections (ids, 64-byte-aligned blocks, and fine rows with fine_read_slack trailing bytes).
 // Reading through a faiss::MappedFileIOReader binds TieredQInvertedLists directly to zero-copy views into the
 // mapping; any other faiss::IOReader loads the sections into memory.
-//   magic u32 | version u32 (4) | d u64 | nlist u64 | metric u32 | code_bits u32 | ntotal u64
-//   quantizer (faiss::write_index) | codec: bytes u64, data | manifolds u32 | formats u32[manifolds]
+//   magic u32 | version u32 (5) | d u64 | nlist u64 | metric u32 | code_bits u32 | ntotal u64
+//   quantizer (faiss::write_index) | codec: bytes u64, data
 //   list manifolds u8[nlist] | wide ids u32 | per-list (count u64, capacity u64)[nlist]
 //   [pad to 8] ids: (u32 or, when wide, i64)[sum(count)]
 //   [pad to 64] per list with block_bytes > 0: [pad to 64] block u8[block_bytes]
@@ -37,9 +37,9 @@ namespace knowhere::ivf_tieredq {
 
 namespace {
 constexpr uint32_t format_magic = 0x4B465154;  // "TQFK"
-constexpr uint32_t format_version = 4;
+constexpr uint32_t format_version = 5;
 constexpr size_t ids_alignment = alignof(idx_t);
-constexpr size_t block_alignment = tq::TieredQFastBlocks::alignment;
+constexpr size_t block_alignment = ListBlocks::alignment;
 constexpr size_t fine_alignment = alignof(uint64_t);
 
 struct CountingIOWriter final : faiss::IOWriter {
@@ -166,9 +166,6 @@ write_index_tieredq(const IndexIVFTieredQ& index, faiss::IOWriter* writer) {
     const auto codec = index.codec().serialize();
     put<uint64_t>(&out, codec.size());
     write_bytes(&out, codec.data(), codec.size());
-    const auto formats = index.blocks().formats();
-    put<uint32_t>(&out, uint32_t(formats.size()));
-    write_bytes(&out, formats.data(), formats.size() * sizeof(uint32_t));
     const auto list_manifolds = lists.manifolds();
     write_bytes(&out, list_manifolds.data(), list_manifolds.size());
     put<uint32_t>(&out, lists.wide_ids());
@@ -204,13 +201,13 @@ write_index_tieredq(const IndexIVFTieredQ& index, faiss::IOWriter* writer) {
     }
 
     // Section 3: contiguous fine rows with trailing read slack for score_fine.
-    if (index.fine_tiers()) {
+    if (index.blocks().fine_tiers()) {
         pad_writer(out, fine_alignment);
         for (size_t list = 0; list < index.nlist; ++list) {
-            const size_t fine_bytes = lists.list_size(list) * index.blocks().fine_bytes(lists.manifold(list));
+            const size_t fine_bytes = lists.list_size(list) * index.blocks().blocks(lists.manifold(list)).fine_bytes();
             write_bytes(&out, lists.fine_data(list), fine_bytes);
         }
-        std::array<uint8_t, tq::TieredQFastBlocks::fine_read_slack> slack{};
+        std::array<uint8_t, ListBlocks::fine_read_slack> slack{};
         write_bytes(&out, slack.data(), slack.size());
     }
 }
@@ -238,16 +235,13 @@ read_index_tieredq(faiss::IOReader* reader) {
     std::vector<uint8_t> codec_bytes(get<uint64_t>(in));
     read_bytes(in, codec_bytes.data(), codec_bytes.size());
     const auto codec = tq::TieredQ::deserialize(codec_bytes);
-    std::vector<uint32_t> formats(get<uint32_t>(in));
-    FAISS_THROW_IF_NOT_MSG(formats.size() == codec.manifolds(), "block formats do not fit the codec");
-    read_bytes(in, formats.data(), formats.size() * sizeof(uint32_t));
     std::vector<uint8_t> list_manifolds(nlist);
     read_bytes(in, list_manifolds.data(), list_manifolds.size());
 
     auto index = std::make_unique<IndexIVFTieredQ>(quantizer.get(), d, nlist, code_bits, metric);
     index->own_fields = true;
     quantizer.release();
-    index->set_codec(codec, formats, list_manifolds);
+    index->set_codec(codec, list_manifolds);
     auto& lists = index->lists();
     const bool wide_ids = get<uint32_t>(in) != 0;
 
@@ -301,17 +295,17 @@ read_index_tieredq(faiss::IOReader* reader) {
         }
 
         // Section 3: zero-copy fine rows (with trailing slack guaranteed readable inside mapping).
-        if (index->fine_tiers()) {
+        if (index->blocks().fine_tiers()) {
             skip_pad(in, stream_pos(), fine_alignment);
             size_t total_fine_bytes = 0;
             for (size_t list = 0; list < nlist; ++list) {
-                total_fine_bytes += counts[list] * index->blocks().fine_bytes(lists.manifold(list));
+                total_fine_bytes += counts[list] * index->blocks().blocks(lists.manifold(list)).fine_bytes();
             }
-            const uint8_t* fine_base = mmap_bytes(mapped, total_fine_bytes + tq::TieredQFastBlocks::fine_read_slack);
+            const uint8_t* fine_base = mmap_bytes(mapped, total_fine_bytes + ListBlocks::fine_read_slack);
             size_t fine_offset = 0;
             for (size_t list = 0; list < nlist; ++list) {
                 auto& stored = lists.lists[list];
-                const size_t fine_bytes = counts[list] * index->blocks().fine_bytes(stored.manifold);
+                const size_t fine_bytes = counts[list] * index->blocks().blocks(stored.manifold).fine_bytes();
                 if (fine_bytes > 0) {
                     stored.mmap_fine = fine_base + fine_offset;
                     fine_offset += fine_bytes;
@@ -356,13 +350,13 @@ read_index_tieredq(faiss::IOReader* reader) {
     }
 
     // Section 3: fine rows + trailing read slack.
-    if (index->fine_tiers()) {
+    if (index->blocks().fine_tiers()) {
         skip_pad(in, stream_pos(), fine_alignment);
         for (size_t list = 0; list < nlist; ++list) {
             auto& stored = lists.lists[list];
-            read_bytes(in, stored.fine.data(), counts[list] * index->blocks().fine_bytes(stored.manifold));
+            read_bytes(in, stored.fine.data(), counts[list] * index->blocks().blocks(stored.manifold).fine_bytes());
         }
-        std::array<uint8_t, tq::TieredQFastBlocks::fine_read_slack> slack{};
+        std::array<uint8_t, ListBlocks::fine_read_slack> slack{};
         read_bytes(in, slack.data(), slack.size());
     }
 

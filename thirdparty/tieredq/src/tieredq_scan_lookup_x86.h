@@ -9,7 +9,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <optional>
 
 namespace tq::tieredq_detail {
@@ -19,7 +19,8 @@ constexpr int lookup_quant_max=127;
 static_assert(lookup_scale_groups%2==0 && lookup_scale_groups*lookup_quant_max<=INT16_MAX);
 // One coordinate of a group: the row offset of its whole code, its rank and which part of the code it scores
 // (whole_code_part, or an index into its width's split, whose bits start at part_shift of the split code).
-struct LookupSlot { uint32_t bit, rank, code_bits, part, part_shift; };
+// tier indexes tier_levels when per-tier conditional-expectation prefix codebooks are active (#86).
+struct LookupSlot { uint32_t bit, rank, code_bits, part, part_shift, tier = whole_code_part; };
 // count coordinates whose (part) codes are bits wide, packed from the low nibble bit up.
 struct FastLookupGroup { uint32_t count, bits; std::array<LookupSlot,lookup_code_bits> slots; };
 struct FastScanLookupCache {
@@ -27,10 +28,11 @@ struct FastScanLookupCache {
   std::vector<FastLookupGroup> groups;
   BlockArray<uint8_t> codes;
   std::vector<std::vector<float>> levels;
+  std::vector<std::vector<float>> tier_levels; // optional per-tier prefix codebooks for narrow bit-splits
   AdditiveSplits splits; // per code width, present when that codebook is additive
   std::vector<uint32_t> section_ends; // exclusive last group of each section of groups sharing a table scale
   std::vector<float> code_probability; // per group and nibble code, for unit-Gaussian coordinates (pruning bounds)
-  // A view of one caller block (TieredQFastBlocks) may end on a shorter block: tail_block's pair rows are tail_docs
+  // A view of one caller block (ListBlocks) may end on a shorter block: tail_block's pair rows are tail_docs
   // apart (a multiple of lookup_vector_docs, with read slack after it); every other block keeps lookup_block_docs.
   size_t tail_block = SIZE_MAX, tail_docs = lookup_block_docs;
   size_t stride(size_t block) const { return block==tail_block ? tail_docs : lookup_block_docs; }
@@ -38,21 +40,26 @@ struct FastScanLookupCache {
   size_t allocated_bytes() const {
     size_t bytes=sizeof(*this)+projection.allocated_bytes()+groups.capacity()*sizeof(FastLookupGroup)+codes.capacity();
     bytes+=section_ends.capacity()*sizeof(uint32_t)+code_probability.capacity()*sizeof(float);
-    bytes+=levels.capacity()*sizeof(std::vector<float>);
+    bytes+=levels.capacity()*sizeof(std::vector<float>)+tier_levels.capacity()*sizeof(std::vector<float>);
     for (const auto& book:levels) bytes+=book.capacity()*sizeof(float);
+    for (const auto& book:tier_levels) bytes+=book.capacity()*sizeof(float);
     for (const auto& split:splits) if (split) for (const auto& book:split->part_levels) bytes+=book.capacity()*sizeof(float);
     return bytes;
   }
-  // Levels of one coordinate's (part) codes: its codebook, or one additive part.
+  // Levels of one coordinate's (part) codes: its per-tier prefix book, its codebook, or one additive part.
   const std::vector<float>& slot_levels(const LookupSlot& slot) const {
-    if (slot.part==whole_code_part) return levels[slot.code_bits];
+    if (slot.part==whole_code_part) {
+      if (slot.tier<tier_levels.size() && !tier_levels[slot.tier].empty()) return tier_levels[slot.tier];
+      return levels[slot.code_bits];
+    }
     return splits[slot.code_bits]->part_levels[slot.part];
   }
 };
-// Without a split, each tier packs its own groups in tier order. With one, coordinates join per-width streams
-// (split parts beside the tiers of their width), emitted in order of each width's first appearance.
-inline std::vector<FastLookupGroup> fast_lookup_groups(const std::vector<TieredQTier>& tiers,const AdditiveSplits& splits) {
-  const bool split=std::any_of(splits.begin(),splits.end(),[](const auto& s) { return s.has_value(); });
+// Without a split, each tier packs its own groups in tier order. With one (or pack_same_width for per-tier narrow
+// splits), coordinates join per-width streams emitted in order of each width's first appearance.
+inline std::vector<FastLookupGroup> fast_lookup_groups(const std::vector<TieredQTier>& tiers,const AdditiveSplits& splits,
+                                                       bool pack_same_width=false) {
+  const bool split=pack_same_width || std::any_of(splits.begin(),splits.end(),[](const auto& s) { return s.has_value(); });
   std::vector<std::vector<LookupSlot>> streams;
   std::vector<uint32_t> stream_bits;
   std::array<int,lookup_code_bits+1> stream_of; stream_of.fill(-1);
@@ -60,17 +67,20 @@ inline std::vector<FastLookupGroup> fast_lookup_groups(const std::vector<TieredQ
     if (!split || stream_of[bits]<0) { stream_of[bits]=int(streams.size()); streams.emplace_back(); stream_bits.push_back(bits); }
     return streams[size_t(stream_of[bits])];
   };
-  for (const auto& tier:tiers) {
+  for (size_t ti=0;ti<tiers.size();++ti) {
+    const auto& tier=tiers[ti];
     if (!splits[tier.bits]) {
       auto& whole=stream(tier.bits);
-      for (uint32_t j=0;j<tier.dimensions;++j) whole.push_back({tier.bit_offset+j*tier.bits,tier.start+j,tier.bits,whole_code_part,0});
+      for (uint32_t j=0;j<tier.dimensions;++j)
+        whole.push_back({tier.bit_offset+j*tier.bits,tier.start+j,tier.bits,whole_code_part,0,uint32_t(ti)});
       continue;
     }
     uint32_t shift=0;
     for (uint32_t part=0;part<splits[tier.bits]->part_bits.size();++part) {
       const uint32_t bits=splits[tier.bits]->part_bits[part];
       auto& parts=stream(bits);
-      for (uint32_t j=0;j<tier.dimensions;++j) parts.push_back({tier.bit_offset+j*tier.bits,tier.start+j,tier.bits,part,shift});
+      for (uint32_t j=0;j<tier.dimensions;++j)
+        parts.push_back({tier.bit_offset+j*tier.bits,tier.start+j,tier.bits,part,shift,uint32_t(ti)});
       shift+=bits;
     }
   }
@@ -154,8 +164,7 @@ inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, s
   for (size_t g = 0; g < ngroups; ++g) packers[g] = FastGroupPacker(lookup, lookup.groups[g]);
   const size_t start_doc = first_doc + lead;
   const size_t num_blocks = (rest + lookup_block_docs - 1) / lookup_block_docs;
-#pragma omp parallel for schedule(static) if(num_blocks > 1 && !omp_in_parallel())
-  for (size_t b = 0; b < num_blocks; ++b) {
+  tieredq_detail::parallel_for(num_blocks, [&](size_t b) {
     const size_t i0 = lead + b * lookup_block_docs;
     const size_t n = std::min(lookup_block_docs, rest - b * lookup_block_docs);
     const size_t block_idx = (start_doc / lookup_block_docs) + b;
@@ -175,26 +184,16 @@ inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, s
         for (size_t lane = 0; lane < n; ++lane) dst[lane] = p0.pack(rows + (i0 + lane) * stride);
       }
     }
-  }
+  }, num_blocks > 1 ? 0 : 1);
 }
 struct FastScanLookupQuery {
   std::vector<int8_t> tables;
   std::vector<float> scales, centroid_scores, correction_weights;
 };
-inline bool fast_lookup_supported(const std::vector<TieredQTier>& tiers,const std::vector<std::vector<float>>& levels) {
-  const auto splits=additive_splits(levels);
-  return std::all_of(tiers.begin(),tiers.end(),[&](const auto& tier){return tier.bits<=lookup_code_bits || splits[tier.bits];});
+inline bool fast_lookup_supported(const std::vector<TieredQTier>& tiers) {
+  return std::all_of(tiers.begin(),tiers.end(),[](const auto& tier) { return tier.bits<=lookup_code_bits; });
 }
-// Largest expected table magnitude of a group: query weights scale with sigma^2 for queries distributed like the data.
-inline float lookup_group_range(const FastScanLookupCache& cache,const FastLookupGroup& group,const std::vector<float>& sigma) {
-  float range=0;
-  for (uint32_t j=0;j<group.count;++j) {
-    const auto& slot=group.slots[j]; const auto& book=cache.slot_levels(slot);
-    range=std::max(range,sigma[slot.rank]*sigma[slot.rank]*(book.back()-book.front()));
-  }
-  return range;
-}
-// Probability of each sorted code of a unit-Gaussian coordinate quantized to its nearest level.
+
 inline std::vector<double> gaussian_code_masses(const std::vector<float>& book) {
   auto cdf=[](double x) { return 0.5*std::erfc(-x/std::sqrt(2.0)); };
   std::vector<double> masses(book.size());
@@ -213,7 +212,8 @@ inline void lookup_code_probabilities(FastScanLookupCache& cache) {
     std::vector<double> joint(1,1.0);
     for (uint32_t j=0;j<group.count;++j) {
       const auto& slot=group.slots[j];
-      const auto masses=gaussian_code_masses(cache.levels[slot.code_bits]);
+      const auto& book=slot.part==whole_code_part ? cache.slot_levels(slot) : cache.levels[slot.code_bits];
+      const auto masses=gaussian_code_masses(book);
       std::vector<double> marginal(size_t(1)<<group.bits,0.0);
       for (size_t code=0;code<masses.size();++code) {
         const uint32_t part=slot.part==whole_code_part ? uint32_t(code) : uint32_t(cache.splits[slot.code_bits]->code[code])>>slot.part_shift;
@@ -232,36 +232,22 @@ inline void uniform_lookup_sections(FastScanLookupCache& cache,size_t section_gr
   for (size_t end=section_groups;end<cache.groups.size();end+=section_groups) cache.section_ends.push_back(uint32_t(end));
   if (!cache.groups.empty()) cache.section_ends.push_back(uint32_t(cache.groups.size()));
 }
-// Byte tables share a scale per section, so models with wide tiers order groups by range: a low part next to its high
-// part would otherwise round away. Narrow models keep their stream order, which persisted codes depend on.
-inline void order_lookup_groups_by_range(FastScanLookupCache& cache,const std::vector<float>& sigma) {
-  std::vector<std::pair<float,FastLookupGroup>> ranked;
-  for (const auto& group:cache.groups) ranked.emplace_back(lookup_group_range(cache,group,sigma),group);
-  std::stable_sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b) { return a.first>b.first; });
-  for (size_t g=0;g<ranked.size();++g) cache.groups[g]=ranked[g].second;
-}
-// 7-8 bit tiers appear from about 4 bits/dim, where table rounding limits recall: 32-group sections lost 0.6 pt R@10
-// and 4-group ones 0.2 pt on OpenAI-100K, at the cost of more float conversions (#13). Clipping scales to RMS loses more.
-constexpr uint32_t fine_section_min_bits=7;
-constexpr size_t lookup_fine_scale_groups=4;
-static_assert(lookup_fine_scale_groups%lookup_pair_groups==0 && lookup_fine_scale_groups<=lookup_scale_groups);
 inline std::shared_ptr<FastScanCache> build_fast_lookup_cache(
     const std::vector<std::vector<float>>& levels, const std::vector<TieredQTier>& tiers,
     FastQueryProjection projection, size_t count, size_t stride, size_t code_bytes,
-    size_t num_centroids, const uint8_t* rows, const std::vector<float>& sigma={}, bool compact_meta = false) {
+    size_t num_centroids, const uint8_t* rows, bool compact_meta = false,
+    std::vector<std::vector<float>> tier_levels = {}) {
   auto cache=std::make_shared<FastScanCache>();
   auto lookup=std::make_shared<FastScanLookupCache>();
   cache->count=count; cache->dimensions=projection.weights;
   cache->blocks=(count+lookup_block_docs-1)/lookup_block_docs;
   lookup->projection=std::move(projection); lookup->levels=levels;
-  lookup->splits=additive_splits(levels);
-  lookup->groups=fast_lookup_groups(tiers,lookup->splits);
-  const bool wide=std::any_of(tiers.begin(),tiers.end(),[](const auto& tier) { return tier.bits>lookup_code_bits; });
-  if (wide && !sigma.empty()) order_lookup_groups_by_range(*lookup,sigma);
-  const bool fine=std::any_of(tiers.begin(),tiers.end(),[](const auto& tier) { return tier.bits>=fine_section_min_bits; });
-  uniform_lookup_sections(*lookup,fine ? lookup_fine_scale_groups : lookup_scale_groups);
+  const bool has_tier_levels=!tier_levels.empty();
+  lookup->tier_levels=std::move(tier_levels);
+  lookup->splits=has_tier_levels ? AdditiveSplits{} : additive_splits(levels);
+  lookup->groups=fast_lookup_groups(tiers,lookup->splits,has_tier_levels);
+  uniform_lookup_sections(*lookup,lookup_scale_groups);
   lookup_code_probabilities(*lookup);
-  cache->groups=lookup->groups.size();
   lookup->codes.assign(cache->blocks*lookup->pairs()*lookup_block_docs,0);
   build_fast_scan_metadata(*cache,cache->blocks*lookup_block_docs,stride,code_bytes,num_centroids,rows,compact_meta);
   pack_lookup_rows(*lookup,rows,stride,0,count);
@@ -389,6 +375,58 @@ inline void fast_lookup_tables_avx2(const FastScanLookupCache& cache,const float
     }
   }
 }
+#elif defined(__aarch64__)
+// NEON twin: four registers per group. vrnda rounds half away from zero, as round_half_away.
+inline void fast_lookup_tables_neon(const FastScanLookupCache& cache,const float* weights,FastScanLookupQuery& query) {
+  constexpr size_t lanes=4,quarters=lookup_table_entries/lanes;
+  static_assert(lookup_table_entries==16);
+  constexpr uint32_t bytes_of_index=0x04040404u,byte_offsets=0x03020100u;
+  const uint32x4_t codes[quarters]={{0,1,2,3},{4,5,6,7},{8,9,10,11},{12,13,14,15}};
+  float values[lookup_scale_groups*lookup_table_entries];
+  for (size_t section=0,start=0;section<cache.section_ends.size();start=cache.section_ends[section++]) {
+    const size_t count=cache.section_ends[section]-start;
+    float32x4_t peak=vdupq_n_f32(0);
+    for (size_t g=0;g<count;++g) {
+      const auto& group=cache.groups[start+g];
+      const uint32x4_t mask=vdupq_n_u32((1u<<group.bits)-1);
+      float32x4_t value[quarters];
+      for (auto& entry:value) entry=vdupq_n_f32(0);
+      for (uint32_t j=0;j<group.count;++j) {
+        const auto& levels=cache.slot_levels(group.slots[j]);
+        float padded[lookup_table_entries]={};
+        std::copy_n(levels.data(),std::min(levels.size(),lookup_table_entries),padded);
+        const uint8x16x4_t book=vld1q_u8_x4(reinterpret_cast<const uint8_t*>(padded));
+        const float weight=weights[group.slots[j].rank];
+        const int32x4_t shift=vdupq_n_s32(-int32_t(j*group.bits));  // vshl shifts right by negative counts
+        for (size_t h=0;h<quarters;++h) {
+          const uint32x4_t index=vandq_u32(vshlq_u32(codes[h],shift),mask);
+          const uint32x4_t bytes=vaddq_u32(vmulq_n_u32(index,bytes_of_index),vdupq_n_u32(byte_offsets));
+          const float32x4_t level=vreinterpretq_f32_u8(vqtbl4q_u8(book,vreinterpretq_u8_u32(bytes)));
+          value[h]=vaddq_f32(value[h],vmulq_n_f32(level,weight));
+        }
+      }
+      for (size_t h=0;h<quarters;++h) {
+        // x - x is zero exactly for finite x.
+        if (!vminvq_u32(vceqzq_f32(vsubq_f32(value[h],value[h])))) throw std::runtime_error("TieredQ: nonfinite fast scan table");
+        vst1q_f32(values+g*lookup_table_entries+h*lanes,value[h]);
+        peak=vmaxq_f32(peak,vabsq_f32(value[h]));
+      }
+    }
+    const float largest=vmaxvq_f32(peak);
+    const float scale=largest>0 ? std::max(largest/lookup_quant_max,std::numeric_limits<float>::min()) : 1;
+    query.scales.push_back(scale);
+    const float32x4_t divisor=vdupq_n_f32(scale),low=vdupq_n_f32(-float(lookup_quant_max)),high=vdupq_n_f32(float(lookup_quant_max));
+    for (size_t g=0;g<count;++g) {
+      int16x4_t words[quarters];
+      for (size_t h=0;h<quarters;++h) {
+        const float32x4_t rounded=vrndaq_f32(vdivq_f32(vld1q_f32(values+g*lookup_table_entries+h*lanes),divisor));
+        words[h]=vmovn_s32(vcvtq_s32_f32(vminq_f32(vmaxq_f32(rounded,low),high)));
+      }
+      vst1q_s8(query.tables.data()+(start+g)*lookup_table_entries,
+               vcombine_s8(vmovn_s16(vcombine_s16(words[0],words[1])),vmovn_s16(vcombine_s16(words[2],words[3]))));
+    }
+  }
+}
 #endif
 inline void fast_lookup_tables_scalar(const FastScanLookupCache& cache,const float* output,FastScanLookupQuery& query) {
   std::array<float,lookup_scale_groups*lookup_table_entries> values;
@@ -431,14 +469,19 @@ inline FastScanLookupQuery fast_lookup_query(const FastScanLookupCache& cache,co
   query.correction_weights.assign(output.begin()+m+k,output.begin()+m+2*k);
   query.tables.assign(cache.pairs()*lookup_pair_groups*lookup_table_entries,0);
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+  static const bool has_avx512=__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+  static const bool has_avx2=__builtin_cpu_supports("avx2");
+  if (has_avx512) {
     fast_lookup_tables_avx512(cache,output.data(),query);
     return query;
   }
-  if (__builtin_cpu_supports("avx2")) {
+  if (has_avx2) {
     fast_lookup_tables_avx2(cache,output.data(),query);
     return query;
   }
+#elif defined(__aarch64__)
+  fast_lookup_tables_neon(cache,output.data(),query);
+  return query;
 #endif
   fast_lookup_tables_scalar(cache,output.data(),query);
   return query;

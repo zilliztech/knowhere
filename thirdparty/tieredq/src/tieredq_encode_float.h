@@ -242,8 +242,7 @@ template<class T> void panel_matrix(const float* a, size_t rows, size_t lda, Pan
   if (!rows) return;
   if (kernel==TieredQKernel::scalar) return panel_matrix_scalar(a,rows,lda,b,c,ldc);
 #if defined(__aarch64__)
-  if (kernel==TieredQKernel::neon) return panel_matrix_neon(a,rows,lda,b,c,ldc);
-  if (kernel!=TieredQKernel::automatic) throw std::runtime_error("TieredQ: FP32 encoder kernel unavailable");
+  if (kernel==TieredQKernel::neon || kernel==TieredQKernel::automatic) return panel_matrix_neon(a,rows,lda,b,c,ldc);
 #endif
 #ifdef TQ_FLOAT_X86
   static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");

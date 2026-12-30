@@ -1,9 +1,4 @@
-// Fine tiers (#26, #31, #80): codes of up to widest_fine_code_bits whose top prefix_bits are an ordinary code of the
-// scan's prefix book. The fast scan reads only those prefixes and rescores its candidates exactly, so it keeps the
-// prefix width's speed. Fast IP/cosine targets refine the additive prefix book that the nibble scan needs; full
-// IP/cosine targets (exact fast scores) and L2 targets refine the 8-bit Lloyd-Max book that the exact scan reads.
-// Training keeps the fine allocation whenever it codes ranks wider than the prefix (with at least one byte of fine
-// bits for Lloyd-Max prefixes so 4-5 bit/dim L2 models do not pay byte/word padding for a couple of fine bits).
+// All metrics and modes refine Lloyd-Max prefixes when at least one byte of fine bits is allocated.
 #pragma once
 #include "tieredq_lookup_layout.h"
 #include "tieredq_train_allocation.h"
@@ -51,26 +46,13 @@ inline AllocationModel with_fine_books(AllocationModel narrow,const FineBooks& b
   return narrow;
 }
 
-// A fine-tier allocation, or none when it codes no rank wider than the prefix (or fewer than min_fine_bits total).
-inline std::optional<Allocation> fine_or_none(Allocation bits,unsigned prefix_bits,uint32_t min_fine_bits=1) {
-  uint32_t fine_bits=0;
-  for (unsigned b:bits) if (b>prefix_bits) fine_bits+=b-prefix_bits;
-  if (fine_bits<min_fine_bits) return std::nullopt;
-  return bits;
-}
-
-// Fast targets: the additive model's allocation, whose prefixes keep the nibble lookup layout.
-inline std::optional<Allocation> additive_fine_allocation(const AllocationModel& narrow,const FineBooks& books,
-    uint32_t fine_cap,uint32_t wide_dims,uint32_t code_bits) {
-  return fine_or_none(additive_wide_allocation(with_fine_books(narrow,books,fine_cap,wide_dims),code_bits,books.prefix_bits),
-                      books.prefix_bits);
-}
-
-// Full IP/cosine and L2 targets: dense Lloyd-Max codes, whose prefixes scan through the exact packed-code layout.
 inline std::optional<Allocation> lloyd_max_fine_allocation(const AllocationModel& narrow,const FineBooks& books,
     uint32_t fine_cap,uint32_t wide_dims,uint32_t code_bits) {
-  return fine_or_none(greedy_allocation(with_fine_books(narrow,books,fine_cap,wide_dims),code_bits,false),
-                      books.prefix_bits,CHAR_BIT);
+  auto bits=greedy_allocation(with_fine_books(narrow,books,fine_cap,wide_dims),code_bits,false);
+  uint32_t fine_bits=0;
+  for (unsigned b:bits) if (b>books.prefix_bits) fine_bits+=b-books.prefix_bits;
+  if (fine_bits<CHAR_BIT) return std::nullopt;
+  return bits;
 }
 
 } // namespace tq::tieredq_detail

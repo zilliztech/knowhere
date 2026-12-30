@@ -7,9 +7,11 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 namespace tq::tieredq_detail {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
@@ -29,10 +31,28 @@ __attribute__((target("avx512f"))) inline size_t above_threshold(const float* sc
   for (;i<n;++i) if (scores[i]>threshold) out[found++]=uint32_t(i);
   return found;
 }
+#elif defined(__aarch64__)
+// Few scores pass once the heap is warm, so whole blocks are rejected with one test.
+inline size_t above_threshold_neon(const float* scores,size_t n,float threshold,uint32_t* out) {
+  constexpr size_t lanes=4,vectors=4,selection_lanes=lanes*vectors;
+  const float32x4_t limit=vdupq_n_f32(threshold);
+  size_t found=0,i=0;
+  for (;i+selection_lanes<=n;i+=selection_lanes) {
+    uint32x4_t any=vdupq_n_u32(0);
+    for (size_t v=0;v<vectors;++v) any=vorrq_u32(any,vcgtq_f32(vld1q_f32(scores+i+v*lanes),limit));
+    if (!vmaxvq_u32(any)) continue;
+    for (size_t j=i;j<i+selection_lanes;++j) { out[found]=uint32_t(j); found+=scores[j]>threshold; }
+  }
+  for (;i<n;++i) if (scores[i]>threshold) out[found++]=uint32_t(i);
+  return found;
+}
 #endif
 inline size_t select_above(const float* scores,size_t n,float threshold,uint32_t* out) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("avx512f")) return tieredq_detail::above_threshold(scores,n,threshold,out);
+  static const bool has_avx512=__builtin_cpu_supports("avx512f");
+  if (has_avx512) return tieredq_detail::above_threshold(scores,n,threshold,out);
+#elif defined(__aarch64__)
+  return above_threshold_neon(scores,n,threshold,out);
 #endif
   size_t found=0;
   for (size_t i=0;i<n;++i) if (scores[i]>threshold) out[found++]=uint32_t(i);
@@ -75,34 +95,32 @@ auto prepare_search_queries(const float* queries,size_t rows,size_t dimensions,P
   std::vector<Prepared> prepared(rows);
   if (!rows) return prepared;
   std::exception_ptr failure; std::mutex failure_mutex;
-#pragma omp parallel for schedule(static) num_threads(std::min(rows,size_t(omp_get_max_threads()))) if(rows>1 && !omp_in_parallel())
-  for (size_t row=0;row<rows;++row) {
+  tieredq_detail::parallel_for(rows, [&](size_t row) {
     try { prepared[row]=prepare(queries+row*dimensions); }
     catch (...) {
       std::lock_guard<std::mutex> lock(failure_mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, rows>1 ? std::min(rows,tieredq_detail::max_threads()) : 1);
   if (failure) std::rethrow_exception(failure);
   return prepared;
 }
 // Rows per preparation tile: as tall as `tallest` (sharing basis traffic) while still giving every worker a tile.
 inline size_t query_tile_height(size_t rows,size_t tallest) {
-  const size_t workers=omp_in_parallel() ? 1 : std::max<size_t>(1,size_t(omp_get_max_threads()));
+  const size_t workers=tieredq_detail::in_parallel() ? 1 : std::max<size_t>(1,tieredq_detail::max_threads());
   return std::clamp<size_t>((rows+workers-1)/workers,1,tallest);
 }
 // Runs task(i) for i in [0, count) in parallel (serially inside a parallel region); rethrows the first failure.
 template<class Task>
 void parallel_tasks(size_t count,Task task) {
   std::exception_ptr failure; std::mutex failure_mutex;
-#pragma omp parallel for schedule(static) num_threads(std::max<size_t>(1,std::min(count,size_t(omp_get_max_threads())))) if(count>1 && !omp_in_parallel())
-  for (size_t i=0;i<count;++i) {
+  tieredq_detail::parallel_for(count, [&](size_t i) {
     try { task(i); }
     catch (...) {
       std::lock_guard<std::mutex> lock(failure_mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, count>1 ? std::max<size_t>(1,std::min(count,tieredq_detail::max_threads())) : 1);
   if (failure) std::rethrow_exception(failure);
 }
 // Prepares queries in tiles of up to `tile` rows, tiles in parallel: prepare_tile(first_query, rows, out).

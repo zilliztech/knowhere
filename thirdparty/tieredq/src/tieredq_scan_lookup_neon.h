@@ -79,10 +79,11 @@ inline void lookup_sections_neon(const FastScanLookupCache& lookup,const FastSca
     int16x8_t sums[Vectors][2];
     for (auto& vector:sums) for (auto& sum:vector) sum=vdupq_n_s16(0);
     const size_t end=lookup.section_ends[section];
-    for (size_t g=start;g<end;g+=lookup_pair_groups) {
-      const auto low_table=vld1q_s8(q.tables.data()+g*lookup_table_entries);
-      const auto high_table=vld1q_s8(q.tables.data()+(g+1)*lookup_table_entries);
-      const uint8_t* pair=base+g/lookup_pair_groups*stride;
+    const uint8_t* pair=base+(start/lookup_pair_groups)*stride;
+    const int8_t* tbl=q.tables.data()+start*lookup_table_entries;
+    for (size_t g=start;g<end;g+=lookup_pair_groups,pair+=stride,tbl+=2*lookup_table_entries) {
+      const auto low_table=vld1q_s8(tbl);
+      const auto high_table=vld1q_s8(tbl+lookup_table_entries);
       for (size_t v=0;v<Vectors;++v) {
         const auto packed=vld1q_u8(pair+v*lookup_vector_docs);
         const auto low=vqtbl1q_s8(low_table,vandq_u8(packed,mask));

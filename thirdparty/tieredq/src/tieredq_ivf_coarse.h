@@ -11,7 +11,7 @@
 #include "tieredq_train_kmeans.h"
 #include "training_rng.h"
 #include <cmath>
-#include <omp.h>
+#include "tieredq_parallel.h"
 
 namespace tq::tieredq_detail {
 struct CoarseQuantizer {
@@ -49,13 +49,12 @@ struct CoarseQuantizer {
   // out[r * lists + c] = rows[r].c - |c|^2 / 2, parallel over row blocks.
   void closeness(const float* rows,size_t count,float* out) const {
     const size_t width=panels.padded_columns(),blocks=(count+block_rows-1)/block_rows;
-#pragma omp parallel for schedule(dynamic) if(blocks>1 && !omp_in_parallel())
-    for (size_t block=0;block<blocks;++block) {
+    tieredq_detail::parallel_for_dynamic(blocks, 1, [&](size_t block) {
       const size_t first=block*block_rows,n=std::min(block_rows,count-first);
       std::vector<float> dots(n*width);
       half_matrix(rows+first*dimensions,n,dimensions,panels,dots.data(),width);
       for (size_t r=0;r<n;++r) for (size_t c=0;c<lists;++c) out[(first+r)*lists+c]=dots[r*width+c]*scales[c]-half_norms[c];
-    }
+    }, blocks>1 ? 0 : 1);
   }
   // Nearest list per row; ties keep the lowest list id.
   void assign(const float* rows,size_t count,uint32_t* ids) const {

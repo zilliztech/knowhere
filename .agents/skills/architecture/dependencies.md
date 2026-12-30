@@ -38,14 +38,15 @@ Located in `thirdparty/`, these are forked/customized versions of core algorithm
 
 ## TieredQ
 
-- **Source**: TieredQ vector codec (MIT), a pinned copy of its `include/` and `src/` (commit in `VERSION`)
+- **Source**: TieredQ vector codec (MIT), a pinned copy of its `include/` and `src/` without the index types Knowhere
+  does not use, plus the small `knowhere.patch` (commit and update steps in `VERSION`)
 - **Location**: `thirdparty/tieredq/`, built by `cmake/libs/libtieredq.cmake`
-- **Provides**: The TieredQ codec and its fast-scan list blocks
+- **Provides**: The TieredQ codec and fast-scan kernels; `src/index/ivf/tieredq/list_blocks.cc` is compiled into it
 - **Used by**: IVF_TIEREDQ (`src/index/ivf/tieredq/`, a `faiss::IndexIVF` subclass, and `src/index/ivf/ivftq_wrapper.cc`)
 - **Key features**:
   - Fractional bit budgets per dimension
   - Kernels chosen at run time (scalar, AVX2, AVX-512, NEON)
-  - Training uses the BLAS/LAPACK that Faiss links
+  - Own linear algebra and thread pool (no BLAS, LAPACK or OpenMP); builds set its thread count from OpenMP's
 
 ## Build Dependencies
 

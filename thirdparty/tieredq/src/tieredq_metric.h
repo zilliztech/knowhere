@@ -5,16 +5,12 @@
 // benchmark lift of #4 did). s is the largest training row norm.
 #pragma once
 #include "tieredq_io.h"
+#include "tieredq_train_linalg.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <vector>
-
-extern "C" {
-void dpotrf_(const char*,const int*,double*,const int*,int*);
-void dtrtri_(const char*,const char*,const int*,double*,const int*,int*);
-}
 
 namespace tq::tieredq_detail {
 constexpr size_t lift_calibration_rows=32768;
@@ -22,7 +18,7 @@ constexpr size_t lift_calibration_rows=32768;
 inline std::vector<double> lower_cholesky(std::vector<double> moment,int n,double ridge) {
   for (int i=0;i<n;++i) moment[size_t(i)*n+i]+=ridge;
   const char lower='L'; int info=0;
-  dpotrf_(&lower,&n,moment.data(),&n,&info);
+  TrainingLinalg::get().cholesky(&lower,&n,moment.data(),&n,&info);
   if (info) return {};
   for (int j=0;j<n;++j) for (int i=0;i<j;++i) moment[size_t(j)*n+i]=0;
   return moment;
@@ -56,7 +52,7 @@ inline std::vector<float> l2_query_map(const std::vector<float>& base_map,size_t
   std::vector<double> inverse(lifted*lifted);
   for (size_t i=0;i<lifted;++i) for (size_t j=0;j<lifted;++j) inverse[i+j*lifted]=base_map[i*lifted+j];
   const char lower='L',general='N'; const int n=int(lifted); int info=0;
-  dtrtri_(&lower,&general,&n,inverse.data(),&n,&info);
+  TrainingLinalg::get().tri_inverse(&lower,&general,&n,inverse.data(),&n,&info);
   if (info) bad("singular L2 lift");
   std::vector<float> map(lifted*lifted);
   for (size_t i=0;i<lifted;++i) for (size_t j=0;j<lifted;++j) map[i*lifted+j]=j>=i ? float(inverse[j+i*lifted]) : 0.0f;
