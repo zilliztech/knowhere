@@ -46,7 +46,7 @@ struct BlockLayout {
                        ListBlocks::alignment * ListBlocks::alignment),
           codes_bytes(capacity * pairs) {
     }
-    size_t
+    [[nodiscard]] size_t
     bytes() const {
         return capacity == 0 ? 0 : codes_offset + codes_bytes + block_read_slack;
     }
@@ -84,11 +84,11 @@ store_stored_row(const detail::FastScanLookupCache& lookup, size_t code_bytes, u
                           slot % detail::lookup_block_docs;
     // Each byte holds the nibbles of two code groups.
     for (size_t g = 0; g < lookup.groups.size(); ++g) {
-        const auto code = uint32_t(detail::lookup_group_code(lookup, lookup.groups[g], row));
-        const uint32_t shift = uint32_t(g % detail::lookup_pair_groups * detail::lookup_code_bits);
-        const uint32_t nibble_mask = uint32_t(detail::lookup_table_entries - 1) << shift;
+        const auto code = detail::lookup_group_code(lookup, lookup.groups[g], row);
+        const uint32_t shift = static_cast<uint32_t>(g % detail::lookup_pair_groups * detail::lookup_code_bits);
+        const uint32_t nibble_mask = static_cast<uint32_t>(detail::lookup_table_entries - 1) << shift;
         uint8_t& pair = first_pair[g / detail::lookup_pair_groups * stride];
-        pair = uint8_t((pair & ~nibble_mask) | (code << shift));
+        pair = static_cast<uint8_t>((pair & ~nibble_mask) | (code << shift));
     }
 }
 
@@ -153,8 +153,12 @@ ListBlocks::ListBlocks(const tq::TieredQ& codec) : codec_(codec) {
         prefix_books = FastFine::build_prefix_books(tiers, codec_.levels_);
         const double residual = FastFine::compute_prefix_residual(tiers, codec_.levels_, codec_.sigma_);
         auto prefix = codec_.prefix_view(FastFine::prefix_tiers(tiers));
-        fine_ = std::make_shared<const FastFine>(
-            FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr, prefix_books, residual});
+        fine_ = std::make_shared<const FastFine>(FastFine{.prefix = std::move(prefix),
+                                                          .tiers = std::move(tiers),
+                                                          .fine_bytes = fine_bytes,
+                                                          .reader = nullptr,
+                                                          .prefix_books = prefix_books,
+                                                          .prefix_residual = residual});
     }
     const auto& stored = stored_codec();
     if (!detail::fast_lookup_supported(stored.tiers_)) {
@@ -225,7 +229,8 @@ ListBlocks::read_rows(const uint8_t* block, const uint8_t* fine, size_t capacity
     std::vector<uint8_t> fine_rows(count * fine_stride);
     reader_->read(*view, slots, count, prefix_rows.data());
     for (size_t i = 0; i < count; ++i) {
-        std::memcpy(fine_rows.data() + i * fine_stride, fine + size_t(slots[i]) * fine_stride, fine_stride);
+        std::memcpy(fine_rows.data() + i * fine_stride, fine + static_cast<size_t>(slots[i]) * fine_stride,
+                    fine_stride);
     }
     fine_->join(codec_, prefix_rows.data(), fine_rows.data(), count, rows);
 }
@@ -243,7 +248,7 @@ ListBlocks::score_exact(const detail::FastScanCache& view, const tq::TieredQQuer
                       prefix_rows.data() + first * stride);
     }
     const auto prefix_row = [&](size_t i) { return prefix_rows.data() + i * stride; };
-    const auto fine_row = [&](size_t i) { return fine + size_t(slots[i]) * fine_->fine_bytes; };
+    const auto fine_row = [&](size_t i) { return fine + static_cast<size_t>(slots[i]) * fine_->fine_bytes; };
     fine_->for_each_dot(codec_.levels_, weights.weights.data(), count, prefix_row, fine_row, [&](size_t i, float dot) {
         const uint8_t* row = prefix_row(i);
         const uint8_t centroid = row[fields.centroid_offset()];

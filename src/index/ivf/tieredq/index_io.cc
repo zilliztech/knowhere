@@ -214,6 +214,7 @@ write_index_tieredq(const IndexIVFTieredQ& index, faiss::IOWriter* writer) {
 
 std::unique_ptr<IndexIVFTieredQ>
 read_index_tieredq(faiss::IOReader* reader) {
+    FAISS_THROW_IF_NOT_MSG(reader != nullptr, "no reader");
     auto* mapped = dynamic_cast<faiss::MappedFileIOReader*>(reader);
     const size_t mapped_start = mapped != nullptr ? mapped->pos : 0;
     CountingIOReader counting(reader);
@@ -228,9 +229,9 @@ read_index_tieredq(faiss::IOReader* reader) {
     const auto nlist = get<uint64_t>(in);
     const auto metric = faiss::MetricType(get<uint32_t>(in));
     const auto code_bits = get<uint32_t>(in);
-    const auto ntotal = idx_t(get<uint64_t>(in));
+    const auto ntotal = static_cast<idx_t>(get<uint64_t>(in));
     std::unique_ptr<faiss::Index> quantizer(faiss::read_index(in));
-    FAISS_THROW_IF_NOT_MSG(quantizer->d == idx_t(d) && quantizer->ntotal == idx_t(nlist),
+    FAISS_THROW_IF_NOT_MSG(std::cmp_equal(quantizer->d, d) && std::cmp_equal(quantizer->ntotal, nlist),
                            "quantizer does not fit the index");
     std::vector<uint8_t> codec_bytes(get<uint64_t>(in));
     read_bytes(in, codec_bytes.data(), codec_bytes.size());
@@ -249,8 +250,8 @@ read_index_tieredq(faiss::IOReader* reader) {
     std::vector<size_t> capacities(nlist);
     size_t total_ids = 0;
     for (size_t list = 0; list < nlist; ++list) {
-        counts[list] = size_t(get<uint64_t>(in));
-        capacities[list] = size_t(get<uint64_t>(in));
+        counts[list] = static_cast<size_t>(get<uint64_t>(in));
+        capacities[list] = static_cast<size_t>(get<uint64_t>(in));
         FAISS_THROW_IF_NOT_MSG(
             counts[list] <= capacities[list] && capacities[list] % TieredQInvertedLists::capacity_granularity == 0,
             "invalid IndexIVFTieredQ list");

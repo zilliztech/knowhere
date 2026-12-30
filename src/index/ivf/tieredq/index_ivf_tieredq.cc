@@ -28,6 +28,8 @@
 
 #include "index/ivf/tieredq/list_scanner.h"
 
+// The overrides repeat Faiss's default arguments.
+// NOLINTBEGIN(google-default-arguments)
 namespace knowhere::ivf_tieredq {
 
 namespace {
@@ -36,7 +38,7 @@ constexpr uint64_t training_seed = 0;
 constexpr uint32_t maximum_centroids = 256;
 // Rows assigned per step of add(), bounding the assignment's scratch; codes of the whole add are kept so each list
 // grows once.
-constexpr idx_t assign_chunk_rows = idx_t(1) << 20;
+constexpr idx_t assign_chunk_rows = static_cast<idx_t>(1) << 20;
 // Lists past capacity grow by half (amortized appends); lists shrunk below half their capacity give it back.
 constexpr size_t growth_divisor = 2;
 constexpr size_t shrink_divisor = 2;
@@ -44,7 +46,7 @@ constexpr size_t shrink_divisor = 2;
 // TieredQ trains and encodes on its own thread pool; Knowhere limits build threads through OpenMP.
 void
 follow_openmp_threads() {
-    tq::set_num_threads(size_t(omp_get_max_threads()));
+    tq::set_num_threads(static_cast<size_t>(omp_get_max_threads()));
 }
 
 size_t
@@ -125,13 +127,13 @@ TieredQInvertedLists::release_ids(size_t, const idx_t* ids) const {
 idx_t
 TieredQInvertedLists::get_single_id(size_t list_no, size_t offset) const {
     FAISS_THROW_IF_NOT(offset < list_size(list_no));
-    return wide_ids_ ? wide_ids_data(list_no)[offset] : idx_t(narrow_ids_data(list_no)[offset]);
+    return wide_ids_ ? wide_ids_data(list_no)[offset] : static_cast<idx_t>(narrow_ids_data(list_no)[offset]);
 }
 
 void
 TieredQInvertedLists::admit_ids(const idx_t* ids, size_t n) {
     FAISS_THROW_IF_NOT_MSG(!is_mmap(), "TieredQInvertedLists is read-only (mmap)");
-    const auto fits_narrow = [](idx_t id) { return id >= 0 && id <= idx_t(UINT32_MAX); };
+    const auto fits_narrow = [](idx_t id) { return std::in_range<uint32_t>(id); };
     if (wide_ids_ || std::all_of(ids, ids + n, fits_narrow)) {
         return;
     }
@@ -159,10 +161,10 @@ TieredQInvertedLists::ids(size_t list_no) const {
     }
     if (wide_ids_) {
         const idx_t* src = wide_ids_data(list_no);
-        return std::vector<idx_t>(src, src + count);
+        return {src, src + count};
     }
     const uint32_t* src = narrow_ids_data(list_no);
-    return std::vector<idx_t>(src, src + count);
+    return {src, src + count};
 }
 
 void
@@ -174,7 +176,7 @@ TieredQInvertedLists::append_ids(size_t list_no, const idx_t* ids, size_t n) {
         return;
     }
     for (size_t i = 0; i < n; ++i) {
-        list.narrow_ids.push_back(uint32_t(ids[i]));
+        list.narrow_ids.push_back(static_cast<uint32_t>(ids[i]));
     }
 }
 
@@ -187,7 +189,7 @@ TieredQInvertedLists::set_ids(size_t list_no, size_t offset, const idx_t* ids, s
         return;
     }
     for (size_t i = 0; i < n; ++i) {
-        list.narrow_ids[offset + i] = uint32_t(ids[i]);
+        list.narrow_ids[offset + i] = static_cast<uint32_t>(ids[i]);
     }
 }
 
@@ -205,7 +207,7 @@ const uint8_t*
 TieredQInvertedLists::get_single_code(size_t list_no, size_t offset) const {
     FAISS_THROW_IF_NOT(offset < list_size(list_no));
     auto* row = new uint8_t[code_size];
-    const uint32_t slot = uint32_t(offset);
+    const uint32_t slot = static_cast<uint32_t>(offset);
     read_rows(list_no, &slot, 1, row);
     return row;
 }
@@ -337,7 +339,7 @@ TieredQInvertedLists::allocated_bytes() const {
 ListBlocks::Scanner
 ScannerPool::take(size_t manifold) {
     {
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         auto& free = free_[manifold];
         if (!free.empty()) {
             auto scanner = std::move(free.back());
@@ -350,7 +352,7 @@ ScannerPool::take(size_t manifold) {
 
 void
 ScannerPool::give(size_t manifold, ListBlocks::Scanner scanner) {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     free_[manifold].push_back(std::move(scanner));
 }
 
@@ -391,17 +393,18 @@ IndexIVFTieredQ::nearest_manifolds(const ManifoldBlocks& blocks) const {
     if (blocks.manifolds() == 1) {
         return std::vector<uint8_t>(nlist, 0);
     }
-    FAISS_THROW_IF_NOT_MSG(quantizer->is_trained && quantizer->ntotal == idx_t(nlist),
+    FAISS_THROW_IF_NOT_MSG(quantizer->is_trained && std::cmp_equal(quantizer->ntotal, nlist),
                            "IndexIVFTieredQ assigns manifolds to lists of a trained quantizer");
-    std::vector<float> centroids(nlist * size_t(d));
-    quantizer->reconstruct_n(0, idx_t(nlist), centroids.data());
+    std::vector<float> centroids(nlist * static_cast<size_t>(d));
+    quantizer->reconstruct_n(0, static_cast<idx_t>(nlist), centroids.data());
     return blocks.assign(centroids.data(), nlist);
 }
 
 void
 IndexIVFTieredQ::install(std::shared_ptr<const ManifoldBlocks> blocks, std::vector<uint8_t> list_manifolds) {
     FAISS_THROW_IF_NOT_MSG(ntotal == 0, "the codec of a nonempty IndexIVFTieredQ cannot change");
-    FAISS_THROW_IF_NOT_MSG(idx_t(blocks->codec().config().dimensions) == d, "codec dimensions differ from the index's");
+    FAISS_THROW_IF_NOT_MSG(std::cmp_equal(blocks->codec().config().dimensions, d),
+                           "codec dimensions differ from the index's");
     if (list_manifolds.empty()) {
         list_manifolds = nearest_manifolds(*blocks);
     }
@@ -414,19 +417,19 @@ IndexIVFTieredQ::install(std::shared_ptr<const ManifoldBlocks> blocks, std::vect
 void
 IndexIVFTieredQ::set_codec(const tq::TieredQ& codec, const std::vector<uint8_t>& list_manifolds) {
     install(std::make_shared<const ManifoldBlocks>(codec), list_manifolds);
-    is_trained = quantizer->is_trained && quantizer->ntotal == idx_t(nlist);
+    is_trained = quantizer->is_trained && std::cmp_equal(quantizer->ntotal, nlist);
 }
 
 void
 IndexIVFTieredQ::train_encoder(idx_t n, const float* x, const idx_t*) {
     follow_openmp_threads();
-    auto config = tq::TieredQConfig::target_code_bits(uint32_t(d), code_bits);
+    auto config = tq::TieredQConfig::target_code_bits(static_cast<uint32_t>(d), code_bits);
     config.metric = metric_type == faiss::METRIC_L2 ? tq::TieredQMetric::l2 : tq::TieredQMetric::inner_product;
     config.manifolds = manifolds;
-    const auto ids = codec_training_sample(size_t(n), training_rows);
-    config.num_centroids = std::max(1u, std::min(maximum_centroids, uint32_t(ids.size() / 2)));
+    const auto ids = codec_training_sample(static_cast<size_t>(n), training_rows);
+    config.num_centroids = std::max(1u, std::min(maximum_centroids, static_cast<uint32_t>(ids.size() / 2)));
     install(std::make_shared<const ManifoldBlocks>(
-                tq::TieredQ::train_sampled(config, x, size_t(n), ids.data(), ids.size(), training_seed)),
+                tq::TieredQ::train_sampled(config, x, static_cast<size_t>(n), ids.data(), ids.size(), training_seed)),
             {});
 }
 
@@ -435,18 +438,18 @@ void
 IndexIVFTieredQ::encode_vectors(idx_t n, const float* x, const idx_t* list_nos, uint8_t* codes,
                                 bool include_listno) const {
     FAISS_THROW_IF_NOT_MSG(list_nos != nullptr || !include_listno, "include_listno needs list_nos");
-    std::vector<uint8_t> rows(size_t(n) * code_size);
+    std::vector<uint8_t> rows(static_cast<size_t>(n) * code_size);
     if (list_nos == nullptr) {
-        codec().encode(x, size_t(n), rows.data());
+        codec().encode(x, static_cast<size_t>(n), rows.data());
     } else {
         const auto& lists = this->lists();
-        std::vector<uint8_t> manifolds(size_t(n), 0);
+        std::vector<uint8_t> manifolds(static_cast<size_t>(n), 0);
         for (idx_t i = 0; i < n; ++i) {
             if (list_nos[i] >= 0) {
-                manifolds[i] = lists.manifold(size_t(list_nos[i]));
+                manifolds[i] = lists.manifold(static_cast<size_t>(list_nos[i]));
             }
         }
-        blocks().encode(x, size_t(n), manifolds.data(), rows.data());
+        blocks().encode(x, static_cast<size_t>(n), manifolds.data(), rows.data());
     }
     if (!include_listno) {
         std::memcpy(codes, rows.data(), rows.size());
@@ -466,13 +469,13 @@ IndexIVFTieredQ::encode_vectors(idx_t n, const float* x, const idx_t* list_nos, 
 
 void
 IndexIVFTieredQ::decode_vectors(idx_t n, const uint8_t* codes, const idx_t*, float* x) const {
-    codec().decode(codes, size_t(n), x);
+    codec().decode(codes, static_cast<size_t>(n), x);
 }
 
 void
 IndexIVFTieredQ::sa_decode(idx_t n, const uint8_t* bytes, float* x) const {
     const size_t coarse = coarse_code_size();
-    std::vector<uint8_t> rows(size_t(n) * code_size);
+    std::vector<uint8_t> rows(static_cast<size_t>(n) * code_size);
     for (idx_t i = 0; i < n; ++i) {
         std::memcpy(rows.data() + i * code_size, bytes + i * (coarse + code_size) + coarse, code_size);
     }
@@ -500,17 +503,18 @@ IndexIVFTieredQ::add_codes(idx_t n, const uint8_t* codes, const idx_t* list_nos,
         }
     }
     std::vector<size_t> old_size(nlist);
-    lists.admit_ids(ids, size_t(n));
+    lists.admit_ids(ids, static_cast<size_t>(n));
+    const auto list_count = static_cast<idx_t>(nlist);
     // Lists are independent, so each thread grows and fills its own.
 #pragma omp parallel for schedule(dynamic, 16)
-    for (idx_t list = 0; list < idx_t(nlist); ++list) {
+    for (idx_t list = 0; list < list_count; ++list) {
         const idx_t begin = first[list];
         const idx_t end = first[list + 1];
         old_size[list] = lists.list_size(list);
         if (begin == end) {
             continue;
         }
-        const size_t new_size = old_size[list] + size_t(end - begin);
+        const size_t new_size = old_size[list] + static_cast<size_t>(end - begin);
         if (new_size > lists.capacity(list)) {
             lists.set_capacity(list, new_size);
         }
@@ -522,10 +526,11 @@ IndexIVFTieredQ::add_codes(idx_t n, const uint8_t* codes, const idx_t* list_nos,
         }
     }
     // Hashtable maps key rows by id; array maps key them by position and reject given ids.
-    faiss::DirectMapAdd map(direct_map, size_t(n), direct_map.type == faiss::DirectMap::Hashtable ? ids : nullptr);
-    for (idx_t list = 0; list < idx_t(nlist); ++list) {
+    faiss::DirectMapAdd map(direct_map, static_cast<size_t>(n),
+                            direct_map.type == faiss::DirectMap::Hashtable ? ids : nullptr);
+    for (idx_t list = 0; list < list_count; ++list) {
         for (idx_t r = first[list]; r < first[list + 1]; ++r) {
-            map.add(size_t(order[r]), list, old_size[list] + size_t(r - first[list]));
+            map.add(static_cast<size_t>(order[r]), list, old_size[list] + static_cast<size_t>(r - first[list]));
         }
     }
 }
@@ -535,7 +540,7 @@ IndexIVFTieredQ::add_core(idx_t n, const float* x, const idx_t* xids, const idx_
     FAISS_THROW_IF_NOT(is_trained);
     direct_map.check_can_add(xids);
     follow_openmp_threads();
-    std::vector<uint8_t> codes(size_t(n) * code_size);
+    std::vector<uint8_t> codes(static_cast<size_t>(n) * code_size);
     encode_vectors(n, x, precomputed_idx, codes.data());
     std::vector<idx_t> ids(n);
     for (idx_t i = 0; i < n; ++i) {
@@ -566,9 +571,9 @@ IndexIVFTieredQ::merge_from(faiss::Index& other_index, idx_t add_id) {
     std::vector<uint8_t> rows;
     std::vector<idx_t> list_nos;
     std::vector<idx_t> ids;
-    rows.reserve(size_t(other.ntotal) * code_size);
-    list_nos.reserve(size_t(other.ntotal));
-    ids.reserve(size_t(other.ntotal));
+    rows.reserve(static_cast<size_t>(other.ntotal) * code_size);
+    list_nos.reserve(static_cast<size_t>(other.ntotal));
+    ids.reserve(static_cast<size_t>(other.ntotal));
     for (size_t list = 0; list < nlist; ++list) {
         const size_t count = from.list_size(list);
         if (count == 0) {
@@ -576,12 +581,12 @@ IndexIVFTieredQ::merge_from(faiss::Index& other_index, idx_t add_id) {
         }
         const auto list_rows = from.rows(list);
         rows.insert(rows.end(), list_rows.begin(), list_rows.end());
-        list_nos.insert(list_nos.end(), count, idx_t(list));
+        list_nos.insert(list_nos.end(), count, static_cast<idx_t>(list));
         for (const idx_t id : from.ids(list)) {
             ids.push_back(id + add_id);
         }
     }
-    add_codes(idx_t(list_nos.size()), rows.data(), list_nos.data(), ids.data());
+    add_codes(static_cast<idx_t>(list_nos.size()), rows.data(), list_nos.data(), ids.data());
     for (size_t list = 0; list < nlist; ++list) {
         from.resize(list, 0);
     }
@@ -597,8 +602,9 @@ IndexIVFTieredQ::remove_ids(const faiss::IDSelector& sel) {
         return IndexIVF::remove_ids(sel);
     }
     size_t removed = 0;
+    const auto list_count = static_cast<idx_t>(nlist);
 #pragma omp parallel for schedule(dynamic, 16) reduction(+ : removed)
-    for (idx_t list = 0; list < idx_t(nlist); ++list) {
+    for (idx_t list = 0; list < list_count; ++list) {
         auto ids = lists.ids(list);
         size_t live = ids.size();
         std::vector<uint8_t> row(code_size);
@@ -607,7 +613,7 @@ IndexIVFTieredQ::remove_ids(const faiss::IDSelector& sel) {
                 ++j;
                 continue;
             }
-            const uint32_t last = uint32_t(--live);
+            const uint32_t last = static_cast<uint32_t>(--live);
             ids[j] = ids[last];
             if (j == last) {
                 continue;
@@ -622,13 +628,13 @@ IndexIVFTieredQ::remove_ids(const faiss::IDSelector& sel) {
         lists.set_ids(list, 0, ids.data(), live);
         lists.resize(list, live);
     }
-    ntotal -= idx_t(removed);
+    ntotal -= static_cast<idx_t>(removed);
     return removed;
 }
 
 void
 IndexIVFTieredQ::reconstruct_from_offset(int64_t list_no, int64_t offset, float* recons) const {
-    faiss::InvertedLists::ScopedCodes row(invlists, size_t(list_no), size_t(offset));
+    faiss::InvertedLists::ScopedCodes row(invlists, static_cast<size_t>(list_no), static_cast<size_t>(offset));
     const idx_t list = list_no;
     decode_vectors(1, row.get(), &list, recons);
 }
@@ -655,10 +661,12 @@ IndexIVFTieredQ::search_preassigned(idx_t n, const float* x, idx_t k, const idx_
         fine.max_codes = max_codes;
     }
     // The depth follows the rows a query is expected to scan, not the whole index.
-    const double probed_share = std::min(1.0, double(fine.nprobe) / double(nlist));
-    const auto scanned_rows = std::max(size_t(k), size_t(std::ceil(double(ntotal) * probed_share)));
+    const double probed_share = std::min(1.0, static_cast<double>(fine.nprobe) / static_cast<double>(nlist));
+    const auto scanned_rows =
+        std::max(static_cast<size_t>(k), static_cast<size_t>(std::ceil(static_cast<double>(ntotal) * probed_share)));
     for (size_t m = 0; m < manifold_blocks.manifolds(); ++m) {
-        fine.candidates = std::max(fine.candidates, manifold_blocks.blocks(m).candidate_depth(size_t(k), scanned_rows));
+        fine.candidates =
+            std::max(fine.candidates, manifold_blocks.blocks(m).candidate_depth(static_cast<size_t>(k), scanned_rows));
     }
     IndexIVF::search_preassigned(n, x, k, assign, centroid_dis, distances, labels, store_pairs, &fine, stats);
 }
@@ -672,3 +680,4 @@ IndexIVFTieredQ::get_InvertedListScanner(bool store_pairs, const faiss::IDSelect
 }
 
 }  // namespace knowhere::ivf_tieredq
+// NOLINTEND(google-default-arguments)

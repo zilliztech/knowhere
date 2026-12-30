@@ -65,7 +65,8 @@ IndexIVFTieredQWrapper::create(faiss::idx_t d, size_t nlist, const IvfTieredQCon
                                                                       "IVF_TIEREDQ supports L2, IP and COSINE");
     }
     const double bits_per_dimension = std::min<double>(cfg.tq_bits.value(), max_bits_per_dimension);
-    const auto code_bits = static_cast<uint32_t>(std::max<double>(1.0, std::round(bits_per_dimension * double(d))));
+    const auto code_bits =
+        static_cast<uint32_t>(std::max<double>(1.0, std::round(bits_per_dimension * static_cast<double>(d))));
 
     auto quantizer = std::make_unique<faiss::IndexFlat>(d, metric);
     auto ivf = std::make_unique<ivf_tieredq::IndexIVFTieredQ>(quantizer.get(), d, nlist, code_bits, metric);
@@ -235,7 +236,8 @@ IndexIVFTieredQWrapper::size() const {
     if (ivf == nullptr || !ivf->is_trained) {
         return 0;
     }
-    const size_t centroid_bytes = size_t(ivf->quantizer->ntotal) * size_t(ivf->d) * sizeof(float);
+    const size_t centroid_bytes =
+        static_cast<size_t>(ivf->quantizer->ntotal) * static_cast<size_t>(ivf->d) * sizeof(float);
     size_t total = ivf->storage_bytes() + centroid_bytes;
     if (const auto* refine = get_refine_index(); refine != nullptr && refine->refine_index != nullptr) {
         if (const auto* flat_codes = dynamic_cast<const ::faiss::IndexFlatCodes*>(refine->refine_index)) {

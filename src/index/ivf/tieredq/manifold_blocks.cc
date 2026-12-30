@@ -25,7 +25,7 @@ namespace knowhere::ivf_tieredq {
 namespace {
 // Metadata after the centroid id (scale and correction), copied unchanged between codec and sub-codec rows.
 constexpr size_t trailing_metadata_bytes = tq::TieredQ::metadata_bytes - 1;
-constexpr size_t max_manifolds = size_t(std::numeric_limits<uint8_t>::max()) + 1;
+constexpr size_t max_manifolds = static_cast<size_t>(std::numeric_limits<uint8_t>::max()) + 1;
 
 }  // namespace
 
@@ -52,7 +52,7 @@ ManifoldBlocks::assign(const float* rows, size_t count) const {
     std::vector<uint32_t> nearest(count);
     codec_.assign_manifolds(rows, count, nearest.data());
     for (size_t i = 0; i < count; ++i) {
-        out[i] = uint8_t(nearest[i]);
+        out[i] = static_cast<uint8_t>(nearest[i]);
     }
     return out;
 }
@@ -77,7 +77,7 @@ ManifoldBlocks::to_global(size_t manifold, const uint8_t* local, uint8_t* row) c
     const size_t sub_code_bytes = codec_.manifold(manifold).code_bytes();
     std::memcpy(row, local, sub_code_bytes);
     std::memset(row + sub_code_bytes, 0, code_bytes - sub_code_bytes);
-    row[code_bytes] = uint8_t(manifold * codec_.local_centroids_stride() + local[sub_code_bytes]);
+    row[code_bytes] = static_cast<uint8_t>(manifold * codec_.local_centroids_stride() + local[sub_code_bytes]);
     std::memcpy(row + code_bytes + 1, local + sub_code_bytes + 1, trailing_metadata_bytes);
 }
 
