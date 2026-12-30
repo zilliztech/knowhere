@@ -67,7 +67,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
 
         while (true) {
             // find pivot
-            float upper_bound = 0.F;
+            WandAccumulator<ScorerType> upper_bound = 0;
             size_t pivot;
             bool found_pivot = false;
             uint32_t pivot_id = max_vec_id_;
@@ -78,7 +78,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
                 }
 
                 upper_bound += ordered_cursors[pivot]->max_score;
-                if (topk_.WouldEnter(upper_bound)) {
+                if (topk_.WouldEnter(static_cast<float>(upper_bound))) {
                     found_pivot = true;
                     pivot_id = ordered_cursors[pivot]->vec_id();
                     for (; pivot + 1 < ordered_cursors.size() && ordered_cursors[pivot + 1]->vec_id() == pivot_id;
@@ -93,7 +93,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
                 break;
             }
 
-            float block_upper_bound = 0;
+            WandAccumulator<ScorerType> block_upper_bound = 0;
 
             for (size_t i = 0; i < pivot + 1; ++i) {
                 if (ordered_cursors[i]->block_max_vec_id() < pivot_id) {
@@ -103,10 +103,10 @@ class BlockMaxWandSearcher : public RankedSearcher {
                 block_upper_bound += ordered_cursors[i]->block_max_score();
             }
 
-            if (topk_.WouldEnter(block_upper_bound)) {
+            if (topk_.WouldEnter(static_cast<float>(block_upper_bound))) {
                 // check if pivot is a possible match
                 if (pivot_id == ordered_cursors[0]->vec_id()) {
-                    float score = 0;
+                    WandAccumulator<ScorerType> score = 0;
                     float doc_norm = 0.0F;
                     if constexpr (ScorerType == IndexScorerType::BM25) {
                         doc_norm = bm25_context_.doc_norm(pivot_id);
@@ -124,7 +124,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
                         en->template next<FilterMode>();
                     }
 
-                    topk_.Push(score, pivot_id);
+                    topk_.Push(static_cast<float>(score), pivot_id);
                     // resort by vector id
                     sort_cursors();
 

@@ -517,6 +517,64 @@ TEST_CASE("Sparse pruning scales BM25 bounds when the query avgdl increases", "[
     }
 }
 
+TEST_CASE("BM25 WAND retains small terms in bounds and scores", "[sparse][maxscore-filter][avgdl]") {
+    using Row = sparse::SparseRow<float>;
+    // All lengths equal avgdl and matching TFs are 1. Row 0 sets the threshold, and row 1
+    // puts the strong term first in pivot order. Each weak term is below half an FP32 ulp
+    // at 4, but together they make row 3 win. Vary query order for shared filtering too.
+    constexpr uint32_t weak_count = 80;
+    constexpr float weak_weight = 2.2e-7f;
+    constexpr uint32_t lead = weak_count + 1;
+    constexpr uint32_t filler = lead + 1;
+    const uint32_t strong = GENERATE(false, true) ? weak_count : 0;
+    std::vector<Row> rows{Row({{lead, 1}, {filler, 127}}), Row({{strong, 1}, {filler, 127}}), Row(weak_count + 1),
+                          Row(weak_count + 2)};
+    Row query(weak_count + 2);
+    for (uint32_t i = 0, j = 0; i <= weak_count; ++i) {
+        if (i != strong) {
+            rows[2].set_at(j++, i, 1);
+        }
+        rows[3].set_at(i, i, 1);
+        query.set_at(i, i, i == strong ? 4.0f : weak_weight);
+    }
+    rows[2].set_at(weak_count, filler, 128 - weak_count);
+    rows[3].set_at(weak_count + 1, filler, 127 - weak_count);
+    query.set_at(lead, lead, 4.000010f);
+    auto data = GenDataSet(rows.size(), filler + 1, rows.data());
+    auto q = GenDataSet(1, filler + 1, &query);
+    data->SetIsSparse(true);
+    q->SetIsSparse(true);
+    const auto codec = GENERATE("block_adaptive", "block_streamvbyte", "");
+    Json cfg{{"metric_type", "BM25"},
+             {"dim", filler + 1},
+             {"bm25_k1", 1.2},
+             {"bm25_b", 0.75},
+             {"bm25_avgdl", 128},
+             {"inverted_index_algo", "BLOCK_MAX_WAND"},
+             {"inverted_index_codec", codec}};
+    auto index = IndexFactory::Instance().Create<sparse_u32_f32>(IndexEnum::INDEX_SPARSE_INVERTED_INDEX, 11).value();
+    REQUIRE(index.Build(data, cfg) == Status::success);
+    const uint8_t bits = 1u << 2;
+    const BitsetView mask(&bits, rows.size(), 1);
+    for (const auto* algo : {"DAAT_WAND", "BLOCK_MAX_WAND"}) {
+        Json search{{"metric_type", "BM25"}, {"bm25_avgdl", 128}, {"k", 1}, {"search_algo", algo}};
+        auto check = [&](const BitsetView& filter, float shared_threshold) {
+            search["shared_filter_threshold"] = shared_threshold;
+            CAPTURE(strong, codec, algo, shared_threshold, filter.num_bits());
+            const auto hits = index.Search(q, search, filter);
+            REQUIRE(hits.has_value());
+            REQUIRE(hits.value()->GetIds()[0] == 3);
+            REQUIRE(hits.value()->GetDistance()[0] == Catch::Approx(4.0 + weak_count * weak_weight).margin(5e-7));
+        };
+        check(BitsetView{}, 1.0f);
+        check(mask, 1.0f);
+        check(mask, 0.0f);
+        // A loose bound admits the candidate even with FP32 pruning. Scoring must still retain the small terms.
+        search["dim_max_score_ratio"] = 1.05f;
+        check(mask, 0.0f);
+    }
+}
+
 TEST_CASE("WAND scores all matching terms after a candidate passes the bounds", "[sparse][maxscore-filter]") {
     using Row = sparse::SparseRow<float>;
     const auto storage = GENERATE(std::string("Block"), std::string("Flatten"), std::string("Growable"));
