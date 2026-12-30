@@ -164,7 +164,7 @@ class GrowableInvertedIndex : public CRTPInvertedIndex<GrowableInvertedIndex<DTy
         }
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-            res += this->meta_data_.row_sums_.size() * sizeof(float);
+            res += this->meta_data_.row_sums_.byte_size();
         }
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
@@ -285,7 +285,7 @@ GrowableInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t ro
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        this->meta_data_.row_sums_.resize(this->nr_rows_ + rows);
+        this->meta_data_.row_sums_.resize_raw(this->nr_rows_ + rows);
     }
 
     for (size_t i = 0; i < rows; ++i) {
@@ -331,7 +331,7 @@ GrowableInvertedIndex<DType, QType>::add_row_to_index(const SparseRow<DType>& ro
         row_sum += row[i].val;
     }
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        this->meta_data_.row_sums_[vec_id] = row_sum;
+        this->meta_data_.row_sums_.mutable_raw_vector()[vec_id] = row_sum;
     }
 
     const size_t block_size = build_block_max ? std::max<size_t>(this->meta_data_.block_max_data_.block_size_, 1) : 0;

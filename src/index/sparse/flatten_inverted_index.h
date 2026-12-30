@@ -175,11 +175,11 @@ class FlattenInvertedIndex : public CRTPInvertedIndex<FlattenInvertedIndex<DType
         res += raw_index_vals_.size() * sizeof(QType);
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-            res += this->meta_data_.row_sums_.size() * sizeof(float);
+            res += this->meta_data_.row_sums_.byte_size();
         }
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
-            res += this->meta_data_.max_score_per_dim_.size() * sizeof(float);
+            res += this->meta_data_.max_score_per_dim_byte_size();
         }
 
         if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
@@ -359,6 +359,10 @@ FlattenInvertedIndex<DType, QType>::build_raw_index(MemoryIOReader& reader, bool
         curr_offsets[i] = raw_index_offsets_[i];
     }
 
+    if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
+        this->meta_data_.row_sums_.reserve_raw(this->nr_rows_);
+    }
+
     auto build_progress_interval = this->nr_rows_ / 10;
     for (size_t i = 0; i < this->nr_rows_; ++i) {
         if (build_progress_interval > 0 && i % build_progress_interval == 0) {
@@ -386,6 +390,9 @@ FlattenInvertedIndex<DType, QType>::build_raw_index(MemoryIOReader& reader, bool
                 auto score = this->build_scorer_->vec_score(ids[j], vals[j]);
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
+        }
+        if (this->compact_format_enabled_) {
+            this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
         }
     }
 
@@ -484,6 +491,10 @@ FlattenInvertedIndex<DType, QType>::build_from_raw_data(MemoryIOReader& reader, 
         build_block_max_data(enable_mmap, backed_filename);
     }
 
+    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
+        this->meta_data_.row_sums_.compress_in_place();
+    }
+
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
     this->index_size_gauge_->Set((double)size() / 1024.0 / 1024.0);
 #endif
@@ -516,7 +527,7 @@ FlattenInvertedIndex<DType, QType>::add_row_to_index(const SparseRow<DType>& row
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        this->meta_data_.row_sums_.push_back(row_sum);
+        this->meta_data_.row_sums_.push_back_raw(row_sum);
     }
 }
 
@@ -533,8 +544,8 @@ FlattenInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t row
 
     std::vector<float>* row_sums = nullptr;
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        this->meta_data_.row_sums_.resize(this->nr_rows_);
-        row_sums = &this->meta_data_.row_sums_;
+        this->meta_data_.row_sums_.resize_raw(this->nr_rows_);
+        row_sums = &this->meta_data_.row_sums_.mutable_raw_vector();
     }
 
     std::vector<uint32_t>* dataset_nnz_stats = nullptr;
@@ -544,6 +555,9 @@ FlattenInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t row
 #endif
 
     auto row_scan = scan_rows_for_build(data, rows, dataset_nnz_stats, row_sums);
+    if (row_sums != nullptr) {
+        this->meta_data_.row_sums_.sync_raw_view();
+    }
     this->dim_map_.build_from_external_dims(row_scan.external_dims);
     this->nr_inner_dims_ = this->dim_map_.size();
     auto posting_plan =
@@ -595,10 +609,17 @@ FlattenInvertedIndex<DType, QType>::add(const SparseRow<DType>* data, size_t row
                 this->meta_data_.max_score_per_dim_[i] = std::max(this->meta_data_.max_score_per_dim_[i], score);
             }
         });
+        if (this->compact_format_enabled_) {
+            this->meta_data_.compress_max_score_per_dim_fp16_if_safe();
+        }
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) {
         build_block_max_data(false, "");
+    }
+
+    if (this->compact_format_enabled_ && (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS)) {
+        this->meta_data_.row_sums_.compress_in_place();
     }
 
     return Status::success;
@@ -649,15 +670,25 @@ FlattenInvertedIndex<DType, QType>::serialize(MemoryIOWriter& writer) const {
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
-        section_headers[curr_section_idx].type = InvertedIndexSectionType::ROW_SUMS;
-        section_headers[curr_section_idx].size = sizeof(float) * this->nr_rows_;
+        if (this->meta_data_.row_sums_.is_compressed()) {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::ROW_SUMS_COMPRESSED;
+            section_headers[curr_section_idx].size = this->meta_data_.row_sums_.compressed_section_size();
+        } else {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::ROW_SUMS;
+            section_headers[curr_section_idx].size = sizeof(float) * this->nr_rows_;
+        }
         assign_section_offset(section_headers[curr_section_idx], used_offset);
         curr_section_idx++;
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
-        section_headers[curr_section_idx].type = InvertedIndexSectionType::MAX_SCORES_PER_DIM;
-        section_headers[curr_section_idx].size = sizeof(float) * this->nr_inner_dims_;
+        if (this->meta_data_.has_fp16_max_scores_per_dim()) {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16;
+            section_headers[curr_section_idx].size = sizeof(uint16_t) * this->nr_inner_dims_;
+        } else {
+            section_headers[curr_section_idx].type = InvertedIndexSectionType::MAX_SCORES_PER_DIM;
+            section_headers[curr_section_idx].size = sizeof(float) * this->nr_inner_dims_;
+        }
         assign_section_offset(section_headers[curr_section_idx], used_offset);
         curr_section_idx++;
     }
@@ -699,13 +730,21 @@ FlattenInvertedIndex<DType, QType>::serialize(MemoryIOWriter& writer) const {
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_ROW_SUMS) {
         write_padding_until(writer, section_headers[curr_section_idx].offset);
-        writer.write(this->meta_data_.row_sums_.data(), sizeof(float), this->nr_rows_);
+        if (this->meta_data_.row_sums_.is_compressed()) {
+            this->meta_data_.row_sums_.write_compressed_section(writer);
+        } else {
+            writer.write(this->meta_data_.row_sums_.raw_float_view().data(), sizeof(float), this->nr_rows_);
+        }
         curr_section_idx++;
     }
 
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
         write_padding_until(writer, section_headers[curr_section_idx].offset);
-        writer.write(this->meta_data_.max_score_per_dim_.data(), sizeof(float), this->nr_inner_dims_);
+        if (this->meta_data_.has_fp16_max_scores_per_dim()) {
+            writer.write(this->meta_data_.max_score_per_dim_fp16_.data(), sizeof(uint16_t), this->nr_inner_dims_);
+        } else {
+            writer.write(this->meta_data_.max_score_per_dim_.data(), sizeof(float), this->nr_inner_dims_);
+        }
         curr_section_idx++;
     }
 
@@ -733,6 +772,9 @@ template <typename DType, typename QType>
 Status
 FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
     auto file_header_handler = [&]() {
+        if (reader.total_ < kInvertedIndexFileHeaderSize + kInvertedIndexSectionCountSize) {
+            return Status::invalid_serialized_index_type;
+        }
         uint32_t index_format_version = 0;
         reader.read(&index_format_version, sizeof(uint32_t));
         // for now we only support version 1
@@ -756,17 +798,31 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
     auto sections_handler = [&]() {
         uint32_t nr_sections = 0;
         reader.read(&nr_sections, sizeof(uint32_t));
+        if (static_cast<uint64_t>(nr_sections) * sizeof(InvertedIndexSectionHeader) > reader.remaining()) {
+            LOG_KNOWHERE_ERROR_ << "FlattenInvertedIndex section table exceeds buffer size: nr_sections=" << nr_sections
+                                << ", remaining=" << reader.remaining();
+            return Status::invalid_serialized_index_type;
+        }
         const auto section_headers = read_section_headers(reader, nr_sections);
+        if (!validate_section_headers(section_headers, reader.total_)) {
+            LOG_KNOWHERE_ERROR_ << "FlattenInvertedIndex section header exceeds buffer bounds";
+            return Status::invalid_serialized_index_type;
+        }
         if (auto status = this->dim_map_.load_sections(reader, section_headers, this->nr_inner_dims_,
                                                        DimMapMphfStorage::SeparateSection);
             status != Status::success) {
             return status;
         }
 
+        bool saw_posting_lists = false;
         for (const auto& section_header : section_headers) {
             switch (section_header.type) {
                 case InvertedIndexSectionType::POSTING_LISTS: {
                     reader.seekg(section_header.offset);
+                    const uint64_t offsets_bytes = static_cast<uint64_t>(this->nr_inner_dims_ + 1) * sizeof(size_t);
+                    if (section_header.size < sizeof(uint32_t) + offsets_bytes) {
+                        return Status::invalid_serialized_index_type;
+                    }
                     // check index encoding type
                     uint32_t index_encoding_type = 0;
                     reader.read(&index_encoding_type, sizeof(uint32_t));
@@ -775,8 +831,12 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     }
                     this->raw_index_offsets_ = std::span<size_t>(
                         reinterpret_cast<size_t*>(reader.data() + reader.tellg()), this->nr_inner_dims_ + 1);
-                    reader.advance(sizeof(size_t) * (this->nr_inner_dims_ + 1));
-                    auto nnz = this->raw_index_offsets_[this->nr_inner_dims_];
+                    reader.advance(static_cast<size_t>(offsets_bytes));
+                    const auto nnz = this->raw_index_offsets_[this->nr_inner_dims_];
+                    const uint64_t payload_remaining = section_header.size - sizeof(uint32_t) - offsets_bytes;
+                    if (nnz > payload_remaining / (sizeof(uint32_t) + sizeof(QType))) {
+                        return Status::invalid_serialized_index_type;
+                    }
                     this->raw_index_ids_ =
                         std::span<uint32_t>(reinterpret_cast<uint32_t*>(reader.data() + reader.tellg()), nnz);
                     reader.advance(nnz * sizeof(uint32_t));
@@ -786,6 +846,7 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     // deserialize will use the memory from reader, so containers are not needed
                     // explicitly assign nullptr to them
                     this->index_container_ = nullptr;
+                    saw_posting_lists = true;
                     break;
                 }
                 case InvertedIndexSectionType::DIM_MAP_REVERSE:
@@ -793,9 +854,19 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     break;
                 }
                 case InvertedIndexSectionType::ROW_SUMS: {
-                    reader.seekg(section_header.offset);
-                    this->meta_data_.row_sums_.resize(this->nr_rows_);
-                    reader.read(this->meta_data_.row_sums_.data(), sizeof(float), this->nr_rows_);
+                    if (auto status = this->meta_data_.row_sums_.load_legacy_float_section(
+                            reader.data() + section_header.offset, section_header.size, this->nr_rows_);
+                        status != Status::success) {
+                        return status;
+                    }
+                    break;
+                }
+                case InvertedIndexSectionType::ROW_SUMS_COMPRESSED: {
+                    if (auto status = this->meta_data_.row_sums_.load_compressed_section(
+                            reader.data() + section_header.offset, section_header.size, this->nr_rows_);
+                        status != Status::success) {
+                        return status;
+                    }
                     break;
                 }
                 case InvertedIndexSectionType::MAX_SCORES_PER_DIM: {
@@ -809,6 +880,20 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     }
                     this->meta_data_.set_max_score_per_dim_view(
                         reinterpret_cast<float*>(reader.data() + reader.tellg()), this->nr_inner_dims_);
+                    reader.advance(static_cast<size_t>(max_score_bytes));
+                    break;
+                }
+                case InvertedIndexSectionType::MAX_SCORES_PER_DIM_FP16: {
+                    reader.seekg(section_header.offset);
+                    const auto max_score_bytes = static_cast<uint64_t>(this->nr_inner_dims_) * sizeof(uint16_t);
+                    if (section_header.size < max_score_bytes) {
+                        LOG_KNOWHERE_ERROR_ << "Sparse inverted index MAX_SCORES_PER_DIM_FP16 section is truncated, "
+                                               "section_size="
+                                            << section_header.size << ", expected_bytes=" << max_score_bytes;
+                        return Status::invalid_serialized_index_type;
+                    }
+                    this->meta_data_.set_max_score_per_dim_fp16_view(reader.data() + reader.tellg(),
+                                                                     this->nr_inner_dims_);
                     reader.advance(static_cast<size_t>(max_score_bytes));
                     break;
                 }
@@ -851,6 +936,11 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
                     // skip unknown sections
                     break;
             }
+        }
+
+        if (!saw_posting_lists) {
+            LOG_KNOWHERE_ERROR_ << "FlattenInvertedIndex missing POSTING_LISTS section";
+            return Status::invalid_serialized_index_type;
         }
 
         return Status::success;

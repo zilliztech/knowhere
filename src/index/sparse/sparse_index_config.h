@@ -189,7 +189,7 @@ class SparseInvertedIndexConfig : public BaseConfig {
             .for_deserialize_from_file();
         KNOWHERE_CONFIG_DECLARE_FIELD(block_max_block_size)
             .description("block max block size")
-            .set_default(128)
+            .allow_empty_without_default()
             .set_range(1, std::numeric_limits<CFG_INT::value_type>::max())
             .for_train()
             .for_deserialize()

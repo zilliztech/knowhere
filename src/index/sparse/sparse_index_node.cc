@@ -785,6 +785,8 @@ class SparseInvertedIndexNode : public IndexNode {
         auto create_index_before_v10 = [&](const std::string& inverted_index_algo,
                                            const std::string& inverted_index_codec) -> expected<IndexPtr> {
             IndexPtr index;
+            const bool compact_format = index_version_ >= kCompactSparseFormatMinVersion;
+            uint32_t default_block_max_size = 128;
             if (is_growable) {
                 // For concurrent add/search, always use growable index and do not override with codec/flatten types
                 index = std::make_unique<sparse::inverted::GrowableInvertedIndex<DType, QType>>();
@@ -799,18 +801,27 @@ class SparseInvertedIndexNode : public IndexNode {
                     case InvertedIndexEncoding::BLOCK_STREAMVBYTE: {
                         LOG_KNOWHERE_INFO_ << "Detected BLOCK_STREAMVBYTE encoding in index file";
                         auto codec = std::make_shared<sparse::inverted::StreamVByteBlockCodec>();
+                        if (compact_format) {
+                            default_block_max_size = static_cast<uint32_t>(codec->block_size());
+                        }
                         index = std::make_unique<sparse::inverted::BlockInvertedIndex<DType, QType, MetricType>>(codec);
                         break;
                     }
                     case InvertedIndexEncoding::BLOCK_MASKEDVBYTE: {
                         LOG_KNOWHERE_INFO_ << "Detected BLOCK_MASKEDVBYTE encoding in index file";
                         auto codec = std::make_shared<sparse::inverted::MaskedVByteBlockCodec>();
+                        if (compact_format) {
+                            default_block_max_size = static_cast<uint32_t>(codec->block_size());
+                        }
                         index = std::make_unique<sparse::inverted::BlockInvertedIndex<DType, QType, MetricType>>(codec);
                         break;
                     }
                     case InvertedIndexEncoding::BLOCK_ADAPTIVE: {
                         LOG_KNOWHERE_INFO_ << "Detected BLOCK_ADAPTIVE encoding in index file";
                         auto codec = std::make_shared<sparse::inverted::AdaptiveBlockCodec>();
+                        if (compact_format) {
+                            default_block_max_size = static_cast<uint32_t>(codec->block_size());
+                        }
                         index = std::make_unique<sparse::inverted::BlockInvertedIndex<DType, QType, MetricType>>(codec);
                         break;
                     }
@@ -841,6 +852,9 @@ class SparseInvertedIndexNode : public IndexNode {
                         } else {
                             codec = std::make_shared<sparse::inverted::AdaptiveBlockCodec>();
                         }
+                        if (compact_format) {
+                            default_block_max_size = static_cast<uint32_t>(codec->block_size());
+                        }
                         index = std::make_unique<sparse::inverted::BlockInvertedIndex<DType, QType, MetricType>>(codec);
                     } else if (!inverted_index_codec.empty()) {
                         return expected<IndexPtr>::Err(Status::invalid_args, "unsupported sparse inverted index codec");
@@ -849,8 +863,9 @@ class SparseInvertedIndexNode : public IndexNode {
                     }
                 }
             }
+            index->set_compact_format_enabled(compact_format);
             if (inverted_index_algo == "BLOCK_MAX_MAXSCORE" || inverted_index_algo == "BLOCK_MAX_WAND") {
-                index->set_build_algo(inverted_index_algo, cfg.block_max_block_size.value_or(128));
+                index->set_build_algo(inverted_index_algo, cfg.block_max_block_size.value_or(default_block_max_size));
             } else {
                 index->set_build_algo(inverted_index_algo);
             }
@@ -1131,6 +1146,7 @@ class SparseInvertedIndexNode : public IndexNode {
     static constexpr int32_t kBm25AutoU8MinVersion = 11;
     static constexpr int32_t kBlockAdaptiveDefaultMinVersion = 11;
     static constexpr int32_t kSindiMphfSectionMinVersion = 11;
+    static constexpr int32_t kCompactSparseFormatMinVersion = 11;
 
     /**
      * @brief Prepare search parameters
