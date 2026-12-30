@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "diskann/pq_navigation.h"
+#include <cstdlib>
 #include "diskann/aux_utils.h"
 #include "diskann/defaults.h"
 #include "diskann/exceptions.h"
 #include "diskann/logger.h"
 #include "diskann/partition_and_pq.h"
 #include "diskann/utils.h"
+#include "knowhere/context.h"
 
 namespace diskann {
   static int aisaq_read_pq_header(const char* prefix, size_t& npts_u64,
@@ -78,23 +80,26 @@ namespace diskann {
                        << "-dimensional data into " << chunks
                        << " bytes per vector.";
     const auto start = std::chrono::high_resolution_clock::now();
+    knowhere::checkCancellation(context.op_context);
     LOG_KNOWHERE_INFO_ << "Generating PQ pivots";
     generate_pq_pivots(context.training_data, context.training_count,
                        uint32_t(context.dimension), 256, uint32_t(chunks),
-                       NUM_KMEANS_REPS, pivots, context.metric == Metric::L2);
+                       NUM_KMEANS_REPS, pivots, context.metric == Metric::L2,
+                       context.op_context);
+    knowhere::checkCancellation(context.op_context);
     LOG_KNOWHERE_INFO_ << "Encoding PQ data";
     switch (context.data_type) {
       case knowhere::DataFormatEnum::fp32:
         generate_pq_data_from_pivots<float>(context.data_path, 256, chunks,
-                                            pivots, codes);
+                                            pivots, codes, context.op_context);
         break;
       case knowhere::DataFormatEnum::fp16:
-        generate_pq_data_from_pivots<knowhere::fp16>(context.data_path, 256,
-                                                     chunks, pivots, codes);
+        generate_pq_data_from_pivots<knowhere::fp16>(
+            context.data_path, 256, chunks, pivots, codes, context.op_context);
         break;
       case knowhere::DataFormatEnum::bf16:
-        generate_pq_data_from_pivots<knowhere::bf16>(context.data_path, 256,
-                                                     chunks, pivots, codes);
+        generate_pq_data_from_pivots<knowhere::bf16>(
+            context.data_path, 256, chunks, pivots, codes, context.op_context);
         break;
       default:
         throw ANNException("Unsupported PQ navigation input type", -1);
@@ -188,26 +193,29 @@ namespace diskann {
         *this, aligned_dimension, batch_capacity);
   }
 
-  PQNavigationDistanceComputer::PQNavigationDistanceComputer(
-      const PQNavigationStore& model, uint64_t aligned_dimension,
-      uint64_t batch_capacity)
-      : model_(model) {
-    alloc_aligned(
-        reinterpret_cast<void**>(&gathered_codes_),
-        ROUND_UP(batch_capacity * aligned_dimension * sizeof(uint8_t), 256),
-        256);
-    try {
-      alloc_aligned(reinterpret_cast<void**>(&lookup_table_),
-                    256 * aligned_dimension * sizeof(float), 256);
-    } catch (...) {
-      aligned_free(gathered_codes_);
-      throw;
-    }
+  NavigationDistanceComputer* PQNavigationStore::GetSearchDistanceComputer(
+      uint64_t aligned_dimension, NavigationScratch& scratch) const {
+    scratch.computer = std::make_unique<PQNavigationDistanceComputer>(
+        *this, aligned_dimension, defaults::MAX_GRAPH_DEGREE, &scratch);
+    return scratch.computer.get();
   }
 
-  PQNavigationDistanceComputer::~PQNavigationDistanceComputer() {
-    aligned_free(gathered_codes_);
-    aligned_free(lookup_table_);
+  PQNavigationDistanceComputer::PQNavigationDistanceComputer(
+      const PQNavigationStore& model, uint64_t aligned_dimension,
+      uint64_t batch_capacity, NavigationScratch* scratch)
+      : model_(model) {
+    auto& storage = scratch ? *scratch : owned_scratch_;
+    const size_t codes_bytes = ROUND_UP(batch_capacity * aligned_dimension, 256);
+    const size_t bytes = codes_bytes + 256 * aligned_dimension * sizeof(float);
+    if (storage.capacity < bytes) {
+      auto* next = std::aligned_alloc(256, bytes);
+      if (!next)
+        throw std::bad_alloc();
+      storage.buffer.reset(next);
+      storage.capacity = bytes;
+    }
+    gathered_codes_ = static_cast<uint8_t*>(storage.buffer.get());
+    lookup_table_ = reinterpret_cast<float*>(gathered_codes_ + codes_bytes);
   }
 
   void PQNavigationDistanceComputer::set_query(const float* query) {

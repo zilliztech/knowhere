@@ -14,7 +14,7 @@ on:
       - "thirdparty/**"
       - "benchmark/**"
       - "cmake/**"
-      - "!cmake/libs/libcardinal.cmake"
+      - "!cmake/libs/cardinal/**"
       - ".github/workflows/ut.yaml"
       - ".github/actions/**"
       - "CMakeLists.txt"

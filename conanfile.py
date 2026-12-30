@@ -247,7 +247,10 @@ class KnowhereConan(ConanFile):
     def generate(self):
         if self._with_c_api:
             self._collect_host_licenses()
-        tc = CMakeToolchain(self)
+        generator = None
+        if not self.conf.get("tools.cmake.cmaketoolchain:generator") and shutil.which("ninja"):
+            generator = "Ninja"
+        tc = CMakeToolchain(self, generator=generator)
         tc.variables["CMAKE_POSITION_INDEPENDENT_CODE"] = self.options.get_safe(
             "fPIC", True
         )
@@ -312,9 +315,16 @@ class KnowhereConan(ConanFile):
             tc.variables["CMAKE_C_FLAGS"] = omp_inc
             tc.variables["CMAKE_CXX_FLAGS"] = omp_inc
 
-        # Configure ccache
-        tc.variables["CMAKE_CXX_COMPILER_LAUNCHER"] = "ccache"
-        tc.variables["CMAKE_C_COMPILER_LAUNCHER"] = "ccache"
+        # Configure ccache (with PCH sloppiness so target_precompile_headers TUs remain cacheable)
+        if shutil.which("ccache"):
+            tc.variables["CMAKE_CXX_COMPILER_LAUNCHER"] = (
+                "cmake;-E;env;"
+                "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime;"
+                "CCACHE_COMMENTS=1;CCACHE_COMPRESS=1;CCACHE_COMPRESSLEVEL=5;ccache"
+            )
+            tc.variables["CMAKE_C_COMPILER_LAUNCHER"] = (
+                "cmake;-E;env;CCACHE_COMMENTS=1;CCACHE_COMPRESS=1;CCACHE_COMPRESSLEVEL=5;ccache"
+            )
 
         tc.generate()
 

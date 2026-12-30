@@ -428,6 +428,7 @@ class IndexNode : public Object {
      *
      * @param binset The BinarySet containing the serialized index.
      * @param config
+     * @param op_context Optional load context borrowed until deserialization completes.
      * @return Status indicating success or failure of the deserialization.
      *
      * @note
@@ -437,7 +438,7 @@ class IndexNode : public Object {
      * its release.
      */
     virtual Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) = 0;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext* op_context = nullptr) = 0;
 
     /**
      * @brief Deserializes the index from a file.
@@ -447,10 +448,12 @@ class IndexNode : public Object {
      *
      * @param filename Path to the file containing the serialized index.
      * @param config
+     * @param op_context Optional load context borrowed until deserialization completes.
      * @return Status indicating success or failure of the deserialization.
      */
     virtual Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) = 0;
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context = nullptr) = 0;
 
     virtual std::unique_ptr<BaseConfig>
     CreateConfig() const = 0;
@@ -706,6 +709,18 @@ class IndexNode : public Object {
         return count;
     }
 
+    // A backend row outside the public bitmap is excluded, just as in BitsetView::test().
+    static void
+    CountUnmappedBitset(BitsetView& bitset, size_t offset, size_t rows) {
+        const auto start = std::min(bitset.id_offset(), bitset.num_bits());
+        bitset.count_filtered_bits(start + std::min(offset, bitset.num_bits() - start), rows);
+        if (bitset.size() < rows) {
+            const auto missing = rows - bitset.size();
+            bitset.set_vector_count(rows);
+            bitset.set_filter_count(bitset.count() + missing);
+        }
+    }
+
     void
     CalcBitsetCount(BitsetView& bitset, const IdMap& id_map, size_t offset = 0,
                     size_t bitset_count = std::numeric_limits<size_t>::max()) const {
@@ -816,29 +831,33 @@ class IndexNode : public Object {
         const auto scoped_count = count_to_check(total, offset, bitset_count);
         // Vector indexes intersect the public filter with public validity.
         if (valid_bitmap.empty()) {
-            bitset.count_filtered_bits(offset, scoped_count);
-        } else {
-            bitset.count_filtered_bits(offset, scoped_count, valid_bitmap);
-        }
-        if (offset != 0 || bitset_count != std::numeric_limits<size_t>::max()) {
-            return;
-        }
-        if (!valid_bitmap.empty()) {
-            if (valid_bitmap.size() <= bitset.num_bits()) {
+            // Caller-supplied maps may repeat or omit public IDs.
+            if (bitset.has_out_ids() && id_map.InToOutIds().empty()) {
+                size_t filtered = 0;
+                for (size_t i = 0; i < scoped_count; ++i) {
+                    filtered += bitset.test(offset + i);
+                }
+                bitset.set_vector_count(scoped_count);
+                bitset.set_filter_count(filtered);
                 return;
             }
-            auto filter_count = bitset.count();
-            filter_count += CountBitmapBits(valid_bitmap, bitset.num_bits(), valid_bitmap.size() - bitset.num_bits());
-            bitset.set_vector_count(count > 0 ? static_cast<size_t>(count) : bitset.size());
-            bitset.set_filter_count(std::min(filter_count, bitset.size()));
+            if (count > 0) {
+                CountUnmappedBitset(bitset, offset, scoped_count);
+            } else {
+                bitset.count_filtered_bits(bitset.id_offset() + offset, scoped_count);
+            }
             return;
         }
-        if (count > 0 && static_cast<size_t>(count) > bitset.num_bits()) {
-            auto filter_count = bitset.count();
-            bitset.set_vector_count(static_cast<size_t>(count));
-            bitset.set_filter_count(
-                std::min(filter_count + static_cast<size_t>(count) - bitset.num_bits(), bitset.size()));
+
+        bitset.count_filtered_bits(offset, scoped_count, valid_bitmap);
+        if (offset != 0 || bitset_count != std::numeric_limits<size_t>::max() ||
+            valid_bitmap.size() <= bitset.num_bits()) {
+            return;
         }
+        auto filter_count = bitset.count();
+        filter_count += CountBitmapBits(valid_bitmap, bitset.num_bits(), valid_bitmap.size() - bitset.num_bits());
+        bitset.set_vector_count(count > 0 ? static_cast<size_t>(count) : bitset.size());
+        bitset.set_filter_count(std::min(filter_count, bitset.size()));
     }
 
     // Base ANN result id map. Base-vector EmbList stages keep compact ids until
@@ -994,18 +1013,20 @@ class IndexNode : public Object {
      *
      * @param binset The BinarySet containing the serialized index.
      * @param config
+     * @param op_context Optional load context borrowed until deserialization completes.
      * @return Status indicating success or failure of the deserialization.
      */
     virtual Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config) {
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
+                             milvus::OpContext* op_context = nullptr) {
         auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
         auto el_metric_type_or = get_el_metric_type(cfg.metric_type.value());
         if (!el_metric_type_or.has_value()) {
             // not emb_list, use the default deserialize method
-            return Deserialize(binset, config);
+            return Deserialize(binset, config, op_context);
         }
 
-        return DeserializeEmbListFromBinarySet(binset, config);
+        return DeserializeEmbListFromBinarySet(binset, config, op_context);
     }
 
     virtual bool
@@ -1017,15 +1038,16 @@ class IndexNode : public Object {
     }
 
     virtual Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config) {
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config,
+                              milvus::OpContext* op_context = nullptr) {
         auto& cfg = static_cast<knowhere::BaseConfig&>(*config);
         auto el_metric_type_or = get_el_metric_type(cfg.metric_type.value());
         if (!el_metric_type_or.has_value()) {
             // not emb_list, use the default deserialize method
-            return DeserializeFromFile(filename, config);
+            return DeserializeFromFile(filename, config, op_context);
         }
 
-        return DeserializeEmbListFromFile(filename, config);
+        return DeserializeEmbListFromFile(filename, config, op_context);
     }
 
     virtual expected<DataSetPtr>
@@ -1101,13 +1123,15 @@ class IndexNode : public Object {
      * @brief Deserialize emb_list: base index, strategy, and optional raw index from BinarySet.
      */
     Status
-    DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_ptr<Config> config);
+    DeserializeEmbListFromBinarySet(const BinarySet& binset, std::shared_ptr<Config> config,
+                                    milvus::OpContext* op_context = nullptr);
 
     /**
      * @brief Deserialize emb_list: base index, strategy, and optional raw index from files.
      */
     Status
-    DeserializeEmbListFromFile(const std::string& filename, std::shared_ptr<Config> config);
+    DeserializeEmbListFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                               milvus::OpContext* op_context = nullptr);
 
     /**
      * @brief Search embedding-list queries through the selected strategy.

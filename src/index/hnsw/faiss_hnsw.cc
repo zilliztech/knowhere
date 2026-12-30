@@ -222,7 +222,7 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext* op_context) override {
         auto binary = binset.GetByName(Type());
         if (binary == nullptr) {
             LOG_KNOWHERE_ERROR_ << "Invalid binary set.";
@@ -262,7 +262,8 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
         auto cfg = static_cast<const knowhere::BaseConfig&>(*config);
 
         int io_flags = 0;
@@ -2384,20 +2385,21 @@ class HNSWIndexNodeWithFallback : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> config, milvus::OpContext* op_context) override {
         if (use_base_index) {
-            return base_index->Deserialize(binset, config);
+            return base_index->Deserialize(binset, config, op_context);
         } else {
-            return fallback_search_index->Deserialize(binset, config);
+            return fallback_search_index->Deserialize(binset, config, op_context);
         }
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
         if (use_base_index) {
-            return base_index->DeserializeFromFile(filename, config);
+            return base_index->DeserializeFromFile(filename, config, op_context);
         } else {
-            return fallback_search_index->DeserializeFromFile(filename, config);
+            return fallback_search_index->DeserializeFromFile(filename, config, op_context);
         }
     }
 
@@ -2601,20 +2603,22 @@ class HNSWIndexNodeWithFallback : public IndexNode {
     }
 
     Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config) override {
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
+                             milvus::OpContext* op_context) override {
         if (use_base_index) {
-            return base_index->DeserializeEmbListIfNeed(binset, std::move(config));
+            return base_index->DeserializeEmbListIfNeed(binset, std::move(config), op_context);
         } else {
-            return fallback_search_index->DeserializeEmbListIfNeed(binset, std::move(config));
+            return fallback_search_index->DeserializeEmbListIfNeed(binset, std::move(config), op_context);
         }
     }
 
     Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config,
+                              milvus::OpContext* op_context) override {
         if (use_base_index) {
-            return base_index->DeserializeFromFileIfNeed(filename, std::move(config));
+            return base_index->DeserializeFromFileIfNeed(filename, std::move(config), op_context);
         } else {
-            return fallback_search_index->DeserializeFromFileIfNeed(filename, std::move(config));
+            return fallback_search_index->DeserializeFromFileIfNeed(filename, std::move(config), op_context);
         }
     }
 
@@ -3150,7 +3154,7 @@ class BaseFaissRegularIndexHNSWPQNodeTemplate : public BaseFaissRegularIndexHNSW
 class BaseFaissRegularIndexHNSWRaBitQNode : public BaseFaissRegularIndexHNSWNode {
  public:
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         auto binary = binset.GetByName(Type());
         if (!binary) {
             return Status::invalid_binary_set;
@@ -3160,7 +3164,7 @@ class BaseFaissRegularIndexHNSWRaBitQNode : public BaseFaissRegularIndexHNSWNode
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         try {
             faiss::FileIOReader reader(filename.c_str());
             return LoadRaBitQ(reader);

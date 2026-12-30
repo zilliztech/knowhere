@@ -2,6 +2,24 @@ name: Analyzer
 
 on:
   pull_request:
+    # Run only for changes that can affect the analyzer build (make WITH_UT=True)
+    # or the clang-tidy scan of src/**/*.cc: sources, headers, tests, third-party
+    # code, build configuration, dependency scripts, the shared CI cache actions,
+    # and the workflow itself.
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "thirdparty/**"
+      - "cmake/**"
+      - "!cmake/libs/cardinal/**"
+      - ".github/actions/**"
+      - ".github/workflows/analyzer.yaml"
+      - "CMakeLists.txt"
+      - "Makefile"
+      - "conanfile.py"
+      - "scripts/**"
+      - "!**.md"
   push:
     branches: [main]
 

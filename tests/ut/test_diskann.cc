@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <folly/ScopeGuard.h>
 #include <sys/resource.h>
 
 #include <atomic>
@@ -22,19 +23,23 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "diskann/aisaq_pq_reader.h"
 #include "diskann/aux_utils.h"
 #include "diskann/diskann_gpu.h"
 #include "diskann/linux_aligned_file_reader.h"
 #include "diskann/partition_and_pq.h"
 #include "diskann/pq_navigation.h"
+#include "diskann/rabitq_navigation.h"
 #include "diskann/ssd_graph_index.h"
 #include "diskann/utils.h"
 #include "filemanager/FileManager.h"
 #include "filemanager/impl/LocalFileManager.h"
+#include "folly/ScopeGuard.h"
 #include "index/diskann/diskann_config.h"
 #include "index/diskann/pq_navigation_config.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/knowhere_check.h"
+#include "knowhere/comp/knowhere_config.h"
 #include "knowhere/expected.h"
 #include "knowhere/feder/DiskANN.h"
 #include "knowhere/index/index_factory.h"
@@ -169,6 +174,100 @@ TEST_CASE("DiskANN native graph degree respects the backend limit", "[diskann][n
     // The shared SSD configuration retains its own limits for other backends.
     knowhere::DiskANNSSDConfig shared;
     REQUIRE(knowhere::Config::Load(shared, request, knowhere::PARAM_TYPE::TRAIN) == knowhere::Status::success);
+}
+
+TEST_CASE("AiSAQ reuses worker context across indexes and clears page cache on detach", "[diskann][scratch]") {
+    const auto path = fs::current_path() / "aisaq_rearranged_scratch.bin";
+    auto cleanup = folly::makeGuard([&] { fs::remove(path); });
+    auto pool = AioContextPool::GetGlobalAioPool();
+    auto io = pool->pop();
+    auto put = folly::makeGuard([&] { pool->push(io); });
+    diskann::AisaqPQReaderContext* ctx = nullptr;
+    auto destroy = folly::makeGuard([&] {
+        if (ctx) {
+            diskann::AisaqPQReader::destroy_context(*ctx);
+        }
+    });
+    for (uint8_t value : {42, 17, 42}) {
+        constexpr uint32_t page = diskann::defaults::SECTOR_LEN;
+        std::vector<uint8_t> bytes(2 * page, value);
+        const uint32_t meta[] = {3, 8, page};
+        std::memcpy(bytes.data(), meta, sizeof(meta));
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        std::unique_ptr<diskann::AisaqPQReader> reader(
+            diskann::AisaqPQReader::create_reader(diskann::aisaq_pq_io_engine_aio, path.c_str(), true));
+        REQUIRE(reader);
+        if (!ctx) {
+            ctx = reader->create_context(1);
+        }
+        REQUIRE(ctx);
+        REQUIRE(reader->compatible_context(*ctx, 1));
+        REQUIRE_FALSE(reader->compatible_context(*ctx, 2));
+        reader->set_io_ctx(*ctx, io);
+        REQUIRE(reader->set_page_cache_size(*ctx, page));
+        for (uint32_t expected_ios : {1, 0}) {
+            uint32_t id = 2, count = 0, pos = 0;
+            uint8_t* code = nullptr;
+            REQUIRE(reader->read_pq_vectors_submit(*ctx, &id, 1, count) == 0);
+            REQUIRE(count == expected_ios);
+            REQUIRE(reader->read_pq_vectors_wait_completion(*ctx, &pos, &code, 1, 1, count) == 0);
+            REQUIRE(count == 1);
+            REQUIRE(code[7] == value);
+            reader->read_pq_vectors_done(*ctx);
+        }
+        reader->set_io_ctx(*ctx, nullptr);
+        reader.reset();
+        fs::remove(path);
+    }
+}
+
+TEST_CASE("DiskANN scratch is isolated while borrowed and reset on reuse", "[diskann][scratch]") {
+    constexpr auto sector = diskann::defaults::SECTOR_LEN;
+    char* buffer = nullptr;
+    {
+        diskann::ScratchGuard<float> first(128, sector);
+        auto& scratch = first.scratch;
+        buffer = scratch.sector_scratch;
+        scratch.sector_idx = 1;
+        scratch.visited.insert(42);
+        // A following 121-dimensional query will not write the last seven lanes.
+        scratch.aligned_query_T[127] = 1;
+        scratch.aligned_query_float[127] = 2;
+        scratch.coord_scratch[127] = 3;
+        {
+            diskann::ScratchGuard<float> nested(256, 2 * sector);
+            REQUIRE(nested.scratch.sector_scratch != buffer);
+        }
+        bool isolated = false;
+        std::thread other([&] {
+            diskann::ScratchGuard<float> guard(128, sector);
+            isolated = guard.scratch.sector_scratch != buffer && guard.scratch.visited.empty();
+        });
+        other.join();
+        REQUIRE(isolated);
+        REQUIRE(scratch.visited.count(42) == 1);
+        REQUIRE(scratch.aligned_query_T[127] == 1);
+    }
+    {
+        diskann::ScratchGuard<float> next(128, sector);
+        REQUIRE(next.scratch.sector_scratch == buffer);
+        REQUIRE(next.scratch.sector_idx == 0);
+        REQUIRE(next.scratch.visited.empty());
+        REQUIRE(next.scratch.aligned_query_T[127] == 0);
+        REQUIRE(next.scratch.aligned_query_float[127] == 0);
+        REQUIRE(next.scratch.coord_scratch[127] == 0);
+        next.scratch.visited.reserve(100000);
+    }
+    {
+        diskann::ScratchGuard<float> larger(256, 2 * sector);
+        REQUIRE(larger.scratch.visited.bucket_count() < 100000);
+        REQUIRE(larger.scratch.aligned_query_T[255] == 0);
+        REQUIRE(reinterpret_cast<uintptr_t>(larger.scratch.sector_scratch) % sector == 0);
+        buffer = larger.scratch.sector_scratch;
+        buffer[2 * sector * diskann::defaults::MAX_N_SECTOR_READS - 1] = 1;
+    }
+    diskann::ScratchGuard<float> smaller(64, sector);
+    REQUIRE(smaller.scratch.sector_scratch == buffer);
 }
 
 TEST_CASE("Valid diskann build params test", "[diskann]") {
@@ -2306,6 +2405,76 @@ TEST_CASE("Test DiskANN Search Cancellation", "[diskann][cancellation]") {
         REQUIRE(results2.has_value());
     }
 
+    SECTION("Test Build cancellation cleans temporary files and allows retry on same prefix") {
+        std::string cancel_prefix = kDir + "/cancel_retry_index";
+        auto cancel_build_gen = [&]() {
+            auto json = build_gen();
+            json["index_prefix"] = cancel_prefix;
+            json["search_list_size"] = 128;
+            return json;
+        };
+
+        const auto configured_pool_size = knowhere::KnowhereConfig::GetBuildThreadPoolSize();
+        const auto prev_pool_size =
+            configured_pool_size > 0 ? configured_pool_size : std::max<size_t>(2, std::thread::hardware_concurrency());
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(1);
+        auto restore_pool =
+            folly::makeGuard([&]() { knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size); });
+
+        // Pre-cancelled OpContext returns Status::cancelled and writes zero files.
+        {
+            folly::CancellationSource pre_cs;
+            pre_cs.requestCancellation();
+            milvus::OpContext pre_ctx(pre_cs.getToken());
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto idx = knowhere::IndexFactory::Instance()
+                           .Create<knowhere::fp32>(index_type, version, diskann_index_pack)
+                           .value();
+            REQUIRE(idx.Build(ds_ptr, cancel_build_gen(), true, {}, &pre_ctx) == knowhere::Status::cancelled);
+        }
+
+        // Mid-flight cancellation joins worker threads, cleans temporary/partial files, and allows retry on same
+        // prefix.
+        knowhere::Status status = knowhere::Status::success;
+        {
+            folly::CancellationSource cs;
+            milvus::OpContext op_context(cs.getToken());
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto idx = knowhere::IndexFactory::Instance()
+                           .Create<knowhere::fp32>(index_type, version, diskann_index_pack)
+                           .value();
+            std::thread build_thread([&]() { status = idx.Build(ds_ptr, cancel_build_gen(), true, {}, &op_context); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            cs.requestCancellation();
+            build_thread.join();
+            REQUIRE((status == knowhere::Status::cancelled || status == knowhere::Status::success));
+            if (status == knowhere::Status::cancelled) {
+                diskann::PQNavigationStore nav;
+                for (const auto& artifact : diskann::CollectAllBuildArtifacts(cancel_prefix, nav)) {
+                    REQUIRE_FALSE(fs::exists(artifact));
+                }
+            }
+        }
+
+        // If cancelled, verify zero partial files block a retry build + search on the exact same prefix.
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
+        if (status == knowhere::Status::cancelled) {
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto retry_idx = knowhere::IndexFactory::Instance()
+                                 .Create<knowhere::fp32>(index_type, version, diskann_index_pack)
+                                 .value();
+            REQUIRE(retry_idx.Build(ds_ptr, cancel_build_gen()) == knowhere::Status::success);
+            knowhere::BinarySet retry_binset;
+            REQUIRE(retry_idx.Serialize(retry_binset) == knowhere::Status::success);
+            auto retry_deser = deserialize_gen();
+            retry_deser["index_prefix"] = cancel_prefix;
+            REQUIRE(retry_idx.Deserialize(retry_binset, retry_deser) == knowhere::Status::success);
+            auto retry_search = search_gen();
+            retry_search["index_prefix"] = cancel_prefix;
+            REQUIRE(retry_idx.Search(query_ds, retry_search, nullptr).has_value());
+        }
+    }
+
     fs::remove_all(kDir);
     fs::remove(kDir);
 }
@@ -2459,6 +2628,59 @@ TEST_CASE("DiskANN navigation codec selection", "[diskann][navigation]") {
                 (rejects_config ? knowhere::Status::invalid_args : knowhere::Status::invalid_serialized_index_type));
         REQUIRE(manager->loaded.empty());
     }
+}
+
+TEST_CASE("DiskANN shares scratch across indexes and binds the current navigation model", "[diskann][scratch]") {
+    NativePQFixture fixture("worker_scratch");
+    const auto prefix = (fixture.path / "index").string();
+    using Index = diskann::SSDGraphIndex<float>;
+    auto load = [&](const std::string& codec, uint32_t workers) {
+        auto model = diskann::CreateNavigationStore(codec);
+        REQUIRE(model->Load(prefix) == 0);
+        auto index = std::make_unique<Index>(std::make_shared<LinuxAlignedFileReader>(), diskann::Metric::L2);
+        REQUIRE(index->load(workers, prefix.c_str(), std::move(model)) == 0);
+        return index;
+    };
+    auto pq = load("PQ", 1);
+    auto many = load("PQ", 8);
+    REQUIRE(pq->cal_size() == many->cal_size());
+
+    size_t nq, dim;
+    std::unique_ptr<float[]> queries;
+    diskann::load_bin<float>((fixture.path / "queries.bin").string(), queries, nq, dim);
+    auto writer = diskann::CreateNavigationStore("RABITQ");
+    REQUIRE(writer->Build({prefix, (fixture.path / "base.bin").string(), knowhere::DataFormatEnum::fp32,
+                           diskann::Metric::L2, pq->get_num_points(), dim, nullptr, 0}) == 0);
+    auto rabitq = load("RABITQ", 1);
+
+    // Run synchronously on the same worker, including after unloading the previous model.
+    auto search = [&](Index& index) {
+        std::vector<int64_t> ids(8, -1);
+        std::vector<float> scores(8);
+        auto setup = [&](diskann::NavigationDistanceComputer& computer) {
+            if (&index == rabitq.get()) {
+                diskann::RaBitQNavigationStore::ConfigureQuery(computer, 4);
+            } else {
+                REQUIRE(dynamic_cast<diskann::PQNavigationDistanceComputer*>(&computer) != nullptr);
+            }
+        };
+        index.cached_beam_search(queries.get(), 8, 64, ids.data(), scores.data(), 4, false, nullptr, nullptr, nullptr,
+                                 -1, setup);
+        REQUIRE(ids.front() >= 0);
+        return std::make_pair(ids, scores);
+    };
+    const auto expected = search(*pq);
+    auto pq_buffer = [&] {
+        diskann::ScratchGuard<float> guard(ROUND_UP(dim, 8), diskann::defaults::SECTOR_LEN);
+        return guard.scratch.navigation.buffer.get();
+    };
+    auto* buffer = pq_buffer();
+    REQUIRE(buffer != nullptr);
+    pq.reset();
+    search(*rabitq);
+    rabitq.reset();
+    REQUIRE(search(*many) == expected);
+    REQUIRE(pq_buffer() == buffer);
 }
 TEST_CASE("PQ navigation matches the original lookup", "[diskann][navigation]") {
     NativePQFixture fixture("pq_lookup_source");

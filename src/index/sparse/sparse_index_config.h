@@ -77,6 +77,7 @@ class SparseInvertedIndexConfig : public BaseConfig {
     CFG_FLOAT refine_query_mass_percentage;
     CFG_FLOAT dim_max_score_ratio;
     CFG_INT bulk_query_nnz_threshold;
+    CFG_FLOAT shared_filter_threshold;
     CFG_INT block_max_block_size;
     CFG_STRING inverted_index_algo;
     CFG_STRING inverted_index_codec;
@@ -162,6 +163,11 @@ class SparseInvertedIndexConfig : public BaseConfig {
             .description("minimum effective query nnz to use bulk-window MaxScore scoring")
             .set_default(20)
             .set_range(0, std::numeric_limits<CFG_INT::value_type>::max())
+            .for_search();
+        KNOWHERE_CONFIG_DECLARE_FIELD(shared_filter_threshold)
+            .description("minimum fraction of excluded rows for MaxScore and WAND to share bitmap traversal")
+            .allow_empty_without_default()
+            .set_range(0.0f, 1.0f)
             .for_search();
         KNOWHERE_CONFIG_DECLARE_FIELD(search_algo)
             .set_default("INHERIT")

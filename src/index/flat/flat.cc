@@ -348,7 +348,7 @@ class FlatIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         std::vector<std::string> names = {"IVF",        // compatible with knowhere-1.x
                                           "BinaryIVF",  // compatible with knowhere-1.x
                                           Type()};
@@ -371,7 +371,8 @@ class FlatIndexNode : public IndexNode {
     }
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg,
+                        milvus::OpContext* op_context) override {
         auto flat_cfg = static_cast<const knowhere::BaseConfig&>(*cfg);
 
         int io_flags = 0;

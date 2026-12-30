@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "diskann/utils.h"
+#include "knowhere/context.h"
 
 namespace diskann {
   namespace {
@@ -62,12 +63,41 @@ namespace diskann {
     class RaBitQNavigationDistanceComputer final
         : public NavigationDistanceComputer {
      public:
+      RaBitQNavigationDistanceComputer() = default;
       RaBitQNavigationDistanceComputer(
           std::shared_ptr<faiss::Index>      model,
           const faiss::RandomRotationMatrix& rotation,
           const faiss::IndexRaBitQ&          rabitq)
-          : model_(std::move(model)), rotation_(rotation), rabitq_(rabitq),
-            transformed_query_(rotation.d_out) {
+          : model_(std::move(model)) {
+        Bind(rotation, rabitq);
+      }
+      void Bind(const faiss::RandomRotationMatrix& rotation,
+                const faiss::IndexRaBitQ& rabitq) {
+        transformed_query_.resize(rotation.d_out);
+        rotation_ = &rotation;
+        rabitq_ = &rabitq;
+        if (!computer_)
+          return;
+        // Faiss specializes the computer by dimension, metric and bit width.
+        // Equal layouts can reuse its query arrays with the current codes.
+        if (computer_->d != size_t(rabitq.d) ||
+            computer_->metric_type != rabitq.metric_type ||
+            computer_->nb_bits != rabitq.rabitq.nb_bits ||
+            computer_->code_size != rabitq.code_size) {
+          computer_.reset();
+          return;
+        }
+        computer_->centroid = rabitq.center.data();
+        computer_->codes = rabitq.codes.data();
+      }
+      bool UnbindForReuse() noexcept override {
+        rotation_ = nullptr;
+        rabitq_ = nullptr;
+        if (computer_) {
+          computer_->centroid = nullptr;
+          computer_->codes = nullptr;
+        }
+        return true;
       }
       void ResetQueryParameters() override {
         query_bits_ = 4;
@@ -81,10 +111,10 @@ namespace diskann {
         if (!computer_ || active_bits_ != query_bits_) {
           computer_.reset(
               static_cast<faiss::RaBitQDistanceComputer*>(
-                  rabitq_.get_quantized_distance_computer(query_bits_, false)));
+                  rabitq_->get_quantized_distance_computer(query_bits_, false)));
           active_bits_ = query_bits_;
         }
-        rotation_.apply_noalloc(1, query, transformed_query_.data());
+        rotation_->apply_noalloc(1, query, transformed_query_.data());
         computer_->set_query(transformed_query_.data());
       }
       void compute_distances(const unsigned* ids, uint64_t count,
@@ -129,8 +159,8 @@ namespace diskann {
 
      private:
       std::shared_ptr<faiss::Index>                     model_;
-      const faiss::RandomRotationMatrix&                rotation_;
-      const faiss::IndexRaBitQ&                         rabitq_;
+      const faiss::RandomRotationMatrix* rotation_ = nullptr;
+      const faiss::IndexRaBitQ* rabitq_ = nullptr;
       std::vector<float>                                transformed_query_;
       std::unique_ptr<faiss::RaBitQDistanceComputer> computer_;
       uint8_t                        query_bits_ = 4, active_bits_ = 255;
@@ -177,9 +207,11 @@ namespace diskann {
         static_cast<int>(dim), static_cast<int>(dim));
     rotation->init(12345);
 
+    knowhere::checkCancellation(context.op_context);
     std::vector<double> sums(dim, 0.0);
     ForEachFloatBinBlock(data_path, rows, dim,
                          [&](const float* block, size_t block_rows) {
+                           knowhere::checkCancellation(context.op_context);
                            for (size_t i = 0; i < block_rows; ++i) {
                              const float* row = block + i * dim;
                              for (size_t j = 0; j < dim; ++j) {
@@ -209,8 +241,10 @@ namespace diskann {
 
     ForEachFloatBinBlock(
         data_path, rows, dim, [&](const float* block, size_t block_rows) {
+          knowhere::checkCancellation(context.op_context);
           pretransform->add(static_cast<faiss::idx_t>(block_rows), block);
         });
+    knowhere::checkCancellation(context.op_context);
     if (pretransform->ntotal != static_cast<faiss::idx_t>(rows)) {
       throw std::runtime_error(
           "RaBitQ sidecar point count mismatch after encoding");
@@ -244,6 +278,20 @@ namespace diskann {
       throw std::logic_error("RaBitQ navigation is not loaded");
     return std::make_unique<RaBitQNavigationDistanceComputer>(
         index_, *rotation_, *rabitq_);
+  }
+  NavigationDistanceComputer* RaBitQNavigationStore::GetSearchDistanceComputer(
+      uint64_t, NavigationScratch& scratch) const {
+    if (!index_)
+      throw std::logic_error("RaBitQ navigation is not loaded");
+    auto* computer =
+        dynamic_cast<RaBitQNavigationDistanceComputer*>(scratch.computer.get());
+    if (!computer) {
+      auto next = std::make_unique<RaBitQNavigationDistanceComputer>();
+      computer = next.get();
+      scratch.computer = std::move(next);
+    }
+    computer->Bind(*rotation_, *rabitq_);
+    return computer;
   }
   void RaBitQNavigationStore::ConfigureQuery(
       NavigationDistanceComputer& computer, uint8_t bits) {

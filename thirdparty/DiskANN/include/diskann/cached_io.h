@@ -3,6 +3,7 @@
 
 #pragma once
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -25,8 +26,13 @@ public:
         this->open(filename, cache_size);
     }
 
-    ~cached_ifstream() {
-        reader.close();
+    ~cached_ifstream() noexcept {
+        try {
+            if (reader.is_open()) {
+                reader.close();
+            }
+        } catch (...) {
+        }
     }
 
     void open(const std::string& filename, uint64_t cacheSize) {
@@ -148,14 +154,21 @@ public:
         }
     }
 
-    ~cached_ofstream() {
-        // dump any remaining data in memory
-        if (cur_off > 0) {
-            this->flush_cache();
+    ~cached_ofstream() noexcept {
+        try {
+            // Skip flushing buffered data during exception unwinding: partial build
+            // artifacts are discarded by caller cleanup guards, and throwing I/O errors
+            // out of a noexcept destructor would std::terminate() the process.
+            if (std::uncaught_exceptions() == uncaught_on_entry_ && cur_off > 0) {
+                this->flush_cache();
+            }
+            if (writer.is_open()) {
+                writer.close();
+            }
+            LOG_KNOWHERE_DEBUG_ << "Finished writing " << fsize << "B";
+        } catch (...) {
+            LOG_KNOWHERE_WARNING_ << "Ignored I/O failure while closing cached_ofstream";
         }
-        if (writer.is_open())
-            writer.close();
-        LOG_KNOWHERE_DEBUG_ << "Finished writing " << fsize << "B";
     }
 
     size_t get_file_size() {
@@ -220,4 +233,5 @@ private:
 
     // file size
     uint64_t fsize = 0;
+    const int uncaught_on_entry_ = std::uncaught_exceptions();
 };

@@ -21,6 +21,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -368,14 +369,16 @@ class Config {
                                       ") should be integer";
                     return HandleError(err_msg, msg, Status::type_conflict_in_json);
                 }
+                const auto& value = json[it.first];
+                const bool fits = value.is_number_unsigned() ? std::in_range<CFG_INT::value_type>(value.get<uint64_t>())
+                                                             : std::in_range<CFG_INT::value_type>(value.get<int64_t>());
+                if (!fits) {
+                    std::string msg = "Arithmetic overflow: param '" + it.first + "' (" + to_string(value) +
+                                      ") cannot be represented as an int32";
+                    return HandleError(err_msg, msg, Status::arithmetic_overflow);
+                }
+                const auto v = value.get<CFG_INT::value_type>();
                 if (ptr->range.has_value()) {
-                    if (json[it.first].get<int64_t>() > std::numeric_limits<CFG_INT::value_type>::max()) {
-                        std::string msg = "Arithmetic overflow: param '" + it.first + "' (" +
-                                          to_string(json[it.first]) + ") should not bigger than " +
-                                          std::to_string(std::numeric_limits<CFG_INT::value_type>::max());
-                        return HandleError(err_msg, msg, Status::arithmetic_overflow);
-                    }
-                    CFG_INT::value_type v = json[it.first];
                     auto range_val = ptr->range.value();
                     if (range_val.within(v)) {
                         *ptr->val = v;
@@ -385,7 +388,7 @@ class Config {
                         return HandleError(err_msg, msg, Status::out_of_range_in_json);
                     }
                 } else {
-                    *ptr->val = json[it.first];
+                    *ptr->val = v;
                 }
             }
 

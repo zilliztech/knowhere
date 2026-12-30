@@ -193,7 +193,7 @@ fvec_L1_rvv(const float* x, const float* y, size_t d) {
         vfloat32m2_t vx = __riscv_vle32_v_f32m2(x + offset, vl);
         vfloat32m2_t vy = __riscv_vle32_v_f32m2(y + offset, vl);
         vfloat32m2_t vtmp = __riscv_vfabs_v_f32m2(__riscv_vfsub_vv_f32m2(vx, vy, vl), vl);
-        vacc0 = __riscv_vfadd_vv_f32m2(vacc0, vtmp, vl);
+        vacc0 = __riscv_vfadd_vv_f32m2_tu(vacc0, vacc0, vtmp, vl);
         offset += vl;
         d -= vl;
     }
@@ -239,7 +239,7 @@ fvec_Linf_rvv(const float* x, const float* y, size_t d) {
         vfloat32m2_t vx = __riscv_vle32_v_f32m2(x + offset, vl);
         vfloat32m2_t vy = __riscv_vle32_v_f32m2(y + offset, vl);
         vfloat32m2_t vtmp = __riscv_vfabs_v_f32m2(__riscv_vfsub_vv_f32m2(vx, vy, vl), vl);
-        vmax0 = __riscv_vfmax_vv_f32m2(vmax0, vtmp, vl);
+        vmax0 = __riscv_vfmax_vv_f32m2_tu(vmax0, vmax0, vtmp, vl);
         offset += vl;
         d -= vl;
     }
@@ -727,7 +727,7 @@ fp16_vec_inner_product_rvv(const ::knowhere::fp16* x, const ::knowhere::fp16* y,
         vfloat32m8_t vfx = __riscv_vfwcvt_f_f_v_f32m8(vx, vl);
         vfloat32m8_t vfy = __riscv_vfwcvt_f_f_v_f32m8(vy, vl);
 
-        acc = __riscv_vfmacc_vv_f32m8(acc, vfx, vfy, vl);
+        acc = __riscv_vfmacc_vv_f32m8_tu(acc, vfx, vfy, vl);
 
         x_ptr += vl;
         y_ptr += vl;
@@ -754,7 +754,7 @@ fp16_vec_L2sqr_rvv(const ::knowhere::fp16* x, const ::knowhere::fp16* y, size_t 
 
         vfloat32m4_t v_diff = __riscv_vfsub_vv_f32m4(vfx, vfy, vl);
 
-        acc = __riscv_vfmacc_vv_f32m4(acc, v_diff, v_diff, vl);
+        acc = __riscv_vfmacc_vv_f32m4_tu(acc, v_diff, v_diff, vl);
         x_ptr += vl;
         y_ptr += vl;
     }
@@ -775,7 +775,7 @@ fp16_vec_norm_L2sqr_rvv(const ::knowhere::fp16* x, size_t d) {
 
         vfloat32m8_t vfx = __riscv_vfwcvt_f_f_v_f32m8(vx, vl);
 
-        acc = __riscv_vfmacc_vv_f32m8(acc, vfx, vfx, vl);
+        acc = __riscv_vfmacc_vv_f32m8_tu(acc, vfx, vfx, vl);
 
         x_ptr += vl;
     }
@@ -805,14 +805,14 @@ fp16_vec_inner_product_batch_4_rvv(const ::knowhere::fp16* x, const ::knowhere::
     for (size_t vl; (vl = __riscv_vsetvl_e16m2(temp_d)) > 0; temp_d -= vl) {
         vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x_ptr, vl), vl);
 
-        vacc0 =
-            __riscv_vfmacc_vv_f32m4(vacc0, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y0_ptr, vl), vl), vl);
-        vacc1 =
-            __riscv_vfmacc_vv_f32m4(vacc1, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y1_ptr, vl), vl), vl);
-        vacc2 =
-            __riscv_vfmacc_vv_f32m4(vacc2, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y2_ptr, vl), vl), vl);
-        vacc3 =
-            __riscv_vfmacc_vv_f32m4(vacc3, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y3_ptr, vl), vl), vl);
+        vacc0 = __riscv_vfmacc_vv_f32m4_tu(vacc0, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y0_ptr, vl), vl),
+                                           vl);
+        vacc1 = __riscv_vfmacc_vv_f32m4_tu(vacc1, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y1_ptr, vl), vl),
+                                           vl);
+        vacc2 = __riscv_vfmacc_vv_f32m4_tu(vacc2, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y2_ptr, vl), vl),
+                                           vl);
+        vacc3 = __riscv_vfmacc_vv_f32m4_tu(vacc3, vx, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y3_ptr, vl), vl),
+                                           vl);
 
         x_ptr += vl;
         y0_ptr += vl;
@@ -851,19 +851,19 @@ fp16_vec_L2sqr_batch_4_rvv(const ::knowhere::fp16* x, const ::knowhere::fp16* y0
 
         vfloat32m4_t vdiff0 =
             __riscv_vfsub_vv_f32m4(vx_w, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y0_ptr, vl), vl), vl);
-        vacc0 = __riscv_vfmacc_vv_f32m4(vacc0, vdiff0, vdiff0, vl);
+        vacc0 = __riscv_vfmacc_vv_f32m4_tu(vacc0, vdiff0, vdiff0, vl);
 
         vfloat32m4_t vdiff1 =
             __riscv_vfsub_vv_f32m4(vx_w, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y1_ptr, vl), vl), vl);
-        vacc1 = __riscv_vfmacc_vv_f32m4(vacc1, vdiff1, vdiff1, vl);
+        vacc1 = __riscv_vfmacc_vv_f32m4_tu(vacc1, vdiff1, vdiff1, vl);
 
         vfloat32m4_t vdiff2 =
             __riscv_vfsub_vv_f32m4(vx_w, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y2_ptr, vl), vl), vl);
-        vacc2 = __riscv_vfmacc_vv_f32m4(vacc2, vdiff2, vdiff2, vl);
+        vacc2 = __riscv_vfmacc_vv_f32m4_tu(vacc2, vdiff2, vdiff2, vl);
 
         vfloat32m4_t vdiff3 =
             __riscv_vfsub_vv_f32m4(vx_w, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y3_ptr, vl), vl), vl);
-        vacc3 = __riscv_vfmacc_vv_f32m4(vacc3, vdiff3, vdiff3, vl);
+        vacc3 = __riscv_vfmacc_vv_f32m4_tu(vacc3, vdiff3, vdiff3, vl);
 
         x_ptr += vl;
         y0_ptr += vl;
@@ -904,7 +904,7 @@ bf16_vec_inner_product_rvv(const ::knowhere::bf16* x, const ::knowhere::bf16* y,
         vfloat32m8_t v_x_w = __riscv_vreinterpret_v_u32m8_f32m8(v_x_shifted);
         vfloat32m8_t v_y_w = __riscv_vreinterpret_v_u32m8_f32m8(v_y_shifted);
 
-        v_acc = __riscv_vfmacc_vv_f32m8(v_acc, v_x_w, v_y_w, vl);
+        v_acc = __riscv_vfmacc_vv_f32m8_tu(v_acc, v_x_w, v_y_w, vl);
 
         x_ptr += vl;
         y_ptr += vl;
@@ -939,7 +939,7 @@ bf16_vec_L2sqr_rvv(const ::knowhere::bf16* x, const ::knowhere::bf16* y, size_t 
 
         vfloat32m4_t v_diff = __riscv_vfsub_vv_f32m4(v_x_w, v_y_w, vl);
 
-        v_acc = __riscv_vfmacc_vv_f32m4(v_acc, v_diff, v_diff, vl);
+        v_acc = __riscv_vfmacc_vv_f32m4_tu(v_acc, v_diff, v_diff, vl);
 
         x_ptr += vl;
         y_ptr += vl;
@@ -966,7 +966,7 @@ bf16_vec_norm_L2sqr_rvv(const ::knowhere::bf16* x, size_t d) {
         vuint32m8_t v_x_shifted = __riscv_vsll_vx_u32m8(v_x_u32, 16, vl);
         vfloat32m8_t v_x_fp32 = __riscv_vreinterpret_v_u32m8_f32m8(v_x_shifted);
 
-        v_acc = __riscv_vfmacc_vv_f32m8(v_acc, v_x_fp32, v_x_fp32, vl);
+        v_acc = __riscv_vfmacc_vv_f32m8_tu(v_acc, v_x_fp32, v_x_fp32, vl);
         x_ptr += vl;
     }
     vfloat32m1_t v_scalar_sum = __riscv_vfmv_s_f_f32m1(0.0f, 1);
@@ -998,28 +998,28 @@ bf16_vec_inner_product_batch_4_rvv(const ::knowhere::bf16* x, const ::knowhere::
 
         // --- Process y0 ---
         vuint16m2_t vy0_u16 = __riscv_vle16_v_u16m2(y0_ptr, vl);
-        vacc0 = __riscv_vfmacc_vv_f32m4(
+        vacc0 = __riscv_vfmacc_vv_f32m4_tu(
             vacc0, vx_fp32,
             __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4(__riscv_vwaddu_vx_u32m4(vy0_u16, 0, vl), 16, vl)),
             vl);
 
         // --- Process y1 ---
         vuint16m2_t vy1_u16 = __riscv_vle16_v_u16m2(y1_ptr, vl);
-        vacc1 = __riscv_vfmacc_vv_f32m4(
+        vacc1 = __riscv_vfmacc_vv_f32m4_tu(
             vacc1, vx_fp32,
             __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4(__riscv_vwaddu_vx_u32m4(vy1_u16, 0, vl), 16, vl)),
             vl);
 
         // --- Process y2 ---
         vuint16m2_t vy2_u16 = __riscv_vle16_v_u16m2(y2_ptr, vl);
-        vacc2 = __riscv_vfmacc_vv_f32m4(
+        vacc2 = __riscv_vfmacc_vv_f32m4_tu(
             vacc2, vx_fp32,
             __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4(__riscv_vwaddu_vx_u32m4(vy2_u16, 0, vl), 16, vl)),
             vl);
 
         // --- Process y3 ---
         vuint16m2_t vy3_u16 = __riscv_vle16_v_u16m2(y3_ptr, vl);
-        vacc3 = __riscv_vfmacc_vv_f32m4(
+        vacc3 = __riscv_vfmacc_vv_f32m4_tu(
             vacc3, vx_fp32,
             __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4(__riscv_vwaddu_vx_u32m4(vy3_u16, 0, vl), 16, vl)),
             vl);
@@ -1063,28 +1063,28 @@ bf16_vec_L2sqr_batch_4_rvv(const ::knowhere::bf16* x, const ::knowhere::bf16* y0
             vx_fp32,
             __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vsll_vx_u32m2(__riscv_vwaddu_vx_u32m2(vy0_u16, 0, vl), 16, vl)),
             vl);
-        vacc0 = __riscv_vfmacc_vv_f32m2(vacc0, vdiff0, vdiff0, vl);
+        vacc0 = __riscv_vfmacc_vv_f32m2_tu(vacc0, vdiff0, vdiff0, vl);
 
         vuint16m1_t vy1_u16 = __riscv_vle16_v_u16m1(y1_ptr, vl);
         vfloat32m2_t vdiff1 = __riscv_vfsub_vv_f32m2(
             vx_fp32,
             __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vsll_vx_u32m2(__riscv_vwaddu_vx_u32m2(vy1_u16, 0, vl), 16, vl)),
             vl);
-        vacc1 = __riscv_vfmacc_vv_f32m2(vacc1, vdiff1, vdiff1, vl);
+        vacc1 = __riscv_vfmacc_vv_f32m2_tu(vacc1, vdiff1, vdiff1, vl);
 
         vuint16m1_t vy2_u16 = __riscv_vle16_v_u16m1(y2_ptr, vl);
         vfloat32m2_t vdiff2 = __riscv_vfsub_vv_f32m2(
             vx_fp32,
             __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vsll_vx_u32m2(__riscv_vwaddu_vx_u32m2(vy2_u16, 0, vl), 16, vl)),
             vl);
-        vacc2 = __riscv_vfmacc_vv_f32m2(vacc2, vdiff2, vdiff2, vl);
+        vacc2 = __riscv_vfmacc_vv_f32m2_tu(vacc2, vdiff2, vdiff2, vl);
 
         vuint16m1_t vy3_u16 = __riscv_vle16_v_u16m1(y3_ptr, vl);
         vfloat32m2_t vdiff3 = __riscv_vfsub_vv_f32m2(
             vx_fp32,
             __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vsll_vx_u32m2(__riscv_vwaddu_vx_u32m2(vy3_u16, 0, vl), 16, vl)),
             vl);
-        vacc3 = __riscv_vfmacc_vv_f32m2(vacc3, vdiff3, vdiff3, vl);
+        vacc3 = __riscv_vfmacc_vv_f32m2_tu(vacc3, vdiff3, vdiff3, vl);
 
         x_ptr += vl;
         y0_ptr += vl;

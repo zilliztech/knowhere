@@ -22,11 +22,13 @@
 #include <new>
 #include <shared_mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
 #include "comp/index_param.h"
 #include "knowhere/comp/cluster_data.h"
+#include "knowhere/comp/emb_list_data.h"
 #include "knowhere/comp/search_hint.h"
 #include "knowhere/range_util.h"
 #include "knowhere/sparse_utils.h"
@@ -77,6 +79,17 @@ class IdMapData {
 };
 
 class DataSet : public std::enable_shared_from_this<const DataSet> {
+    struct TypedTensor {
+        const void* data;
+        void (*delete_array)(const void*, int64_t) noexcept;
+        int64_t chunk_count = 0;
+
+        void
+        Destroy() const noexcept {
+            delete_array(data, chunk_count);
+        }
+    };
+
  public:
     struct FreeTensor {
         void
@@ -98,7 +111,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
 #endif
 
     using Var = std::variant<const float*, const size_t*, const int64_t*, const void*, int64_t, std::string, std::any,
-                             TensorPtr>;
+                             TensorPtr, TypedTensor>;
     DataSet() = default;
     void
     SetClusterData(ClusterData clusters) {
@@ -122,6 +135,70 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     ClearClusterData() {
         std::unique_lock lock(mutex_);
         data_.erase(kClusterDataField);
+    }
+
+    // Borrowed row-major FP32 vectors, one per compact document or query list.
+    // The caller keeps the data alive until Build or Search completes.
+    struct EmbListDenseVectors {
+        // First coordinate of the caller-owned FP32 matrix.
+        const float* data = nullptr;
+
+        // Number of compact documents at build time or query lists at search time.
+        int64_t rows = 0;
+
+        // Number of coordinates in each row.
+        int64_t dim = 0;
+    };
+
+    void
+    SetEmbListDenseVectors(const float* data, int64_t rows, int64_t dim) {
+        Set(kEmbListDenseVectorsField, EmbListDenseVectors{data, rows, dim});
+    }
+
+    std::optional<EmbListDenseVectors>
+    GetEmbListDenseVectors() const {
+        std::shared_lock lock(mutex_);
+        auto it = data_.find(kEmbListDenseVectorsField);
+        if (it == data_.end()) {
+            return std::nullopt;
+        }
+
+        auto ptr = std::any_cast<EmbListDenseVectors>(std::get_if<std::any>(&it->second));
+        if (ptr == nullptr) {
+            throw std::invalid_argument("invalid EmbList dense vector field");
+        }
+
+        return *ptr;
+    }
+
+    void
+    SetEmbListCandidates(EmbListCandidates candidates) {
+        auto owned = std::make_shared<const EmbListCandidates>(std::move(candidates));
+        std::unique_lock lock(mutex_);
+        data_[kEmbListCandidatesField] = Var(std::in_place_type<std::any>, std::move(owned));
+    }
+
+    std::shared_ptr<const EmbListCandidates>
+    GetEmbListCandidates() const {
+        std::shared_lock lock(mutex_);
+        auto it = data_.find(kEmbListCandidatesField);
+        if (it == data_.end()) {
+            return nullptr;
+        }
+
+        auto holder = std::get_if<std::any>(&it->second);
+        auto candidates = std::any_cast<std::shared_ptr<const EmbListCandidates>>(holder);
+        if (candidates == nullptr) {
+            throw std::invalid_argument("invalid ranked document candidates");
+        }
+
+        return *candidates;
+    }
+
+    void
+    ClearEmbListCandidates() {
+        std::unique_lock lock(mutex_);
+        data_.erase(kEmbListCandidatesField);
     }
 
     void
@@ -174,7 +251,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
             }
             {
                 auto ptr = std::get_if<3>(&x.second);
-                if (ptr != nullptr) {
+                if (ptr != nullptr && *ptr != nullptr) {
                     if (is_sparse) {
                         delete[](sparse::SparseRow<float>*)(*ptr);
                     } else if (is_chunk) {
@@ -186,6 +263,9 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
                         delete[](char*)(*ptr);
                     }
                 }
+            }
+            if (auto typed = std::get_if<TypedTensor>(&x.second)) {
+                typed->Destroy();
             }
             {
                 auto any_ptr = std::get_if<6>(&x.second);
@@ -265,7 +345,7 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     SetTensor(const void* tensor) {
         std::unique_lock lock(mutex_);
-        this->data_[meta::TENSOR] = Var(std::in_place_index<3>, tensor);
+        SetTensorLocked({tensor, nullptr}, true);
     }
 
 #ifndef SWIG
@@ -274,7 +354,11 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     SetTensor(TensorPtr tensor) {
         std::unique_lock lock(mutex_);
-        data_[meta::TENSOR] = std::move(tensor);
+        auto& slot = data_[meta::TENSOR];
+        if (auto old = std::get_if<TypedTensor>(&slot); is_owner && old && old->data != tensor.get()) {
+            old->Destroy();
+        }
+        slot = std::move(tensor);
     }
 
     TensorPtr
@@ -294,7 +378,30 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     SetTensor(std::unique_ptr<T[]>&& tensor) {
         std::unique_lock lock(mutex_);
-        this->data_[meta::TENSOR] = Var(std::in_place_index<3>, tensor.release());
+        if constexpr (std::is_pointer_v<T>) {
+            // Only an explicitly configured chunk table owns its child arrays.
+            // Snapshot the count before metadata can change for a replacement.
+            if (is_chunk && tensor) {
+                SetTensorLocked({tensor.get(),
+                                 [](const void* data, int64_t count) noexcept {
+                                     auto* table = static_cast<const T*>(data);
+                                     for (int64_t i = 0; i < count; ++i) {
+                                         delete[] table[i];
+                                     }
+                                     delete[] table;
+                                 },
+                                 num_chunk},
+                                false);
+            } else {
+                // Legacy callers can provide the table before setting chunk metadata.
+                SetTensorLocked({tensor.get(), nullptr}, false);
+            }
+        } else {
+            SetTensorLocked(
+                {tensor.get(), [](const void* data, int64_t) noexcept { delete[] static_cast<const T*>(data); }},
+                false);
+        }
+        tensor.release();  // The map operation succeeded and the DataSet now holds the array.
     }
 
     void
@@ -415,7 +522,12 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
             if (auto* owned = std::get_if<TensorPtr>(&it->second)) {
                 return owned->get();
             }
-            return std::get<3>(it->second);
+            if (auto raw = std::get_if<const void*>(&it->second)) {
+                return *raw;
+            }
+            if (auto typed = std::get_if<TypedTensor>(&it->second)) {
+                return typed->data;
+            }
         }
         return nullptr;
     }
@@ -464,6 +576,9 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
         return "";
     }
 
+    // SetIsOwner(false) keeps a borrowed view of the live array. Before freeing
+    // it externally, call SetTensor(nullptr) to discard the pointer and its
+    // deleter. A raw reset to the same address denotes the same live array.
     void
     SetIsOwner(bool is_owner) {
         std::unique_lock lock(mutex_);
@@ -522,7 +637,20 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     void
     Set(const std::string& k, T&& v) {
         std::unique_lock lock(mutex_);
-        data_[k] = Var(std::in_place_type<std::any>, std::forward<T>(v));
+        Var replacement(std::in_place_type<std::any>, std::forward<T>(v));
+        const void* owned_any_ptr = nullptr;
+        if (const auto* any_val = std::get_if<std::any>(&replacement)) {
+            if (const auto* p = std::any_cast<size_t*>(any_val)) {
+                owned_any_ptr = *p;
+            } else if (const auto* cp = std::any_cast<const size_t*>(any_val)) {
+                owned_any_ptr = *cp;
+            }
+        }
+        auto& slot = data_[k];
+        if (auto typed = std::get_if<TypedTensor>(&slot); is_owner && typed && owned_any_ptr != typed->data) {
+            typed->Destroy();
+        }
+        slot = std::move(replacement);
     }
 
     template <typename T>
@@ -537,6 +665,30 @@ class DataSet : public std::enable_shared_from_this<const DataSet> {
     }
 
  private:
+    void
+    SetTensorLocked(TypedTensor next, bool from_raw) {
+        auto& slot = data_[meta::TENSOR];
+#ifndef SWIG
+        if (auto* owned_ptr = std::get_if<TensorPtr>(&slot); from_raw && owned_ptr && owned_ptr->get() == next.data) {
+            return;  // Keep TensorPtr ownership when resetting the same address via raw pointer.
+        }
+#endif
+        if (auto old = std::get_if<TypedTensor>(&slot)) {
+            if (from_raw && old->data == next.data) {
+                // Disowning an array changes who frees it, not the element type of a live array.
+                return;
+            }
+            if (is_owner && old->data != next.data) {
+                old->Destroy();
+            }
+        }
+        if (next.delete_array) {
+            slot.emplace<TypedTensor>(next);
+        } else {
+            slot.emplace<const void*>(next.data);
+        }
+    }
+
     mutable std::shared_mutex mutex_;
     std::map<std::string, Var> data_;
     bool is_owner = true;

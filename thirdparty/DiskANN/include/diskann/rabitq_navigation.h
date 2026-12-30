@@ -41,6 +41,8 @@ namespace diskann {
     std::unique_ptr<NavigationDistanceComputer> CreateDistanceComputer(
         uint64_t aligned_dimension,
         uint64_t batch_capacity = defaults::MAX_GRAPH_DEGREE) const override;
+    NavigationDistanceComputer* GetSearchDistanceComputer(
+        uint64_t aligned_dimension, NavigationScratch& scratch) const override;
     static void        ConfigureQuery(NavigationDistanceComputer& computer,
                                       uint8_t                     query_bits);
     static std::string SidecarFilename(const std::string& prefix);

@@ -25,6 +25,18 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/cppcontrib/knowhere/utils/*.cpp
 )
 
+set(FAISS_OPTIMAL_KMEANS_SRCS
+  thirdparty/faiss/faiss/impl/optimal_kmeans/OptimalKMeans.cpp
+  thirdparty/faiss/faiss/impl/optimal_kmeans/OptimalKMeansCompressed.cpp
+)
+list(APPEND FAISS_SRCS ${FAISS_OPTIMAL_KMEANS_SRCS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  # Match upstream's arithmetic for optimal k-means cost tables and lower bounds.
+  set_property(SOURCE ${FAISS_OPTIMAL_KMEANS_SRCS}
+    thirdparty/faiss/faiss/impl/optimal_kmeans/BlockCombiner-avx512.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
 # Select SVS explicitly below. Faiss's SSD-backed RaBitQ index is disabled.
 knowhere_file_glob(
   GLOB
@@ -63,6 +75,8 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/impl/fast_scan/impl-avx512.cpp
   thirdparty/faiss/faiss/impl/hnsw/avx512.cpp
   thirdparty/faiss/faiss/impl/nndescent/gram-avx512.cpp
+  thirdparty/faiss/faiss/impl/optimal_kmeans/BlockCombiner-avx512.cpp
+  thirdparty/faiss/faiss/impl/pipnn/avx512.cpp
   thirdparty/faiss/faiss/impl/pq_code_distance/avx512.cpp
   thirdparty/faiss/faiss/impl/result_handler/avx512.cpp
   thirdparty/faiss/faiss/impl/polysemous_training/avx512.cpp
@@ -124,6 +138,7 @@ knowhere_file_glob(
   thirdparty/faiss/faiss/impl/fast_scan/impl-avx2.cpp
   thirdparty/faiss/faiss/impl/hnsw/avx2.cpp
   thirdparty/faiss/faiss/impl/nndescent/gram-avx2.cpp
+  thirdparty/faiss/faiss/impl/pipnn/avx2.cpp
   thirdparty/faiss/faiss/impl/pq_code_distance/avx2.cpp
   thirdparty/faiss/faiss/impl/result_handler/avx2.cpp
   thirdparty/faiss/faiss/impl/binary_hamming/avx2.cpp
@@ -221,7 +236,12 @@ knowhere_file_glob(
 # combine files
 list(APPEND FAISS_SVE_SRCS ${FAISS_DD_SVE_SRCS})
 # remove platform files from general files
-list(REMOVE_ITEM FAISS_SRCS ${FAISS_SVE_SRCS})
+knowhere_file_glob(
+  GLOB
+  FAISS_SVE_BF16_SRC
+  thirdparty/faiss/faiss/impl/scalar_quantizer/sq-sve-bf16.cpp
+)
+list(REMOVE_ITEM FAISS_SRCS ${FAISS_SVE_SRCS} ${FAISS_SVE_BF16_SRC})
 
 
 # RVV files
@@ -609,13 +629,8 @@ if(__AARCH64)
             -Wno-unused-function
             -Wno-strict-aliasing>)
 
-  # SVE object library (compiled with SVE flags when available)
-  set(SVE_AVAILABLE FALSE)
-  if(HAS_ARMV9_SVE_BF16 OR HAS_ARMV8_SVE_BF16 OR HAS_ARMV9_SVE OR HAS_ARMV8_SVE)
-    set(SVE_AVAILABLE TRUE)
-  endif()
-
-  if(SVE_AVAILABLE)
+  # Compile plain SVE kernels for the lowest supported SVE ISA.
+  if(HAS_ARMV8_SVE OR HAS_ARMV9_SVE)
     add_library(faiss_sve OBJECT ${FAISS_SVE_SRCS})
     target_include_directories(faiss_sve PRIVATE ${Boost_INCLUDE_DIRS})
     target_link_libraries(faiss_sve PRIVATE milvus-common)
@@ -630,21 +645,30 @@ if(__AARCH64)
               -Wno-unused-local-typedefs
               -Wno-unused-function
               -Wno-strict-aliasing>)
-    if(HAS_ARMV9_SVE_BF16)
-      target_compile_options(faiss_sve PRIVATE "-march=armv9-a+sve+bf16")
-    elseif(HAS_ARMV8_SVE_BF16)
-      target_compile_options(faiss_sve PRIVATE "-march=armv8-a+sve+bf16")
-    elseif(HAS_ARMV9_SVE)
-      target_compile_options(faiss_sve PRIVATE "-march=armv9-a+sve")
-    elseif(HAS_ARMV8_SVE)
+    if(HAS_ARMV8_SVE)
       target_compile_options(faiss_sve PRIVATE "-march=armv8-a+sve")
+    else()
+      target_compile_options(faiss_sve PRIVATE "-march=armv9-a+sve")
+    endif()
+
+    if(HAS_ARMV8_SVE_BF16 OR HAS_ARMV9_SVE_BF16)
+      target_sources(faiss_sve PRIVATE ${FAISS_SVE_BF16_SRC})
+      if(HAS_ARMV8_SVE_BF16)
+        set_source_files_properties(${FAISS_SVE_BF16_SRC} PROPERTIES
+          COMPILE_OPTIONS "-march=armv8-a+sve+bf16")
+      else()
+        set_source_files_properties(${FAISS_SVE_BF16_SRC} PROPERTIES
+          COMPILE_OPTIONS "-march=armv9-a+sve+bf16")
+      endif()
+      target_compile_definitions(faiss_sve PRIVATE COMPILE_SIMD_ARM_SVE_BF16)
+      target_compile_definitions(faiss PRIVATE COMPILE_SIMD_ARM_SVE_BF16)
     endif()
   endif()
 
   add_dependencies(faiss knowhere_utils)
   target_link_libraries(faiss PUBLIC OpenMP::OpenMP_CXX ${BLAS_LIBRARIES} ${LAPACK_LIBRARIES}
                                      knowhere_utils)
-  if(SVE_AVAILABLE)
+  if(TARGET faiss_sve)
     target_link_libraries(faiss PUBLIC faiss_sve)
     target_compile_definitions(faiss PRIVATE COMPILE_SIMD_ARM_SVE)
   endif()

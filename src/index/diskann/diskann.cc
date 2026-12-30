@@ -11,6 +11,8 @@
 
 #include "knowhere/feder/DiskANN.h"
 
+#include <folly/ScopeGuard.h>
+
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -164,19 +166,22 @@ class DiskANNIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override;
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg, milvus::OpContext* op_context) override;
 
     Status
-    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config) override;
+    DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> config,
+                             milvus::OpContext* op_context) override;
 
     Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> config,
+                        milvus::OpContext* op_context) override {
         LOG_KNOWHERE_ERROR_ << "DiskANN doesn't support Deserialization from file.";
         return Status::not_implemented;
     }
 
     Status
-    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config) override {
+    DeserializeFromFileIfNeed(const std::string& filename, std::shared_ptr<Config> config,
+                              milvus::OpContext* op_context) override {
         LOG_KNOWHERE_INFO_ << "DiskANN doesn't support deserialize from file (with emb list if needed)";
         return Status::not_implemented;
     }
@@ -425,16 +430,12 @@ GetOptionalFilenames(const std::string& prefix) {
 
 inline bool
 AnyIndexFileExist(const std::string& index_prefix, const diskann::NavigationStore& navigation) {
-    auto file_exist = [](std::vector<std::string> filenames) -> bool {
-        for (auto& filename : filenames) {
-            if (file_exists(filename)) {
-                return true;
-            }
+    for (const auto& filename : diskann::CollectAllBuildArtifacts(index_prefix, navigation)) {
+        if (file_exists(filename)) {
+            return true;
         }
-        return false;
-    };
-    return file_exist(GetNecessaryFilenames(index_prefix, diskann::INNER_PRODUCT, true, true, navigation)) ||
-           file_exist(GetOptionalFilenames(index_prefix));
+    }
+    return false;
 }
 
 inline bool
@@ -471,17 +472,25 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
     if (!navigation->IsCompatible(datatype_v<DataType>, false)) {
         return Status::invalid_args;
     }
+    if (isCancelled(op_context)) {
+        return Status::cancelled;
+    }
     if (AnyIndexFileExist(build_conf.index_prefix.value(), *navigation)) {
         LOG_KNOWHERE_ERROR_ << "This index prefix already has index files." << std::endl;
         return Status::disk_file_error;
     }
+    const auto index_prefix = build_conf.index_prefix.value();
+    auto cleanup_on_failure = folly::makeGuard([&]() { diskann::CleanupBuildArtifacts(index_prefix, *navigation); });
     if (!LoadFile(build_conf.data_path.value())) {
         LOG_KNOWHERE_ERROR_ << "Failed load the raw data before building." << std::endl;
         return Status::disk_file_error;
     }
+    if (isCancelled(op_context)) {
+        return Status::cancelled;
+    }
     auto data_path = build_conf.data_path.value();
 
-    index_prefix_ = build_conf.index_prefix.value();
+    index_prefix_ = index_prefix;
 
     size_t count;
     size_t dim;
@@ -523,6 +532,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
                                                        build_conf.accelerate_build.value(),
                                                        static_cast<uint32_t>(num_nodes_to_cache),
                                                        build_conf.shuffle_build.value()};
+    diskann_internal_build_config.op_context = op_context;
     RETURN_IF_ERROR(TryDiskANNCall([&]() {
         int res = diskann::build_disk_index<DataType>(diskann_internal_build_config, *navigation);
         if (res != 0)
@@ -530,8 +540,10 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
                                         -1);
     }));
 
-    RETURN_IF_ERROR(
-        TryDiskANNCall([&]() { diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName()); }));
+    RETURN_IF_ERROR(TryDiskANNCall([&]() {
+        knowhere::checkCancellation(op_context);
+        diskann::WriteNavigationMetadata(index_prefix_, navigation->CodecName());
+    }));
     // Register navigation, graph and SSD files through one collected list.
     for (auto& filename : GetNecessaryFilenames(index_prefix_, need_norm, true, true, *navigation)) {
         if (!AddFile(filename)) {
@@ -546,6 +558,7 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
         }
     }
 
+    cleanup_on_failure.dismiss();
     is_prepared_.store(false);
     return Status::success;
 }
@@ -608,6 +621,11 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
 
     // Save the emb_list offset information to the index file
     {
+        auto cleanup_emb_list_on_failure =
+            folly::makeGuard([&]() { diskann::CleanupBuildArtifacts(index_prefix_, *navigation); });
+        if (isCancelled(op_context)) {
+            return Status::cancelled;
+        }
         const auto output_file_path = diskann::get_emb_list_offset_file(index_prefix_);
         RETURN_IF_ERROR(WriteEmbListOffsetToFile(output_file_path, offset));
         // Add file to the file manager
@@ -615,6 +633,7 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
             LOG_KNOWHERE_ERROR_ << "Failed to add file " << output_file_path << ".";
             return Status::disk_file_error;
         }
+        cleanup_emb_list_on_failure.dismiss();
     }
 
     return Status::success;
@@ -622,7 +641,8 @@ DiskANNIndexNode<DataType>::BuildEmbListIfNeed(const DataSetPtr dataset, std::sh
 
 template <typename DataType>
 Status
-DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                                        milvus::OpContext* op_context) {
     const auto& prep_conf = static_cast<const DiskANNConfig&>(*cfg);
     if (!CheckMetric(prep_conf.metric_type.value())) {
         return Status::invalid_metric_type;
@@ -832,13 +852,14 @@ DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr
 
 template <typename DataType>
 Status
-DiskANNIndexNode<DataType>::DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+DiskANNIndexNode<DataType>::DeserializeEmbListIfNeed(const BinarySet& binset, std::shared_ptr<Config> cfg,
+                                                     milvus::OpContext* op_context) {
     std::scoped_lock lock(preparation_lock_);
     auto& config = static_cast<BaseConfig&>(*cfg);
     auto el_metric_type_or = get_el_metric_type(config.metric_type.value());
     if (!el_metric_type_or.has_value()) {
         // If not emb_list metric type, use the default deserialize method
-        return Deserialize(binset, std::move(cfg));
+        return Deserialize(binset, std::move(cfg), op_context);
     }
 
     LOG_KNOWHERE_INFO_ << "Deserialize emb_list index and read emb_list offset from file.";
@@ -889,7 +910,7 @@ DiskANNIndexNode<DataType>::DeserializeEmbListIfNeed(const BinarySet& binset, st
 
     auto previous_el_metric_type = el_metric_type_;
     el_metric_type_ = el_metric_type_or.value();
-    const auto status = Deserialize(binset, cfg);
+    const auto status = Deserialize(binset, cfg, op_context);
     if (status != Status::success) {
         el_metric_type_ = std::move(previous_el_metric_type);
         return status;

@@ -68,12 +68,12 @@ class PlainFakeIndexNode : public IndexNode {
     }
 
     Status
-    Deserialize(const BinarySet&, std::shared_ptr<Config>) override {
+    Deserialize(const BinarySet&, std::shared_ptr<Config>, milvus::OpContext* = nullptr) override {
         return Status::success;
     }
 
     Status
-    DeserializeFromFile(const std::string&, std::shared_ptr<Config>) override {
+    DeserializeFromFile(const std::string&, std::shared_ptr<Config>, milvus::OpContext* op_context) override {
         return Status::success;
     }
 
@@ -112,6 +112,7 @@ class DeferredFakeIndexNode : public PlainFakeIndexNode {
         size_t bitset_size = 0;
         size_t bitset_count = 0;
         size_t evaluator_row_count = 0;
+        float estimated_filter_ratio = -1.0f;
         FilterStrategy strategy = FilterStrategy::Pre;
     };
 
@@ -125,7 +126,7 @@ class DeferredFakeIndexNode : public PlainFakeIndexNode {
 
     bool
     SupportsFilterStrategy(FilterStrategy strategy) const override {
-        return strategy == FilterStrategy::Pre || strategy == FilterStrategy::Iterative;
+        return strategy == FilterStrategy::Pre || strategy == FilterStrategy::In;
     }
 
     void
@@ -144,6 +145,8 @@ class DeferredFakeIndexNode : public PlainFakeIndexNode {
             observed_->bitset_count = bitset.count();
             observed_->evaluator_row_count =
                 bitset.candidate_evaluator() != nullptr ? bitset.candidate_evaluator()->row_count : 0;
+            observed_->estimated_filter_ratio =
+                bitset.candidate_evaluator() != nullptr ? bitset.candidate_evaluator()->estimated_filter_ratio : -1.0f;
             observed_->strategy = bitset.filter_strategy();
         }
         auto ids = std::make_unique<int64_t[]>(1);
@@ -203,6 +206,19 @@ TEST_CASE("CandidateEvaluatorView validates row domain and callback pointers", "
     REQUIRE_FALSE(view.valid());
 
     view.row_count = 16;
+    view.estimated_filter_ratio = 0.75f;
+    REQUIRE(view.valid());
+
+    view.estimated_filter_ratio = 1.2f;
+    REQUIRE_FALSE(view.valid());
+
+    view.estimated_filter_ratio = -0.5f;
+    REQUIRE_FALSE(view.valid());
+
+    view.estimated_filter_ratio = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_FALSE(view.valid());
+
+    view.estimated_filter_ratio = -1.0f;
     view.eval_batch = nullptr;
     REQUIRE_FALSE(view.valid());
 }
@@ -230,7 +246,7 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
         REQUIRE(bv.size() == 6);
         REQUIRE(bv.count() == 0);
         REQUIRE(bv.mandatory_data() == nullptr);
-        REQUIRE(bv.filter_strategy() == FilterStrategy::Iterative);
+        REQUIRE(bv.filter_strategy() == FilterStrategy::In);
         REQUIRE_THROWS_AS(bv.data(), std::logic_error);
 
         bv.set_candidate_evaluator(nullptr);
@@ -258,7 +274,7 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
 
         Index<IndexNode> plain = Index<PlainFakeIndexNode>::Create();
         REQUIRE(plain.SupportsFilterStrategy(FilterStrategy::Pre));
-        REQUIRE_FALSE(plain.SupportsFilterStrategy(FilterStrategy::Iterative));
+        REQUIRE_FALSE(plain.SupportsFilterStrategy(FilterStrategy::In));
         auto plain_res = plain.Search(query_ds, ok_cfg, deferred_bv);
         REQUIRE_FALSE(plain_res.has_value());
         REQUIRE(plain_res.error() == Status::not_implemented);
@@ -271,8 +287,9 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
     SECTION("Opt-in IndexNode validates query shape and forwards mandatory counts + evaluator") {
         DeferredFakeIndexNode::ObservedCall obs;
         Index<IndexNode> idx = Index<DeferredFakeIndexNode>::Create(&obs);
-        REQUIRE(idx.SupportsFilterStrategy(FilterStrategy::Iterative));
+        REQUIRE(idx.SupportsFilterStrategy(FilterStrategy::In));
 
+        view.estimated_filter_ratio = 0.625f;
         BitsetView deferred_bv(nullptr);
         deferred_bv.set_candidate_evaluator(&view);
 
@@ -313,7 +330,8 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
         REQUIRE(obs.bitset_size == 6);
         REQUIRE(obs.bitset_count == 0);
         REQUIRE(obs.evaluator_row_count == 6);
-        REQUIRE(obs.strategy == FilterStrategy::Iterative);
+        REQUIRE(obs.estimated_filter_ratio == 0.625f);
+        REQUIRE(obs.strategy == FilterStrategy::In);
 
         // Mandatory bitmap + evaluator dispatch (2 rows excluded in mandatory bitmap)
         uint8_t mandatory_bits[1]{0b000101};
@@ -334,7 +352,7 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
         const uint8_t valid_bits[1]{0b101101};  // valid public rows: 0, 2, 3, 5 (4 valid rows)
         raw_node->GetIdMap().AddFromData(IdMapData::FromValidBitmap(valid_bits, 6));
         REQUIRE(raw_node->GetIdMap().InToOutIds().empty());
-        REQUIRE(idx.SupportsFilterStrategy(FilterStrategy::Iterative));
+        REQUIRE(idx.SupportsFilterStrategy(FilterStrategy::In));
         auto valid_only_res = idx.Search(query_ds, ok_cfg, mandatory_bv);
         REQUIRE(valid_only_res.has_value());
         REQUIRE(obs.calls == 3);
@@ -345,7 +363,7 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
         auto* deferred_node = dynamic_cast<DeferredFakeIndexNode*>(raw_node);
         REQUIRE(deferred_node != nullptr);
         deferred_node->SetEmbListOffset(std::make_shared<EmbListOffset>(std::vector<size_t>{0, 3, 6}));
-        REQUIRE_FALSE(idx.SupportsFilterStrategy(FilterStrategy::Iterative));
+        REQUIRE_FALSE(idx.SupportsFilterStrategy(FilterStrategy::In));
         REQUIRE(idx.SupportsFilterStrategy(FilterStrategy::Pre));
         auto emb_list_res = idx.Search(query_ds, ok_cfg, mandatory_bv);
         REQUIRE_FALSE(emb_list_res.has_value());
@@ -355,7 +373,7 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
         // Un-lowered InToOutIds map causes SupportsFilterStrategy / PrepareBitset to reject with not_implemented
         raw_node->GetIdMap().FinalizeVectorIds();
         REQUIRE_FALSE(raw_node->GetIdMap().InToOutIds().empty());
-        REQUIRE_FALSE(idx.SupportsFilterStrategy(FilterStrategy::Iterative));
+        REQUIRE_FALSE(idx.SupportsFilterStrategy(FilterStrategy::In));
         auto mapped_res = idx.Search(query_ds, ok_cfg, mandatory_bv);
         REQUIRE_FALSE(mapped_res.has_value());
         REQUIRE(mapped_res.error() == Status::not_implemented);

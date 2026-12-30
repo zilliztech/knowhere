@@ -73,7 +73,8 @@ namespace diskann {
                    const std::string &idmaps_prefix,
                    const std::string &idmaps_suffix, const _u64 nshards,
                    unsigned max_degree, const std::string &output_vamana,
-                   const std::string &medoids_file);
+                   const std::string &medoids_file,
+                   const milvus::OpContext *op_context = nullptr);
 
   template<typename T>
   std::string preprocess_base_file(const std::string &infile,
@@ -84,10 +85,11 @@ namespace diskann {
    * parameter cannot be generated successfully, it is set to -1.*/
   template<typename T>
   std::unique_ptr<diskann::Index<T>> build_merged_vamana_index(
-      std::string base_file, diskann::Metric _compareMetric, unsigned L,
-      unsigned R, bool accelerate_build, bool shuffle_build, double sampling_rate,
-      double ram_budget, std::string mem_index_path, std::string medoids_file,
-      std::string centroids_file);
+      std::string base_file, bool ip_prepared, diskann::Metric _compareMetric,
+      unsigned L, unsigned R, bool accelerate_build, bool shuffle_build,
+      double sampling_rate, double ram_budget, std::string mem_index_path,
+      std::string medoids_file, std::string centroids_file,
+      const milvus::OpContext *op_context = nullptr);
 
   template<typename T>
   void generate_cache_list_from_graph(
@@ -95,7 +97,8 @@ namespace diskann {
       const std::string &sample_file, const NavigationStore &navigation,
       const unsigned                            entry_point,
       const std::vector<std::vector<unsigned>> &graph,
-      const std::string                        &cache_file);
+      const std::string                        &cache_file,
+      const milvus::OpContext                  *op_context = nullptr);
 
   template<typename T>
   uint32_t optimize_beamwidth(
@@ -130,7 +133,14 @@ namespace diskann {
     uint32_t inline_pq = 0;
     bool rearrange = false;
     int num_entry_points = 0;
+    const milvus::OpContext *op_context = nullptr;
   };
+
+  std::vector<std::string> CollectAllBuildArtifacts(
+      const std::string &prefix, const NavigationStore &navigation);
+
+  void CleanupBuildArtifacts(const std::string &prefix,
+                             const NavigationStore &navigation);
 
   template<typename T>
   int build_disk_index(BuildConfig &config, NavigationStore &navigation);
@@ -139,16 +149,19 @@ namespace diskann {
   void create_aisaq_layout(const std::string base_file, const std::string mem_index_file, const std::string output_file,
                            const std::string reorder_data_file,
                            const std::string &index_prefix_path,
+                           const diskann::Metric metric,
                            int inline_pq /* control num of inline pq: -1=none, 0=auto, others: num of pq vectors <= R */,
-                           bool &rearrange /* enable vectors reaarangement */);
+                           bool &rearrange /* enable vectors reaarangement */,
+                           const milvus::OpContext *op_context = nullptr);
   
   template <typename T>
   void aisaq_calc_inline_layout(int inline_pq, uint32_t pq_compressed_nbytes, uint32_t max_degree, bool &rearrange,
                                 uint32_t &inline_pq_vectors, uint64_t &max_node_len);
 
-template<typename T>
-    void create_disk_layout(
+  template<typename T>
+  void create_disk_layout(
       const std::string base_file, const std::string mem_index_file,
       const std::string output_file,
-      const std::string reorder_data_file = std::string(""));
+      const std::string reorder_data_file = std::string(""),
+      const milvus::OpContext *op_context = nullptr);
 }  // namespace diskann
