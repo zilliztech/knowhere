@@ -186,7 +186,8 @@ class SparseInvertedIndexNode : public IndexNode {
         }
 
         if (IsMetricType(cfg.metric_type.value(), metric::BM25)) {
-            if (!cfg.bm25_k1.has_value() || !cfg.bm25_b.has_value() || !cfg.bm25_avgdl.has_value()) {
+            const bool sindi = NormalizeInvertedIndexAlgo(cfg.inverted_index_algo.value_or("")) == "SINDI";
+            if (!cfg.bm25_k1.has_value() || !cfg.bm25_b.has_value() || (sindi && !cfg.bm25_avgdl.has_value())) {
                 return Status::invalid_args;
             }
         }
@@ -870,11 +871,16 @@ class SparseInvertedIndexNode : public IndexNode {
                 index->set_build_algo(inverted_index_algo);
             }
             if (is_bm25) {
-                index->set_build_scorer(sparse::inverted::IndexScorerConfig{
-                    .scorer_type = sparse::inverted::IndexScorerType::BM25,
-                    .scorer_params = {.bm25 = {.k1 = cfg.bm25_k1.value(),
-                                               .b = cfg.bm25_b.value(),
-                                               .avgdl = std::max(cfg.bm25_avgdl.value(), 1.0f)}}});
+                // Use the Milvus default if omitted. A stored bound average, when present,
+                // will replace this provisional scorer during deserialization.
+                const bool known_avgdl = !encoding.has_value() || cfg.bm25_avgdl.has_value();
+                index->set_build_scorer(
+                    sparse::inverted::IndexScorerConfig{
+                        .scorer_type = sparse::inverted::IndexScorerType::BM25,
+                        .scorer_params = {.bm25 = {.k1 = cfg.bm25_k1.value(),
+                                                   .b = cfg.bm25_b.value(),
+                                                   .avgdl = std::max(cfg.bm25_avgdl.value_or(100.0f), 1.0f)}}},
+                    known_avgdl);
                 return index;
             } else if (is_ip) {
                 index->set_build_scorer(sparse::inverted::IndexScorerConfig{
@@ -1248,8 +1254,11 @@ class SparseInvertedIndexNode : public IndexNode {
             // Increasing avgdl by a factor r can increase any score by at most r. Apply that floor
             // to both term and block bounds, preserving explicitly discounted (approximate) searches.
             auto& ratio = search_params.approx.dim_max_score_ratio;
-            if (same_parameters && ratio >= 1.0f && bm25.k1 > 0 && bm25.b > 0 && bm25.avgdl > built.avgdl) {
-                ratio = std::max(ratio, bm25.avgdl / built.avgdl);
+            if (same_parameters && ratio >= 1.0f && bm25.k1 > 0 && bm25.b > 0) {
+                const float bound_avgdl = index_->bm25_bound_avgdl_floor();
+                if (bm25.avgdl > bound_avgdl) {
+                    ratio = std::max(ratio, bm25.avgdl / bound_avgdl);
+                }
             }
         } else if (IsMetricType(config.metric_type.value(), metric::IP)) {
             if (index_->get_scorer_config().scorer_type != sparse::inverted::IndexScorerType::IP) {

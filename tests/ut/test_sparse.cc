@@ -939,6 +939,91 @@ TEST_CASE("Sparse v11 defaults to the block adaptive codec", "[sparse]") {
     REQUIRE(serialized_encoding(11, "block_streamvbyte") == InvertedIndexEncoding::BLOCK_STREAMVBYTE);
 }
 
+TEST_CASE("Sealed BM25 pruning uses the segment average across reloads", "[sparse][avgdl]") {
+    using namespace knowhere;
+    using namespace knowhere::sparse::inverted;
+    const auto codec = GENERATE(std::string(""), std::string("block_streamvbyte"), std::string("block_adaptive"));
+    const bool use_mmap = GENERATE(false, true);
+    const auto configured = GENERATE(0, 5, 100);
+    const int version = GENERATE(10, 11);
+    CAPTURE(codec, use_mmap, configured, version);
+    // Include both empty documents in (4 + 36 + 60) / 5.
+    const auto data = GenSparseDataSet({{{0, 1}, {2, 3}}, {}, {{2, 36}}, {}, {{1, 1}, {2, 59}}}, 3);
+    const auto query = GenSparseDataSet({{{0, 1}, {1, 3}}}, 3);
+    // At avgdl 200 row 4 scores 1.75 and beats row 0 (1.67). With a stale load average
+    // of 500 the default margin alone would prune row 4 before scoring it.
+    const auto longer_avg_query = GenSparseDataSet({{{0, 1}, {1, 1.25f}}}, 3);
+    Json cfg{{"metric_type", "BM25"},
+             {"dim", 3},
+             {"bm25_k1", 1.2},
+             {"bm25_b", 0.75},
+             {"inverted_index_algo", "BLOCK_MAX_MAXSCORE"},
+             {"inverted_index_codec", codec}};
+    const auto make_index = [version] {
+        return IndexFactory::Instance().Create<sparse_u32_f32>(IndexEnum::INDEX_SPARSE_INVERTED_INDEX, version).value();
+    };
+    if (configured != 0) {
+        cfg["bm25_avgdl"] = configured;
+    }
+    auto built = make_index();
+    REQUIRE(built.Build(data, cfg) == Status::success);
+    BinarySet bs;
+    REQUIRE(built.Serialize(bs) == Status::success);
+    const auto blob = bs.GetByName(built.Type());
+    uint32_t flags = 0;
+    std::memcpy(&flags, blob->data.get() + kInvertedIndexHeaderFlagsOffset, sizeof(flags));
+    const uint32_t expected_flags = version == 11 && !codec.empty() ? kInvertedIndexHeaderFlagCompactBlockPosting |
+                                                                          kInvertedIndexHeaderFlagHasMergedBlockMax
+                                                                    : 0;
+    REQUIRE(flags == expected_flags);
+    auto* header = blob->data.get() + kBm25LengthStatsOffset;
+    Bm25LengthStats stats;
+    std::memcpy(&stats, header, sizeof(stats));
+    REQUIRE(stats.segment_avgdl == 20.0f);
+    const float bound_avgdl = configured == 5 ? 20.0f : 100.0f;
+    REQUIRE(stats.bound_avgdl == bound_avgdl);
+
+    SECTION("Stored averages take precedence over a stale load parameter") {
+        cfg["bm25_avgdl"] = 500.0;
+    }
+    SECTION("An old header keeps the original setting or falls back to 100") {
+        std::memset(header, 0, sizeof(stats));
+        if (configured != 0) {
+            cfg["bm25_avgdl"] = bound_avgdl;
+        }
+    }
+    SECTION("An unknown legacy average cannot be assumed to match the default for pruning") {
+        std::memset(header, 0, sizeof(stats));
+        cfg.erase("bm25_avgdl");
+    }
+    SECTION("Reject inconsistent bound metadata") {
+        stats.bound_avgdl = 1;
+        std::memcpy(header, &stats, sizeof(stats));
+        REQUIRE(make_index().Deserialize(bs, cfg) == Status::invalid_serialized_index_type);
+        return;
+    }
+    auto loaded = make_index();
+    if (use_mmap) {
+        SparseQuantIndexFile file(blob);
+        cfg["enable_mmap"] = true;
+        REQUIRE(loaded.DeserializeFromFile(file.path, cfg) == Status::success);
+    } else {
+        REQUIRE(loaded.Deserialize(bs, cfg) == Status::success);
+    }
+    for (const auto algo : {"DAAT_MAXSCORE", "DAAT_WAND", "BLOCK_MAX_MAXSCORE", "BLOCK_MAX_WAND"}) {
+        CAPTURE(algo);
+        Json search{{"metric_type", "BM25"}, {"bm25_avgdl", 20.0}, {"k", 1}, {"search_algo", algo}};
+        auto result = loaded.Search(query, search, nullptr);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetIds()[0] == 4);
+
+        search["bm25_avgdl"] = 200.0;
+        auto longer_avg_result = loaded.Search(longer_avg_query, search, nullptr);
+        REQUIRE(longer_avg_result.has_value());
+        REQUIRE(longer_avg_result.value()->GetIds()[0] == 4);
+    }
+}
+
 TEST_CASE("Test Sparse Index Dim Max Score Ratio", "[sparse]") {
     auto nb = 1000;
     auto dim = 1000;

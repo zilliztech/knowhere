@@ -1190,6 +1190,7 @@ BlockInvertedIndex<DType, QType, MetricType>::build_raw_index(MemoryIOReader& re
         add_row_to_index(raw_row, i, raw_index_ids, raw_index_vals, curr_offsets);
     }
 
+    this->use_segment_avgdl();
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
         this->meta_data_.resize_max_score_per_dim(this->nr_inner_dims_, 0.0f);
 
@@ -1653,6 +1654,7 @@ BlockInvertedIndex<DType, QType, MetricType>::add(const SparseRow<DType>* data, 
     auto row_scan = scan_rows_for_build(data, rows, dataset_nnz_stats, row_sums);
     if (row_sums != nullptr) {
         this->meta_data_.row_sums_.sync_raw_view();
+        this->use_segment_avgdl();
     }
     LOG_KNOWHERE_INFO_ << "BlockInvertedIndex row scan completed: external_dims=" << row_scan.external_dims.size();
 
@@ -1838,9 +1840,7 @@ BlockInvertedIndex<DType, QType, MetricType>::serialize(MemoryIOWriter& writer) 
     if (has_merged_block_max_) {
         header_flags |= kInvertedIndexHeaderFlagHasMergedBlockMax;
     }
-    std::array<uint8_t, kInvertedIndexHeaderReservedBytes> reserved{};
-    std::memcpy(reserved.data(), &header_flags, sizeof(header_flags));
-    writer.write(reserved.data(), reserved.size());
+    this->write_header_tail(writer, header_flags);
 
     const bool write_separate_block_max =
         ((this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES) != 0) && !has_merged_block_max_;
@@ -1995,7 +1995,7 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
             this->meta_data_.flags_ &= ~InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES;
         }
 
-        return Status::success;
+        return this->restore_bm25_lengths(reserved);
     };
 
     auto sections_handler = [&]() {

@@ -50,6 +50,15 @@ enum class InvertedIndexQuantType : uint32_t {
 
 static_assert(sizeof(InvertedIndexQuantType) == sizeof(uint32_t));
 
+// The final eight bytes follow the v1 format flags. Files without BM25
+// length statistics leave these bytes zero, even when compact flags are set.
+inline constexpr size_t kBm25LengthStatsOffset = kInvertedIndexHeaderFlagsOffset + sizeof(uint32_t);
+struct Bm25LengthStats {
+    float segment_avgdl = 0;
+    float bound_avgdl = 0;
+};
+static_assert(kBm25LengthStatsOffset + sizeof(Bm25LengthStats) == kInvertedIndexFileHeaderSize);
+
 template <typename QType>
 constexpr InvertedIndexQuantType
 posting_quant_type() {
