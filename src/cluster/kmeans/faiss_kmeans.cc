@@ -288,70 +288,54 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
     std::unique_lock<std::mutex> train_lock(train_mutex_);
 
     const int niter = kmeans_conf.max_iter.has_value() ? kmeans_conf.max_iter.value() : kmeans_conf.num_iter.value();
-    const int outer_trials = kmeans_conf.random_state.has_value() ? 1 : std::min(niter, 3);
-    const int base_seed = kmeans_conf.random_state.has_value() ? kmeans_conf.random_state.value() : -1;
-
-    size_t best_score = std::numeric_limits<size_t>::max();
-    std::vector<float> best_centroids;
-    std::unique_ptr<uint32_t[]> best_ids;
+    const int seed = kmeans_conf.random_state.value_or(-1);
 
     const int64_t assign_batch_rows = NonBlasBatchRows(dim);
     const uint64_t raw_max_ppc = (static_cast<uint64_t>(num_rows) / num_clusters) * 11ULL / 10ULL;
     const int clamped_max_ppc = static_cast<int>(
         std::clamp<uint64_t>(raw_max_ppc, 1ULL, static_cast<uint64_t>(std::numeric_limits<int>::max())));
 
-    for (int trial = 0; trial < outer_trials; ++trial) {
-        faiss::Clustering clustering(dim, num_clusters);
-        clustering.seed = (base_seed >= 0) ? (base_seed + trial) : -1;
-        clustering.max_points_per_centroid = clamped_max_ppc;
-        clustering.verbose = false;
-        clustering.niter = niter;
+    faiss::Clustering clustering(dim, num_clusters);
+    clustering.seed = seed;
+    clustering.max_points_per_centroid = clamped_max_ppc;
+    clustering.verbose = false;
+    clustering.niter = niter;
 
-        {
-            int num_threads = kmeans_conf.num_build_thread.has_value() ? kmeans_conf.num_build_thread.value() : 0;
-            ThreadPool::ScopedBuildOmpSetter setter(num_threads);
-            // COSINE inputs are normalized in place above; L2 partitioning on unit vectors matches COSINE.
-            faiss::IndexFlatL2 index(dim);
-            clustering.train(num_rows, train_vectors.data(), index);
-        }
+    {
+        int num_threads = kmeans_conf.num_build_thread.has_value() ? kmeans_conf.num_build_thread.value() : 0;
+        ThreadPool::ScopedBuildOmpSetter setter(num_threads);
+        // COSINE inputs are normalized in place above; L2 partitioning on unit vectors matches COSINE.
+        faiss::IndexFlatL2 index(dim);
+        clustering.train(num_rows, train_vectors.data(), index);
+    }
 
-        for (float& v : clustering.centroids) {
-            v = static_cast<float>(DataType(v));
-        }
-        ValidateFiniteBuffer(clustering.centroids.data(), clustering.centroids.size(),
-                             "nonfinite trained centroid coordinate");
+    for (float& v : clustering.centroids) {
+        v = static_cast<float>(DataType(v));
+    }
+    ValidateFiniteBuffer(clustering.centroids.data(), clustering.centroids.size(),
+                         "nonfinite trained centroid coordinate");
 
-        // Keep the same L2 kernel and non-BLAS batch size as Assign.
+    auto ids = std::make_unique<uint32_t[]>(num_rows);
+    {
+        // Keep the same L2 kernel and non-BLAS batch size as Assign, and release
+        // assign_index's centroid buffer before allocating the published State.
         faiss::IndexFlatL2 assign_index(dim);
         assign_index.add(num_clusters, clustering.centroids.data());
 
-        std::vector<size_t> counts(num_clusters, 0);
-        auto ids = std::make_unique<uint32_t[]>(num_rows);
-        {
-            int num_threads = kmeans_conf.num_build_thread.has_value() ? kmeans_conf.num_build_thread.value() : 0;
-            ThreadPool::ScopedBuildOmpSetter setter(num_threads);
-            const int64_t buf_rows = std::min<int64_t>(num_rows, assign_batch_rows);
-            std::vector<float> dis(buf_rows);
-            std::vector<faiss::idx_t> idx(buf_rows);
-            for (int64_t start = 0; start < num_rows; start += assign_batch_rows) {
-                const int64_t take = std::min<int64_t>(assign_batch_rows, num_rows - start);
-                assign_index.search(take, train_vectors.data() + start * dim, 1, dis.data(), idx.data());
-                for (int64_t r = 0; r < take; ++r) {
-                    if (idx[r] < 0 || std::cmp_greater_equal(idx[r], num_clusters)) {
-                        throw StatusException(Status::cluster_inner_error, "cluster training assignment out of range");
-                    }
-                    const auto cid = static_cast<uint32_t>(idx[r]);
-                    ids[start + r] = cid;
-                    ++counts[cid];
+        int num_threads = kmeans_conf.num_build_thread.has_value() ? kmeans_conf.num_build_thread.value() : 0;
+        ThreadPool::ScopedBuildOmpSetter setter(num_threads);
+        const int64_t buf_rows = std::min<int64_t>(num_rows, assign_batch_rows);
+        std::vector<float> dis(buf_rows);
+        std::vector<faiss::idx_t> idx(buf_rows);
+        for (int64_t start = 0; start < num_rows; start += assign_batch_rows) {
+            const int64_t take = std::min<int64_t>(assign_batch_rows, num_rows - start);
+            assign_index.search(take, train_vectors.data() + start * dim, 1, dis.data(), idx.data());
+            for (int64_t r = 0; r < take; ++r) {
+                if (idx[r] < 0 || std::cmp_greater_equal(idx[r], num_clusters)) {
+                    throw StatusException(Status::cluster_inner_error, "cluster training assignment out of range");
                 }
+                ids[start + r] = static_cast<uint32_t>(idx[r]);
             }
-        }
-        const auto [min_it, max_it] = std::minmax_element(counts.begin(), counts.end());
-        const size_t score = *max_it - *min_it;
-        if (score < best_score || best_centroids.empty()) {
-            best_score = score;
-            best_centroids = std::move(clustering.centroids);
-            best_ids = std::move(ids);
         }
     }
 
@@ -359,7 +343,7 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
     next->k = num_clusters;
     next->dim = static_cast<size_t>(dim);
     next->metric = metric_name;
-    next->float_centroids = std::move(best_centroids);
+    next->float_centroids = std::move(clustering.centroids);
 
     next->raw_centroids.resize(num_clusters * next->dim);
     for (size_t i = 0; i < next->raw_centroids.size(); ++i) {
@@ -373,7 +357,7 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
         std::scoped_lock lock(mutex_);
         state_ = std::move(next);
     }
-    return GenResultDataSet(num_rows, 1, std::move(best_ids));
+    return GenResultDataSet(num_rows, 1, std::move(ids));
 }
 
 template <typename DataType>

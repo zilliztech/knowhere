@@ -12,12 +12,15 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <future>
 #include <limits>
 #include <optional>
+#include <random>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
@@ -27,6 +30,7 @@
 #include "faiss/IndexFlat.h"
 #include "faiss/SuperKMeans.h"
 #include "faiss/cppcontrib/knowhere/utils/binary_distances.h"
+#include "faiss/impl/AuxIndexStructures.h"
 #include "faiss/impl/ClusteringHelpers.h"
 #include "hnswlib/hnswalg.h"
 #include "knowhere/bitsetview.h"
@@ -34,6 +38,8 @@
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/dataset.h"
 #include "knowhere/log.h"
+#include "knowhere/thread_pool.h"
+#include "knowhere/utils.h"
 #include "utils.h"
 
 namespace {
@@ -59,8 +65,26 @@ TEST_CASE("Test Kmeans With Float Vector", "[float metrics]") {
         knowhere::Json json;
         json[NUM_CLUSTERS] = num_clusters;
         json[NUM_ITER] = 7;
+        json["random_state"] = 42;
         json[knowhere::meta::NUM_BUILD_THREAD] = 1;
         return json;
+    };
+
+    auto sample_slice_deterministic = [&](const float* src, size_t total_rows, uint32_t stride_mod, uint32_t seed,
+                                          std::unique_ptr<float[]>& out_buf, size_t& out_rows) {
+        std::mt19937 rng(seed);
+        std::vector<size_t> picked;
+        picked.reserve(total_rows / stride_mod + 64);
+        for (size_t r = 0; r < total_rows; ++r) {
+            if ((rng() % stride_mod) == 0) {
+                picked.push_back(r);
+            }
+        }
+        out_rows = picked.size();
+        out_buf = std::make_unique<float[]>(out_rows * static_cast<size_t>(dim));
+        for (size_t i = 0; i < out_rows; ++i) {
+            std::copy_n(src + picked[i] * static_cast<size_t>(dim), dim, out_buf.get() + i * static_cast<size_t>(dim));
+        }
     };
 
     std::unique_ptr<float[]> sampled_data;
@@ -85,7 +109,9 @@ TEST_CASE("Test Kmeans With Float Vector", "[float metrics]") {
         REQUIRE(cluster.Type() == name);
 
         for (int i = 0; i < num_trains; i++) {
-            GenRandomSlice<float>((const float*)base_ds->GetTensor(), nb, dim, 0.01, sampled_data, ns);
+            json["random_state"] = 42 + i;
+            sample_slice_deterministic(static_cast<const float*>(base_ds->GetTensor()), nb, 100,
+                                       static_cast<uint32_t>(100 + i), sampled_data, ns);
             auto sample_ds = knowhere::GenDataSet(ns, dim, sampled_data.get());
             auto res = cluster.Train(*sample_ds, json);
             REQUIRE(res.has_value());
@@ -878,4 +904,155 @@ TEST_CASE("Compaction absorbs a tail into the nearest group with capacity", "[cl
     REQUIRE(bins.size() == 2);
     REQUIRE(bins[1].members == std::vector<uint32_t>{2});
     REQUIRE(bins[1].rows == 3);
+}
+
+TEST_CASE("FaissKmeans runs single-trial training when random_state is omitted and preserves seeded reproducibility",
+          "[cluster][cluster_api]") {
+    using namespace knowhere;
+    const std::string metric_name =
+        GENERATE(std::string(metric::L2), std::string(metric::COSINE), std::string(metric::IP));
+    CAPTURE(metric_name);
+
+    constexpr int64_t dim = 8;
+    constexpr int64_t k = 4;
+    constexpr int64_t rows = 64;
+
+    auto make_inputs = [&]() {
+        std::vector<float> buf(rows * dim);
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t c = r % k;
+            for (int64_t d = 0; d < dim; ++d) {
+                buf[r * dim + d] =
+                    (d == c) ? (8.0f + static_cast<float>(c)) : 0.05f * static_cast<float>((r + d) % 7 + 1);
+            }
+        }
+        return buf;
+    };
+
+    struct CountingInterruptCallback : faiss::InterruptCallback {
+        std::atomic<size_t>* count;
+        faiss::InterruptCallback* prev;
+        CountingInterruptCallback(std::atomic<size_t>* c, faiss::InterruptCallback* p) : count(c), prev(p) {
+        }
+        bool
+        want_interrupt() override {
+            count->fetch_add(1, std::memory_order_relaxed);
+            return prev != nullptr && prev->want_interrupt();
+        }
+    };
+
+    struct ScopedInterruptCounter {
+        std::atomic<size_t> count{0};
+        std::unique_ptr<faiss::InterruptCallback> previous;
+        ScopedInterruptCounter() {
+            auto* prev_raw = faiss::InterruptCallback::instance.get();
+            previous = std::exchange(faiss::InterruptCallback::instance,
+                                     std::make_unique<CountingInterruptCallback>(&count, prev_raw));
+        }
+        ~ScopedInterruptCounter() {
+            faiss::InterruptCallback::instance = std::move(previous);
+        }
+    };
+
+    // Independent nredo = 1 baseline directly on faiss::Clustering + 1 final assignment pass.
+    size_t baseline_single_trial_checks = 0;
+    {
+        auto buf = make_inputs();
+        if (metric_name == metric::COSINE) {
+            for (int64_t r = 0; r < rows; ++r) {
+                NormalizeVec<fp32>(buf.data() + r * dim, dim);
+            }
+        }
+        ThreadPool::ScopedBuildOmpSetter setter(1);
+        faiss::Clustering ref_clustering(dim, k);
+        ref_clustering.nredo = 1;
+        ref_clustering.niter = 2;
+        ref_clustering.seed = 17;
+        ref_clustering.max_points_per_centroid = static_cast<int>((rows / k) * 11 / 10);
+        ref_clustering.verbose = false;
+        ScopedInterruptCounter counter;
+        {
+            faiss::IndexFlatL2 train_index(dim);
+            ref_clustering.train(rows, buf.data(), train_index);
+        }
+        {
+            faiss::IndexFlatL2 assign_index(dim);
+            assign_index.add(k, ref_clustering.centroids.data());
+            std::vector<float> dis(rows);
+            std::vector<faiss::idx_t> idx(rows);
+            assign_index.search(rows, buf.data(), 1, dis.data(), idx.data());
+        }
+        baseline_single_trial_checks = counter.count.load(std::memory_order_relaxed);
+        REQUIRE(baseline_single_trial_checks > 0);
+    }
+
+    // 1. Omitted random_state executes the exact nredo = 1 single-trial pass count
+    //    (with max_iter = 2 so Faiss's i > 0 convergence check cannot stop early before the final iteration).
+    size_t unseeded_checks = 0;
+    {
+        auto buf = make_inputs();
+        auto ds = GenDataSet(rows, dim, buf.data());
+        auto cluster = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+        Json unseeded_cfg = {
+            {"num_clusters", k},
+            {"max_iter", 2},
+            {"num_build_thread", 1},
+            {"metric_type", metric_name},
+        };
+        ScopedInterruptCounter counter;
+        auto trained = cluster.Train(*ds, unseeded_cfg);
+        unseeded_checks = counter.count.load(std::memory_order_relaxed);
+        REQUIRE(trained.has_value());
+        REQUIRE(unseeded_checks == baseline_single_trial_checks);
+        auto assigned = cluster.Assign(*ds);
+        REQUIRE(assigned.has_value());
+        const auto* train_ids = static_cast<const uint32_t*>(trained.value()->GetTensor());
+        const auto* assign_ids = static_cast<const uint32_t*>(assigned.value()->GetTensor());
+        for (int64_t r = 0; r < rows; ++r) {
+            REQUIRE(train_ids[r] < static_cast<uint32_t>(k));
+            REQUIRE(assign_ids[r] == train_ids[r]);
+        }
+        auto centroids = cluster.GetCentroids();
+        REQUIRE(centroids.has_value());
+        REQUIRE(centroids.value()->GetRows() == k);
+        REQUIRE(centroids.value()->GetDim() == dim);
+    }
+
+    // 2. Explicit random_state produces identical centroids/assignments across instances and matches
+    //    the nredo = 1 single-trial check count.
+    {
+        auto buf_a = make_inputs();
+        auto buf_b = make_inputs();
+        auto cluster_a = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+        auto cluster_b = ClusterFactory::Instance().Create<fp32>(ClusterEnum::CLUSTER_KMEANS).value();
+        Json seeded_cfg = {
+            {"num_clusters", k},          {"max_iter", 2}, {"num_build_thread", 1}, {"random_state", 17},
+            {"metric_type", metric_name},
+        };
+        size_t seeded_checks = 0;
+        expected<DataSetPtr> trained_a = expected<DataSetPtr>::Err(Status::empty_index, "uninitialized");
+        {
+            ScopedInterruptCounter counter;
+            trained_a = cluster_a.Train(*GenDataSet(rows, dim, buf_a.data()), seeded_cfg);
+            seeded_checks = counter.count.load(std::memory_order_relaxed);
+        }
+        auto trained_b = cluster_b.Train(*GenDataSet(rows, dim, buf_b.data()), seeded_cfg);
+        REQUIRE(trained_a.has_value());
+        REQUIRE(trained_b.has_value());
+        REQUIRE(seeded_checks == baseline_single_trial_checks);
+
+        const auto* ids_a = static_cast<const uint32_t*>(trained_a.value()->GetTensor());
+        const auto* ids_b = static_cast<const uint32_t*>(trained_b.value()->GetTensor());
+        for (int64_t r = 0; r < rows; ++r) {
+            REQUIRE(ids_a[r] == ids_b[r]);
+        }
+
+        auto cent_a = cluster_a.GetCentroids().value();
+        auto cent_b = cluster_b.GetCentroids().value();
+        const auto* ca = static_cast<const float*>(cent_a->GetTensor());
+        const auto* cb = static_cast<const float*>(cent_b->GetTensor());
+        for (int64_t i = 0; i < k * dim; ++i) {
+            REQUIRE(ca[i] == cb[i]);
+        }
+    }
 }
