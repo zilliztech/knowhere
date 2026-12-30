@@ -16,7 +16,8 @@
 // - Encoded rows (encode, score, decode): code_bytes() packed code bytes, then metadata_bytes: the centroid id (one
 //   byte), the scale and the centroid correction (little-endian binary16 each). bytes_per_vector() is their sum.
 // - Persistence: save/load files carry checksums and are fully validated (format, shapes, trailing bytes) before load
-//   returns. serialize/deserialize bytes are validated the same way but carry no checksum; an engine embedding them
+//   returns. TieredQ and TieredQIVFIndex
+//   serialize/deserialize bytes are validated the same way but carry no checksum; an engine embedding them
 //   checks integrity in its own container.
 // - Seeding: a seed reproduces training for one toolchain and BLAS backend. Library distributions and BLAS differ across
 //   platforms, so persist trained models instead of retraining to share them.
@@ -27,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,9 +36,9 @@
 #include <utility>
 #include "tieredq/detail/tieredq_scan_plan.h"
 #include "tieredq/detail/tieredq_elias_fano.h"
+#include "tieredq/detail/tieredq_added_rows.h"
+#include "tieredq/detail/tieredq_live_rows.h"
 #include "tieredq/detail/tieredq_shared_array.h"
-
-namespace knowhere::ivf_tieredq { class ListBlocks; }
 
 namespace tq {
 namespace tieredq_detail {
@@ -78,7 +80,7 @@ class AtomicSharedPtr {
 
 struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct PackedQueryDecoder; struct DecodeRows; struct DecodeScratch; struct EncoderData; class LazyEncoder;
                            struct TrainingRows;
-                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct TieredQAccess; }
+                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct OpenFile; struct TieredQAccess; }
 enum class TieredQIndexMode { fast, full };
 enum class TieredQKernel { automatic, scalar, avx2, avx512, neon };
 // Similarity an index serves; scores are always larger-is-better. Cosine normalizes rows and queries. L2 lifts rows
@@ -104,6 +106,9 @@ struct TieredQConfig {
   // fine_tiers off.
   bool fine_tiers = true;
   uint32_t max_tier_bits = 12;
+  // Training-only: fits a single-manifold model to TieredQListBlocks with this prefix_bits. Tiers and codebooks follow
+  // the scanned prefix, which then scores closer to a model of its size; whole codes keep their size. No effect for L2. 0: no prefix.
+  uint32_t prefix_bits = 0;
   // Training-only: only the top-N PCA ranks may exceed 6 bits (UINT32_MAX disables the restriction).
   uint32_t wide_dims = UINT32_MAX;
   // Training-only: the index mode whose storage layout bit allocation optimises for. Fast models with all tiers
@@ -172,7 +177,7 @@ struct TieredQPanels {
 };
 class TieredQRowFileWriter;
 class TieredQIndex;
-class TieredQNestedIVFIndex;
+class TieredQListBlocks;
 class TieredQ {
  public:
   static TieredQ train(TieredQConfig config, const float* sample, size_t rows, uint64_t seed = 0);
@@ -234,6 +239,8 @@ class TieredQ {
   // Optional output receives the stored, rounded centroid correction for each row.
   // Metadata uses round-to-nearest-even binary16 and rejects overflow/nonfinite values.
   void encode(const float* rows, size_t count, uint8_t* out, float* corrections = nullptr) const;
+  // Mean squared distance between rows (normalized for cosine) and their codes, over a sample of a large batch.
+  double mean_code_distance(const float* rows, size_t count) const;
   TieredQQuery query(const float* vector) const;
   // Projection and centroid terms without LUTs or scan groups, for weight-based fast scans.
   // Use query() to prepare input for score() and score_planes().
@@ -302,9 +309,8 @@ class TieredQ {
  private:
   friend class TieredQIndex;
   friend class TieredQIVFIndex;
+  friend class TieredQListBlocks;
   friend struct tieredq_detail::FastQueryBasis;
-  friend class TieredQNestedIVFIndex;
-  friend class knowhere::ivf_tieredq::ListBlocks;
   friend struct tieredq_detail::TieredQAccess;
   TieredQ() = default;
   static TieredQ train_multi_manifold(TieredQConfig config, const float* sample, size_t rows, uint64_t seed);
@@ -317,7 +323,7 @@ class TieredQ {
   void decode_block(const tieredq_detail::DecodeRows& in, size_t first, size_t count, TieredQReconstruction mode,
                     tieredq_detail::DecodeScratch& scratch) const;
   // Code levels scaled to projected-residual coordinates (coded_dimensions() floats).
-  void unpack_projected(const uint8_t* code, double factor, float* projected) const;
+  void unpack_projected(const tieredq_detail::DecodeRows& in, const uint8_t* code, double factor, float* projected) const;
   TieredQQuery query_multi_manifold(const float* vector) const;
   void score_multi_manifold(const uint8_t* payload, size_t count, const TieredQQuery& query,
                             float* scores, TieredQKernel kernel) const;
@@ -380,6 +386,36 @@ class TieredQ {
   uint32_t local_centroids_stride_ = 0;
   size_t manifold_code_bytes_ = 0;
 };
+
+// Whether an index still fits its rows: compact() brings pending_share and deleted_share to 0, and only build() on the
+// vectors retrains the model that the other values describe.
+struct TieredQDrift {
+  double pending_share = 0;    // stored rows added since the build or the last compact() that searches scan apart
+  double deleted_share = 0;    // stored rows that are deleted
+  double grown_share = 0;      // rows added since the build, also compacted ones, over the rows it trained on
+  double distance_ratio = 1;   // mean squared distance to the trained model, added rows over built ones; 1: they fit as well
+  double imbalance = 0;        // expected scan of a list over that of equal lists, now and when built (0: no lists)
+  double built_imbalance = 0;
+  bool known = false;          // false for files from before these were kept: grown_share, distance_ratio, built_imbalance
+};
+namespace tieredq_detail { struct ProbeTarget; TieredQDrift drift_of(const LiveRows& rows, size_t pending, double imbalance); }
+// An allow list prepared by an index's make_filter(), reusable across searches until the index changes.
+class TieredQFilter {
+ public:
+  size_t size() const { return rows_; }  // distinct allowed rows
+ private:
+  friend class TieredQIndex;
+  friend class TieredQIVFIndex;
+  friend class IVFGraphIndex;
+  tieredq_detail::DocumentBits documents_;
+  std::vector<uint32_t> list_rows_;  // allowed rows per list (IVF), or among the built rows (IVFGraph)
+  size_t rows_ = 0;
+  uint64_t revision_ = 0;
+};
+struct TieredQSearch {
+  const TieredQFilter* filter = nullptr;
+  bool fast = false;  // as search_fast()
+};
 class TieredQIndex {
  public:
   // Fast mode owns only its approximate search representation; the mode is persisted.
@@ -392,7 +428,7 @@ class TieredQIndex {
         external_fine_(other.external_fine_), target_prefix_bits_(other.target_prefix_bits_),
         max_prefix_width_(other.max_prefix_width_), fast_(std::move(other.fast_)), fine_tiers_(std::move(other.fine_tiers_)), fine_(std::move(other.fine_)),
         count_(std::exchange(other.count_,0)), manifold_buckets_(std::move(other.manifold_buckets_)),
-        manifold_ids_(std::move(other.manifold_ids_)), manifold_sizes_(std::move(other.manifold_sizes_)) {}
+        manifold_ids_(std::move(other.manifold_ids_)), manifold_sizes_(std::move(other.manifold_sizes_)), rows_(std::move(other.rows_)) {}
   TieredQIndex& operator=(TieredQIndex&& other) noexcept {
     if (this!=&other) {
       codec_=std::move(other.codec_); fast_mode_=other.fast_mode_; payload_=std::move(other.payload_);
@@ -402,6 +438,7 @@ class TieredQIndex {
       fast_=std::move(other.fast_); fine_tiers_=std::move(other.fine_tiers_); fine_=std::move(other.fine_);
       count_=std::exchange(other.count_,0); manifold_buckets_=std::move(other.manifold_buckets_);
       manifold_ids_=std::move(other.manifold_ids_); manifold_sizes_=std::move(other.manifold_sizes_);
+      rows_=std::move(other.rows_);
     }
     return *this;
   }
@@ -417,7 +454,27 @@ class TieredQIndex {
   // query state and top-k scratch.
   size_t storage_bytes() const;
   size_t bytes_per_vector() const;
-  void add(const float* rows, size_t count);
+  // ids null: the ids after the largest one ever used (row numbers, unless others were given). Throws
+  // std::invalid_argument, adding nothing, for ids that are in the index or repeated.
+  void add(const float* rows, size_t count, const uint64_t* ids = nullptr);
+  // Searches that write uint64 ids return caller ids; the others count stored rows, deleted ones included. Deleted
+  // rows are never returned: batches of the latter pad with id UINT32_MAX and score -inf, single searches end early.
+  TieredQDrift drift() const;
+  size_t live_size() const { return rows_.ids.live(); }
+  bool contains(uint64_t id) const { return rows_.ids.find(id).has_value(); }
+  // Deletes the rows with these ids and returns how many there were; unknown ids are skipped.
+  size_t remove(const uint64_t* ids, size_t count);
+  bool remove(uint64_t id) { return remove(&id, 1) != 0; }
+  // Frees the storage of deleted rows. Remaining rows keep their ids and scores; row numbers change.
+  void compact();
+  // Restricts searches to these ids. Throws std::out_of_range for an id that is not in the index and
+  // std::invalid_argument for an empty list.
+  TieredQFilter make_filter(const uint64_t* ids, size_t count) const;
+  // Results per query: min(k, live or allowed rows).
+  size_t result_width(size_t k, const TieredQFilter* filter = nullptr) const;
+  // Writes rows x result_width() scores and caller ids, best first. One query is searched as search() does.
+  void search_batch(const float* queries, size_t rows, size_t k, float* scores, uint64_t* ids,
+                    const TieredQSearch& options = {}) const;
   std::vector<TieredQHit> search(const float* query, size_t k,
                                 TieredQKernel kernel = TieredQKernel::automatic) const;
   // Optional auxiliary cache for exact-mode indexes; fast-only indexes need no rebuild.
@@ -436,21 +493,51 @@ class TieredQIndex {
   // representations unsupported by local native kernels; absent exact-mode caches fall back.
   void search_batch_fast(const float* queries, size_t rows, size_t k,
                          float* scores, uint32_t* ids) const;
+  // The bytes that save() writes, checksum included.
+  std::vector<uint8_t> serialize() const;
+  static TieredQIndex deserialize(const std::vector<uint8_t>& bytes);
   void save(const std::string& path) const;
   static TieredQIndex load(const std::string& path);
  private:
+  using ContainerSink=std::function<void(const std::vector<uint8_t>& model,const std::vector<uint8_t>& payload,uint32_t kind)>;
+  void write_container(const ContainerSink& sink) const;
+  static TieredQIndex read_container(tieredq_detail::OpenFile file);
+  std::vector<uint8_t> rows_payload() const;
   // Model-space searches; the public searches lift queries once and map the scores they return.
-  std::vector<TieredQHit> search_model(const float* query, size_t k, TieredQKernel kernel) const;
-  std::vector<TieredQHit> search_fast_model(const float* query, size_t k) const;
-  void search_batch_model(const float* queries, size_t rows, size_t k, float* scores, uint32_t* ids) const;
-  void search_batch_fast_model(const float* queries, size_t rows, size_t k, float* scores, uint32_t* ids) const;
+  // allowed: the documents a search may return, one entry per manifold; empty for all.
+  using Allowed = std::span<const std::vector<uint64_t>>;
+  std::vector<uint8_t> add_rows(const float* rows, size_t count);
+  std::vector<TieredQHit> search_allowed(const float* query, size_t k, TieredQKernel kernel, Allowed allowed) const;
+  std::vector<TieredQHit> search_fast_allowed(const float* query, size_t k, Allowed allowed) const;
+  void search_batch_allowed(const float* queries, size_t rows, size_t k, float* scores, uint32_t* ids, Allowed allowed) const;
+  void search_batch_fast_allowed(const float* queries, size_t rows, size_t k, float* scores, uint32_t* ids,
+                                 Allowed allowed) const;
+  std::vector<TieredQHit> search_model(const float* query, size_t k, TieredQKernel kernel, Allowed allowed) const;
+  std::vector<TieredQHit> search_fast_model(const float* query, size_t k, Allowed allowed) const;
+  void search_batch_model(const float* queries, size_t rows, size_t k, float* scores, uint32_t* ids, Allowed allowed) const;
+  void search_batch_fast_model(const float* queries, size_t rows, size_t k, float* scores, uint32_t* ids,
+                               Allowed allowed) const;
   void finish_scores(const float* query, float* scores, size_t count) const;
   // Appends rows already encoded by codec() (bytes_per_vector() each).
   static TieredQIndex make_external_fine(TieredQ, uint32_t, uint32_t = 0);
+  // Fast storage of IVF lists: a split code's prefix rows get metadata fitted to the prefix (#54, +4 B/row), so
+  // the scan ranks its candidates better than with the full code's pair.
+  // target_prefix_bits 0: the automatic split.
+  static TieredQIndex make_list_storage(TieredQ codec, uint32_t target_prefix_bits = 0, uint32_t max_prefix_width = 0);
+  void split_at(uint32_t target_prefix_bits, uint32_t max_prefix_width);
+  // Moves a split index to such metadata, recomputed from the stored codes; briefly holds both storages.
+  void refit_prefix();
   void configure_split_pieces(const std::vector<std::pair<uint32_t,uint8_t>>& pieces);
   void configure_split(const std::vector<uint32_t>& widths);
   using FineSink = std::function<void(const uint8_t*, size_t)>;
   void add_encoded(const uint8_t* rows, size_t count, const FineSink& sink = {});
+  // Writes encoded rows at given documents of a storage of `documents` documents, growing it as needed. Returns the
+  // fine rows of an external split, which are not stored here.
+  std::vector<uint8_t> store_encoded(const uint8_t* rows, size_t count, const uint32_t* places, size_t documents);
+  // A copy holding only the given documents, in that order.
+  TieredQIndex select(const std::vector<uint32_t>& documents) const;
+  void own_fast_storage();  // copies fast data that other indexes share
+  void split_encoded(const uint8_t* rows, size_t count, uint8_t* prefix_rows, uint8_t* fine_rows) const;
   size_t fine_bytes() const;
   uint32_t prefix_code_bits() const;
   bool is_external_fine() const { return external_fine_; }
@@ -465,7 +552,6 @@ class TieredQIndex {
   bool fast_mode_ = false;
   // Exact-mode planes across 16 documents; empty for fast-only indexes.
   std::vector<uint8_t> payload_;
-  friend class TieredQNestedIVFIndex;
   bool external_fine_ = false;
   uint32_t target_prefix_bits_ = 0;
   uint32_t max_prefix_width_ = 0;
@@ -478,15 +564,27 @@ class TieredQIndex {
   std::vector<TieredQIndex> manifold_buckets_;
   tieredq_detail::EliasFanoLists manifold_ids_;
   std::vector<uint32_t> manifold_sizes_;
+  // Ids and deletions of rows given to add(); unused in an index that only stores another one's documents.
+  struct Rows {
+    tieredq_detail::LiveRows ids;
+    tieredq_detail::DocumentBits live;  // empty while no row is deleted
+    uint64_t revision = 0;
+    mutable tieredq_detail::AtomicSharedPtr<tieredq_detail::RowDocuments> documents;  // several manifolds only
+  };
+  Rows rows_;
+  std::shared_ptr<const tieredq_detail::RowDocuments> row_documents() const;  // null: documents are rows
+  tieredq_detail::DocumentBits document_bits(bool set) const;
+  void set_live_documents();
   const TieredQ& scan_codec() const;
   // Exact scores of scanned candidates; rows[i] is hits[i]'s prefix row (fine_read_slack readable bytes past each).
   void score_fine(const TieredQQuery& weights, TieredQHit* hits, size_t count, const uint8_t* const* rows) const;
   static void keep_best(std::vector<TieredQHit>& hits, size_t k);
   // Pass-1 candidate scan and Pass-2 exact rescore helpers shared by single-manifold and cross-manifold fine search.
-  std::vector<TieredQHit> scan_fine_candidates(const float* query, size_t depth, std::vector<TieredQQuery>& weights) const;
+  std::vector<TieredQHit> scan_fine_candidates(const float* query, size_t depth, std::vector<TieredQQuery>& weights,
+                                               Allowed allowed) const;
   void rescore_fine_hits(const float* query, const TieredQQuery& weights, std::vector<TieredQHit>& hits) const;
   void scan_batch_fine_candidates(const float* queries, size_t rows, size_t depth, std::vector<TieredQQuery>& weights,
-                                  std::vector<std::vector<TieredQHit>>& candidates) const;
+                                  std::vector<std::vector<TieredQHit>>& candidates, Allowed allowed) const;
   // Rescores every query's scanned candidates exactly and keeps each one's best k: decodes the distinct candidates of
   // a chunk of queries once, in document order (hits.id are fast-storage documents).
   void rescore_candidates(const TieredQQuery* weights, std::vector<std::vector<TieredQHit>>& candidates,
@@ -602,12 +700,35 @@ struct TieredQRouting {
   Mode mode = Mode::automatic;
   uint32_t super_probes = 0;
 };
+class TieredQRowSource;
+class TieredQMemoryRows;
+class TieredQExactRows;
+// Order of an external tier's rows: the lists' stored order, or the input rows' ids.
+enum class TieredQTierOrder { stored, input };
+// An external tier's row: the whole code, or only the bits past the prefix in RAM.
+enum class TieredQTierRows { prefix_and_suffix, suffix };
+struct TieredQIVFSearch {
+  size_t candidates = 0;  // as in TieredQIVFIndex::search
+  const TieredQFilter* filter = nullptr;
+  TieredQPruning pruning = {};
+  TieredQRouting routing = {};
+};
 class TieredQIVFIndex {
  public:
   // lists 0: one list per codec centroid. Coarse indexes train their lists as TieredQCoarseTraining::automatic(lists)
   // says, and from TieredQRouterConfig::automatic_lists lists on build the router at its defaults; explicit
   // set_coarse_training(), build_router() and remove_router() override either.
-  explicit TieredQIVFIndex(TieredQ codec, uint32_t lists = 0, uint64_t seed = 0);
+  // prefix_bits > 0 scans about that many leading bits of each code and rescores candidates with the whole code, where
+  // the default splits only codes wider than the scan kernels, at an automatic width.
+  explicit TieredQIVFIndex(TieredQ codec, uint32_t lists = 0, uint64_t seed = 0, uint32_t prefix_bits = 0);
+  // Keeps only the lists and a prefix of each code (0: 1 bit per dimension) in RAM. The rest is a tier of fixed-size
+  // rows, written by build(rows, count, tier_path), write_tier() or build_tier() and attached from RAM or SSD with
+  // attach_tier(), that searches rescore their candidates with. max_scan_bits caps the prefix's code width (0:
+  // automatic).
+  static TieredQIVFIndex with_external_tier(TieredQ codec, uint32_t lists = 0, uint64_t seed = 0,
+                                            uint32_t prefix_bits = 0,
+                                            TieredQTierRows tier_rows = TieredQTierRows::suffix,
+                                            uint32_t max_scan_bits = 0);
   // List count for rows vectors: the power of two nearest rows / r, or 0 (codec lists) where that is at most the
   // codec's 256 centroids. r falls log-linearly from 560 rows per list at 1M rows to 135 at 8.84M (held outside),
   // which gives the best measured counts: 2K lists on Qwen 1M x 1024 (10-15% lower p50 than 4K from recall@10 0.95 to
@@ -639,7 +760,9 @@ class TieredQIVFIndex {
   // are not held as one float array (e.g. decoded from a compact store). Called from the building thread only.
   using RowLoader = std::function<void(const uint32_t* ids, size_t count, float* out)>;
   // The same build pulling rows through a loader, a bounded chunk at a time; equals build() on the loaded rows.
-  void build(const RowLoader& rows, size_t count);
+  // tier_path (external tiers) also writes the tier to that file and attaches it, read as the tier file attached before.
+  // Building detaches any other tier and the exact rows.
+  void build(const RowLoader& rows, size_t count, const std::string& tier_path = {});
   // Coarse indexes only: builds the two-level router over the current lists (now when built, otherwise at the next
   // build) and rebuilds it after every later build(), set_lists() or train_lists() and build. Loaded indexes keep theirs.
   void build_router(TieredQRouterConfig config = {});
@@ -656,18 +779,86 @@ class TieredQIVFIndex {
   std::vector<uint32_t> list_assignment() const;
   // Fast representation (including list padding), list offsets and the Elias-Fano id lists.
   size_t storage_bytes() const;
+  // candidates: rows a split code's prefix scan passes to rescoring, at least k (0: automatic, from k, the rows and
+  // the prefix's residual). Unsplit codes score once and ignore it. An
+  // external tier must be attached; its automatic shortlist is tier_candidates(k).
   std::vector<TieredQHit> search(const float* query, size_t k, size_t nprobe, TieredQPruning pruning = {},
-                                 TieredQRouting routing = {}) const;
+                                 TieredQRouting routing = {}, size_t candidates = 0) const;
   // Results are rows x min(k, size()) in row-major order; slots past the probed rows hold id UINT32_MAX and
   // score -inf. Queries are split across TieredQ's native thread pool; a single query scans on the calling thread.
   void search_batch(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint32_t* ids,
-                    TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
+                    TieredQPruning pruning = {}, TieredQRouting routing = {}, size_t candidates = 0) const;
   // The same searches with the queries' codec().query_weights() prepared by the caller, which can reuse
   // them for rescoring without projecting each query again.
   std::vector<TieredQHit> search(const float* query, const TieredQQuery& weights, size_t k, size_t nprobe,
-                                 TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
+                                 TieredQPruning pruning = {}, TieredQRouting routing = {}, size_t candidates = 0) const;
   void search_batch(const float* queries, const TieredQQuery* weights, size_t rows, size_t k, size_t nprobe,
-                    float* scores, uint32_t* ids, TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
+                    float* scores, uint32_t* ids, TieredQPruning pruning = {}, TieredQRouting routing = {},
+                    size_t candidates = 0) const;
+  // Rows have caller ids: their input row numbers, or the ones set_ids() gives a freshly built index (throws
+  // std::invalid_argument for repeated ids). Searches that write uint64 ids return them; everything else, including
+  // the searches that write uint32 ids, counts input rows. Deleted rows stay stored, but no search returns them.
+  void set_ids(const uint64_t* ids, size_t count);
+  // Encodes count rows with the trained codec and adds them to their nearest lists; an empty index is built from them.
+  // ids null: the ids after the largest one ever used. Throws std::invalid_argument, adding nothing, for ids that are
+  // in the index or repeated. An external tier's bytes of added rows stay in RAM; rows an empty index is built from go
+  // to tier_path when given.
+  void add(const float* rows, size_t count, const uint64_t* ids = nullptr, const std::string& tier_path = {});
+  // Drops deleted rows and packs added ones into their lists: the RAM and speed of a fresh build with this codec and
+  // these lists. Remaining rows keep their ids and scores; row numbers change. Holds a second copy of the codes while
+  // it runs. An attached external tier moves into RAM, or with a tier_path to that file, which is then attached. A saved index still needs
+  // its old tier file: compact to a new one, save the index, then delete the old file.
+  void compact(const std::string& tier_path = {});
+  // Rows of the last build() or compact(), which row sources of an external tier hold; size() counts added rows as well.
+  size_t built_rows() const { return size_ - added_.count(); }
+  TieredQDrift drift() const;
+  size_t live_size() const { return live_.live(); }
+  bool contains(uint64_t id) const;
+  // Deletes the rows with these ids and returns how many there were; unknown ids are skipped.
+  size_t remove(const uint64_t* ids, size_t count);
+  bool remove(uint64_t id) { return remove(&id, 1) != 0; }
+  // Restricts searches to these ids. Throws std::out_of_range for an id that is not in the index and
+  // std::invalid_argument for an empty list.
+  TieredQFilter make_filter(const uint64_t* ids, size_t count) const;
+  // Results per query: min(k, live or allowed rows).
+  size_t result_width(size_t k, const TieredQFilter* filter = nullptr) const;
+  // Writes rows x result_width() scores and caller ids, best first. With a filter, a query probes more than nprobe lists
+  // until they hold enough allowed rows for about the recall of an unfiltered search. Every slot is filled.
+  void search_batch(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint64_t* ids,
+                    const TieredQIVFSearch& options = {}) const;
+  bool has_external_tier() const { return external_fine_; }
+  TieredQTierRows tier_rows() const { return tier_rows_; }
+  // Code bits the scan reads, and the widest code of one coordinate, prefix plus suffix.
+  uint32_t prefix_bits() const;
+  uint32_t max_refinement_bits() const;
+  static constexpr size_t default_tier_candidates = 40;
+  static size_t tier_candidates(size_t k) { return std::max(default_tier_candidates, 2 * k); }
+  size_t tier_bytes_per_vector() const;
+  // Tier rows of the input rows with ids [first, first + count) (rows: count x dimensions, as given to build), in id
+  // order, for a row source.
+  void encode_tier(const float* rows, size_t first, size_t count, uint8_t* out) const;
+  // Both consume input ids and emit stored order.
+  void write_tier(const std::string& path, const RowLoader& rows) const;
+  std::shared_ptr<const TieredQMemoryRows> build_tier(const RowLoader& rows) const;
+  std::vector<uint8_t> reorder_tier_to_stored(const uint8_t* input_order_rows, size_t count) const;
+  void attach_tier(std::shared_ptr<const TieredQRowSource> tier, TieredQTierOrder order = TieredQTierOrder::stored);
+  bool has_tier() const { return tier_ != nullptr; }
+  // Identifies the tier rows that belong to the built rows, in the given order: a hash of the codec, the lists and every
+  // row's stored metadata. Tier files carry it, and attaching one written for other content or in another order throws.
+  uint64_t tier_fingerprint(TieredQTierOrder order = TieredQTierOrder::stored) const;
+  // The file of the attached tier, or the one load() looked for and did not find; empty for tiers in RAM.
+  const std::string& tier_path() const { return tier_file_.path; }
+  // Optional final stage over an external tier: its best max(k, finals) candidates are rescored with their exact rows
+  // (one per indexed vector, in id order), e.g. an SQ8 store left on SSD. Null detaches it.
+  void attach_exact(std::shared_ptr<const TieredQExactRows> exact, size_t finals);
+  bool has_exact() const { return exact_ != nullptr; }
+  size_t finals() const { return finals_; }
+  // The two steps of a search over a tier the caller stores: the scan's candidates (rows x min(candidates, size())
+  // input ids, padded with UINT32_MAX), then their rescoring from one tier row per slot.
+  void candidates_batch(const float* queries, size_t rows, size_t candidates, size_t nprobe, float* scores,
+                        uint32_t* ids, TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
+  void rescore_batch(const float* queries, size_t rows, const uint32_t* candidates, size_t depth,
+                     const uint8_t* tier_rows, size_t k, float* scores, uint32_t* ids) const;
   // The nprobe lists a search of query would scan, nearest first (empty lists skipped), ranked as routing says.
   std::vector<uint32_t> probe_lists(const float* query, size_t nprobe, TieredQRouting routing = {}) const;
   // Stored document of every input row id (id order), to address document_rows().
@@ -677,11 +868,16 @@ class TieredQIVFIndex {
   void document_rows(const uint32_t* documents, size_t count, uint8_t* rows) const;
   // Self-contained bytes (model, lists and fast payload) for an engine's own storage container.
   std::vector<uint8_t> serialize() const;
-  static TieredQIVFIndex deserialize(const std::vector<uint8_t>& bytes);
+  // tier_path as for load(), which also looks next to its file.
+  static TieredQIVFIndex deserialize(const std::vector<uint8_t>& bytes, const std::string& tier_path = {});
   void save(const std::string& path) const;
-  static TieredQIVFIndex load(const std::string& path);
+  // An external tier attached from a file is attached again: from tier_path, or else from a file of its name next to
+  // path or where it was. Without such a file the index loads without its tier; one that does not match throws.
+  static TieredQIVFIndex load(const std::string& path, const std::string& tier_path = {});
+  // The bytes save() writes, checksum included. load_bytes() also reads serialize() bytes.
+  std::vector<uint8_t> save_bytes() const;
+  static TieredQIVFIndex load_bytes(const std::vector<uint8_t>& bytes, const std::string& tier_path = {});
  private:
-  friend class TieredQNestedIVFIndex;
   bool external_fine_ = false;
   uint32_t target_prefix_bits_ = 0;
   uint32_t max_prefix_width_ = 0;
@@ -698,16 +894,56 @@ class TieredQIVFIndex {
     uint32_t local_doc, global_stored_doc;
     uint16_t manifold;
   };
-  static TieredQIVFIndex make_external_fine(TieredQ, uint32_t, uint64_t, uint32_t, uint32_t = 0);
-  void build_with_tier(const RowLoader&, size_t, const std::string&, bool);
+  using Locations = std::vector<StoredLocation>;
+  // Documents a scan may return, one bit each by manifold; list_rows (allow lists only) counts them per list, so that
+  // lists without any are not probed.
+  using DocumentBits = tieredq_detail::DocumentBits;
+  using RowDocuments = tieredq_detail::RowDocuments;
+  struct RowFilter {
+    const DocumentBits* documents = nullptr;
+    const std::vector<uint32_t>* list_rows = nullptr;
+  };
+  // Mean squared distance of rows to their lists' centroids, or without a coarse quantizer to their codes.
+  double mean_distance(const float* rows, size_t count, const uint32_t* nearest) const;
+  void reset_live_rows();
+  std::shared_ptr<const RowDocuments> row_documents() const;
+  void extend_row_documents(const std::vector<uint32_t>& documents, const std::vector<uint8_t>& storages);
+  DocumentBits document_bits(bool set) const;
+  // A list's storage: its manifold's documents, or the only ones.
+  size_t storage_of(size_t list) const { return list_manifold_.empty() ? 0 : list_manifold_[list]; }
+  TieredQIndex& storage_documents(size_t storage) { return manifold_docs_.empty() ? documents_ : manifold_docs_[storage]; }
+  // Rows per list, added ones included.
+  const std::vector<uint32_t>& searchable_rows() const { return added_.empty() ? list_rows_ : searchable_rows_; }
+  std::vector<uint32_t> nearest_lists(const float* rows, size_t count) const;
+  void restore_centroids(size_t storage);
+  void add_chunk(const float* rows, size_t count, const uint32_t* nearest, const uint64_t* ids);
+  using TierSink = std::function<void(const uint8_t*, size_t)>;
+  void copy_tier(const std::vector<std::vector<uint32_t>>& documents, const std::vector<std::vector<uint32_t>>& rows,
+                 const TierSink& sink) const;
+  static size_t aligned_documents(size_t documents);
+  // Takes the added rows of a payload once its list section is read.
+  void adopt_added_rows(tieredq_detail::AddedRows added);
+  void set_live_documents();
+  void require_external() const;
+  void detach_tiers();
+  void search_tier(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint32_t* ids,
+                   TieredQPruning pruning, TieredQRouting routing, size_t candidates, const RowFilter* filter) const;
+  // The attached tier's rows of the candidates, in a per-thread buffer valid until the next call.
+  const uint8_t* read_tier(const ExternalCandidate* pool, const uint32_t* candidates, size_t found) const;
+  std::shared_ptr<const Locations> ensure_locations() const;
+  void rank(const float* query, const ExternalQueryWeights* weights, const ExternalCandidate* pool, size_t found,
+            const uint32_t* input_ids, const uint8_t* data, size_t width, float* scores, uint32_t* ids) const;
+  size_t rescore_exact(const float* query, const uint32_t* candidates, const uint32_t* order, size_t staged,
+                       size_t kept, float* scores, uint32_t* ids) const;
   void scan_external_candidates(const float*, size_t, size_t, size_t, TieredQPruning, TieredQRouting,
-      std::vector<std::vector<ExternalCandidate>>&, std::vector<ExternalQueryWeights>* weights = nullptr) const;
+      std::vector<std::vector<ExternalCandidate>>&, std::vector<ExternalQueryWeights>* weights = nullptr,
+      const RowFilter* filter = nullptr) const;
   std::vector<uint32_t> manifold_doc_offsets() const;
   size_t external_tier_row_bytes(bool full_rows) const;
-  uint32_t external_prefix_bits() const;
-  uint32_t max_model_tier_bits() const;
   void external_rescore_query(const float*, const ExternalQueryWeights* weights, const ExternalCandidate*, size_t,
       const uint8_t*, size_t, bool, float*) const;
+  template<class Document> void mixed_rows(std::vector<uint32_t>& lists, std::vector<uint32_t>& positions,
+                                           Document document, uint32_t* rows) const;
   void candidate_input_ids(const ExternalCandidate*, size_t, uint32_t*) const;
   void write_external_tier(const std::string&, const RowLoader&, bool) const;
   std::vector<StoredLocation> id_locations() const;
@@ -717,18 +953,23 @@ class TieredQIVFIndex {
   void build_multi_manifold(const RowLoader& rows, size_t count, TieredQRowFileWriter* writer = nullptr,
                     bool full_rows = false, size_t tier_stride = 0);
   void search_rows_multi_manifold(const float* queries, size_t rows, size_t k, size_t nprobe,
-                                  float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing,
+                                  float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing, size_t shortlist,
                    std::vector<std::vector<ExternalCandidate>>* pass = nullptr,
-                   std::vector<ExternalQueryWeights>* pass_weights = nullptr) const;
-  std::vector<uint32_t> probe_lists_multi_manifold(const float* query, size_t nprobe, TieredQRouting routing) const;
+                   std::vector<ExternalQueryWeights>* pass_weights = nullptr,
+                   const RowFilter* filter = nullptr) const;
+  std::vector<uint32_t> probe_lists_multi_manifold(const float* query, size_t nprobe, TieredQRouting routing,
+                                                   const RowFilter* filter) const;
+  tieredq_detail::ProbeTarget probe_target(size_t probes, const RowFilter* filter) const;
   void write_multi_manifold(tieredq_detail::Writer& writer) const;
-  template<class Reader> static TieredQIVFIndex read_multi_manifold(TieredQ model, Reader& reader);
+  template<class Reader> static TieredQIVFIndex read_multi_manifold(TieredQ model, Reader& reader,
+                                                                     tieredq_detail::AddedRows added);
   std::vector<TieredQHit> search_hits(const float* query, const TieredQQuery* weights, size_t k, size_t nprobe,
-                                      TieredQPruning pruning, TieredQRouting routing) const;
+                                      TieredQPruning pruning, TieredQRouting routing, size_t candidates) const;
   void search_rows(const float* queries, const TieredQQuery* weights, size_t rows, size_t k, size_t nprobe,
-                   float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing,
+                   float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing, size_t shortlist,
                    std::vector<std::vector<ExternalCandidate>>* pass = nullptr,
-                   std::vector<ExternalQueryWeights>* pass_weights = nullptr) const;
+                   std::vector<ExternalQueryWeights>* pass_weights = nullptr,
+                   const RowFilter* filter = nullptr) const;
   void refresh_router();
   const float* model_rows(const float* rows, size_t first, size_t count, std::vector<float>& buffer) const;
   std::vector<uint32_t> coarse_lists(const RowLoader& rows, size_t count);
@@ -736,7 +977,10 @@ class TieredQIVFIndex {
   void encode_lists(const RowLoader& rows, size_t count, TieredQRowFileWriter* writer = nullptr,
                     bool full_rows = false, size_t tier_stride = 0);
   void write_lists(tieredq_detail::Writer& writer) const;
-  template<class Reader> static TieredQIVFIndex read_lists(TieredQ model, Reader& reader);
+  void write_payload(tieredq_detail::Writer& writer) const;
+  template<class Reader> static TieredQIVFIndex read_lists(TieredQ model, Reader& reader, uint32_t version,
+                                                            tieredq_detail::AddedRows added);
+  template<class Reader> static TieredQIVFIndex read_payload(TieredQ model, Reader& reader);
   // Version 2 payloads store every padded document's id raw; build() wrote them ascending per list.
   template<class Reader> void read_router(Reader& reader);
   struct Place { uint32_t list, position; };
@@ -767,6 +1011,30 @@ class TieredQIVFIndex {
   std::vector<uint8_t> list_manifold_;
   std::vector<uint8_t> list_local_cid_;
   std::vector<TieredQIndex> manifold_docs_;
+  // External tier (external_fine_) and the optional exact rows.
+  TieredQTierRows tier_rows_ = TieredQTierRows::suffix;
+  TieredQTierOrder tier_order_ = TieredQTierOrder::stored;
+  std::shared_ptr<const TieredQRowSource> tier_;
+  struct TierFile {
+    std::string path;  // absolute
+    uint32_t reads = 0, queue_depth = 1;  // TieredQFileReads
+  };
+  TierFile tier_file_;
+  // Attaches a file this index just wrote, read as given.
+  void attach_written_tier(const std::string& path, const TierFile& read_as);
+  size_t container_rows() const;
+  static TieredQIVFIndex read_container(tieredq_detail::OpenFile file);
+  void attach_saved_tier(const std::string& index_path, const std::string& tier_path);
+  std::shared_ptr<const TieredQExactRows> exact_;
+  size_t finals_ = 0;
+  tieredq_detail::LiveRows live_;
+  tieredq_detail::AddedRows added_;
+  std::vector<uint32_t> searchable_rows_;  // once rows were added
+  std::vector<uint8_t> added_tier_;        // external tier rows of added rows, in row order
+  DocumentBits live_documents_;            // a bit per stored document; empty while none is deleted
+  uint64_t revision_ = 0;
+  mutable tieredq_detail::AtomicSharedPtr<RowDocuments> row_documents_;  // built by remove() and make_filter()
+  mutable tieredq_detail::AtomicSharedPtr<Locations> lazy_locations_;  // rescore_batch and multi-manifold encode_tier
 };
 // Sets the maximum worker thread count used by TieredQ's C++20 thread pool (0 restores the default from
 // TIEREDQ_NUM_THREADS, OMP_NUM_THREADS, or std::thread::hardware_concurrency()).

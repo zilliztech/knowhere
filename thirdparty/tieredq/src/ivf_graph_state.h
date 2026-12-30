@@ -10,6 +10,7 @@
 // A code is 4 * msb + lsb.
 #pragma once
 #include "tieredq/ivf_graph.h"
+#include "tieredq/detail/tieredq_live_rows.h"
 #include "tieredq_centroid_dots.h"
 #include <array>
 #include <cstddef>
@@ -141,20 +142,57 @@ struct IVFGraphIndex::State {
   std::vector<uint32_t> graph_offsets, graph;
   uint32_t graph_k = 0;
   IVFGraphBuildStats stats;
+  // Changes since the build (ivf_graph_live.cpp). Added rows are records rows .. total() of ids and of every array in
+  // for_each_record_array(), so that compact() only has to move them into their cells.
+  size_t added = 0, clipped = 0;
+  std::vector<uint32_t> added_cell;  // position of every added row's cell
+  tieredq_detail::LiveRows live;
+  std::vector<uint64_t> live_records;  // a bit per record; empty while no row is deleted
+  size_t deleted_built = 0;            // deleted rows among the built ones
+  uint64_t revision = 0;
+  mutable tieredq_detail::AtomicSharedPtr<std::vector<uint32_t>> records;  // of the built rows, made on first use
   std::shared_ptr<ivf_graph::EnginePool> engines;  // reusable query scratch, set once the index is complete
 
+  size_t total() const { return rows + added; }
   size_t fines() const { return lists * fine_per_coarse; }
   size_t dimensions() const { return config.dimensions; }
-  bool has_nav() const { return !nav_q4.empty(); }
+  bool has_nav() const { return !nav_lo.empty(); }
   size_t nav_bytes() const { return pca_dims / 2; }
   size_t nav_blocks() const { return pca_dims / ivf_graph::block_dims; }
 };
 
 namespace ivf_graph {
+// Calls visit(array member, values per record) for the arrays that hold a fixed number of values per record.
+template <class Visit> void for_each_record_array(const IVFGraphIndex::State& s, const Visit& visit) {
+  using State = IVFGraphIndex::State;
+  const bool full = s.config.graph_k == 0, nav = s.has_nav();
+  const auto final_width = [&](IVFGraphFinal stage, size_t width) { return s.config.final_stage == stage ? width : 0; };
+  visit(&State::sketch_hi, plane_bytes);
+  visit(&State::sketch_hi_terms, size_t{2});
+  visit(&State::sketch_suffix, full ? suffix_bytes(s.pca_dims) : 0);
+  visit(&State::sketch_full_terms, size_t{full ? 2u : 0u});
+  visit(&State::nav_q4, nav ? s.nav_bytes() : 0);
+  visit(&State::nav_terms, size_t{nav ? 2u : 0u});
+  visit(&State::sq8, final_width(IVFGraphFinal::sq8, s.dimensions()));
+  visit(&State::sq8_norm2, final_width(IVFGraphFinal::sq8, 1));
+  visit(&State::fp16, final_width(IVFGraphFinal::fp16, s.dimensions()));
+  visit(&State::tq_codes, final_width(IVFGraphFinal::tieredq, s.tq_plan.row_bytes));
+}
+
+// Codes of terms on a grid that exists; values outside it are clamped.
+void encode_affine_u16_terms(const std::vector<float>& src, const TermAffine& affine, std::vector<uint16_t>& dst);
 // Packs interleaved [t0, t1] FP32 pairs into per-column 16-bit unsigned affine codes (65,536 levels over [min, max]).
 void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>& dst, TermAffine& affine);
 // Builds derived TieredQ serving state (releases encoder cache, warms GEMM basis, flattens L1 codebooks).
 void prepare_tq_serving(IVFGraphIndex::State& s);
+// Fills live_records and deleted_built from live (ivf_graph_live.cpp).
+void mark_deleted_records(IVFGraphIndex::State& s);
+// Encodes rows with the trained final store into out's empty final arrays and clipped (ivf_graph_encode.cpp).
+void encode_final_rows(const IVFGraphIndex::State& s, const float* rows, size_t count, IVFGraphIndex::State& out);
+// The vectors that records' final codes describe (count x dimensions; ivf_graph_compact.cpp).
+void decode_records(const IVFGraphIndex::State& s, const uint32_t* records, size_t count, float* out);
+// s without its deleted rows and with its added ones in their cells (ivf_graph_compact.cpp).
+std::unique_ptr<IVFGraphIndex::State> merged_state(const IVFGraphIndex::State& s);
 // Trains and encodes an index over rows (ivf_graph_build.cpp).
 std::unique_ptr<IVFGraphIndex::State> build_state(const IVFGraphConfig& config, const float* rows, size_t count);
 }  // namespace ivf_graph

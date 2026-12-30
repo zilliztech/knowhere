@@ -5,7 +5,7 @@
 // constants, epoch layout and revival rule; assignment is exact FP32 BLAS, as for Lloyd.
 //
 // Why here (#45): per pass it costs what a Lloyd iteration costs (one nearest-centroid GEMM over the rows), but it
-// reaches a lower objective in fewer passes. For TieredQIVFFlatIndex on MS MARCO 1M x 1024 (1,024 lists), 2.5 epochs on
+// reaches a lower objective in fewer passes. For a flat FP32 IVF on MS MARCO 1M x 1024 (1,024 lists), 2.5 epochs on
 // 256 rows per list gave the knn_graph recall of 10 Lloyd iterations on those rows (+0.006-0.015 over the 64-row
 // default at equal join time), at the 64-row default's training budget. Being mini-batch, it streams its batches from
 // the row source (EmeansTrainer), so its RAM does not grow with the training rows: at 8.84M x 1024 and 64K lists a

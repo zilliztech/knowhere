@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fcntl.h>
 #ifdef TQ_URING
 #include <liburing.h>
@@ -23,7 +24,7 @@ namespace {
 constexpr uint32_t row_file_magic=0x57525154;  // "TQRW"
 // SQ8 rows decoded per worker block.
 constexpr size_t sq8_parallel_rows=1024;
-constexpr size_t row_file_header_bytes=2*sizeof(uint32_t)+2*sizeof(uint64_t);
+constexpr size_t row_file_header_bytes=2*sizeof(uint32_t)+3*sizeof(uint64_t);
 
 void check_row_id(uint32_t id,size_t rows) { if (id>=rows) bad("row id out of range"); }
 
@@ -198,7 +199,7 @@ static int open_rows(const std::string& path,TieredQFileReads reads) {
 }
 
 TieredQFileRows::TieredQFileRows(const std::string& path,TieredQFileReads reads,size_t queue_depth)
-    : reads_(reads),queue_depth_(queue_depth) {
+    : reads_(reads),queue_depth_(queue_depth),path_(path) {
   if (!queue_depth_ || queue_depth_>max_queue_depth) bad("queue depth must be 1 to "+std::to_string(max_queue_depth));
   if (reads_!=TieredQFileReads::cached && reads_!=TieredQFileReads::direct) bad("invalid file reads");
   // The header is read through the cache; direct reads then use their own descriptor.
@@ -209,7 +210,7 @@ TieredQFileRows::TieredQFileRows(const std::string& path,TieredQFileReads reads,
     tieredq_detail::Reader header{bytes};
     if (header.u32()!=row_file_magic) bad("not a TieredQ row file: "+path);
     if (header.u32()!=format) bad("unsupported row file format");
-    row_bytes_=size_t(header.u64()); rows_=size_t(header.u64());
+    row_bytes_=size_t(header.u64()); rows_=size_t(header.u64()); fingerprint_=header.u64();  // 0 in older files
     struct stat info{};
     if (::fstat(fd_,&info)) bad(system_error("cannot stat row file",path));
     if (!row_bytes_ || rows_>(size_t(std::numeric_limits<off_t>::max())-2*data_alignment)/row_bytes_ ||
@@ -265,12 +266,18 @@ void TieredQFileRows::read(const uint32_t* ids,size_t count,uint8_t* out) const 
     std::memcpy(out+i*row_bytes_,plan[i].into+(data_alignment+size_t(ids[i])*row_bytes_-plan[i].offset),row_bytes_);
 }
 
-TieredQRowFileWriter::TieredQRowFileWriter(const std::string& path,size_t row_bytes) : row_bytes_(row_bytes) {
+TieredQRowFileWriter::TieredQRowFileWriter(const std::string& path,size_t row_bytes)
+    : path_(path),partial_(path+".partial"),row_bytes_(row_bytes) {
   if (!row_bytes_) bad("row file needs a positive row size");
-  fd_=::open(path.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+  fd_=::open(partial_.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
   if (fd_<0) bad(system_error("cannot create row file",path));
 }
-TieredQRowFileWriter::~TieredQRowFileWriter() { if (fd_>=0) ::close(fd_); }
+TieredQRowFileWriter::~TieredQRowFileWriter() {
+  if (fd_>=0) ::close(fd_);
+  if (partial_.empty()) return;
+  std::error_code ignored;
+  std::filesystem::remove(partial_,ignored);
+}
 void TieredQRowFileWriter::append(const uint8_t* rows,size_t count) {
   write_at(rows_.load(),rows,count);
 }
@@ -287,15 +294,18 @@ void TieredQRowFileWriter::write_at(size_t row_offset,const uint8_t* rows,size_t
   while (current<end && !rows_.compare_exchange_weak(current,end)) {}
 }
 // The header goes last, so an unfinished file is never mistaken for a complete one.
-void TieredQRowFileWriter::finish() {
+void TieredQRowFileWriter::finish(uint64_t fingerprint) {
   if (fd_<0) bad("row file is finished");
   tieredq_detail::Writer header;
   header.u32(row_file_magic); header.u32(TieredQFileRows::format); header.u64(row_bytes_); header.u64(rows_.load());
+  header.u64(fingerprint);
   header.data.resize(TieredQFileRows::data_alignment,0);
   write_exact(fd_,header.data.data(),header.data.size(),0);
   const int closed=::close(fd_);
   fd_=-1;
   if (closed) bad(std::string("row file close failed: ")+std::strerror(errno));
+  tieredq_detail::replace_file(partial_,path_);
+  partial_.clear();
 }
 
 TieredQSQ8Rows::TieredQSQ8Rows(std::shared_ptr<const TieredQRowSource> codes,std::vector<float> scales,

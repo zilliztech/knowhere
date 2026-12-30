@@ -39,9 +39,9 @@ Located in `thirdparty/`, these are forked/customized versions of core algorithm
 ## TieredQ
 
 - **Source**: TieredQ vector codec (MIT), a pinned copy of its `include/` and `src/` without the index types Knowhere
-  does not use, plus the small `knowhere.patch` (commit and update steps in `VERSION`)
+  does not use, unmodified (commit and update steps in `VERSION`)
 - **Location**: `thirdparty/tieredq/`, built by `cmake/libs/libtieredq.cmake`
-- **Provides**: The TieredQ codec and fast-scan kernels; `src/index/ivf/tieredq/list_blocks.cc` is compiled into it
+- **Provides**: The TieredQ codec and `TieredQListBlocks`, its fast-scan kernels over list memory Knowhere owns
 - **Used by**: IVF_TIEREDQ (`src/index/ivf/tieredq/`, a `faiss::IndexIVF` subclass, and `src/index/ivf/ivftq_wrapper.cc`)
 - **Key features**:
   - Fractional bit budgets per dimension

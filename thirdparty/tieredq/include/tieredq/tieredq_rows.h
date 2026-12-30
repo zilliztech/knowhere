@@ -18,6 +18,8 @@ class TieredQRowSource {
   virtual size_t rows() const = 0;
   // Copies rows ids[0..count) to out (count * row_bytes()).
   virtual void read(const uint32_t* ids, size_t count, uint8_t* out) const = 0;
+  // TieredQIVFIndex::tier_fingerprint() of the index the rows were written for; 0: unknown.
+  virtual uint64_t fingerprint() const { return 0; }
 };
 
 class TieredQMemoryRows final : public TieredQRowSource {
@@ -48,6 +50,9 @@ class TieredQFileRows final : public TieredQRowSource {
   size_t row_bytes() const override { return row_bytes_; }
   size_t rows() const override { return rows_; }
   void read(const uint32_t* ids, size_t count, uint8_t* out) const override;
+  uint64_t fingerprint() const override { return fingerprint_; }
+  const std::string& path() const { return path_; }
+  TieredQFileReads reads() const { return reads_; }
   size_t queue_depth() const { return queue_depth_; }
   // Whether this build issues concurrent reads (io_uring); otherwise any queue depth reads one row at a time.
   static bool concurrent_reads_available();
@@ -58,10 +63,13 @@ class TieredQFileRows final : public TieredQRowSource {
   int fd_ = -1;
   TieredQFileReads reads_;
   size_t queue_depth_;
+  std::string path_;
   size_t row_bytes_ = 0, rows_ = 0, file_bytes_ = 0;
+  uint64_t fingerprint_ = 0;
 };
 
-// Writes a TieredQFileRows file in id order, appended in chunks; finish() completes it.
+// Writes a TieredQFileRows file in id order, appended in chunks. It is written as path.partial; finish() syncs it to disk
+// and moves it to path, so an existing file there stays usable until then.
 class TieredQRowFileWriter {
  public:
   TieredQRowFileWriter(const std::string& path, size_t row_bytes);
@@ -72,8 +80,10 @@ class TieredQRowFileWriter {
   // Workers may write disjoint ranges concurrently. Join them before append() or finish().
   // The highest written end determines the row count.
   void write_at(size_t row_offset, const uint8_t* rows, size_t count);
-  void finish();
+  // fingerprint: of the index the rows belong to (0: none), which attach_tier() checks.
+  void finish(uint64_t fingerprint = 0);
  private:
+  std::string path_, partial_;
   int fd_ = -1;
   size_t row_bytes_;
   std::atomic<size_t> rows_{0};

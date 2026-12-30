@@ -102,8 +102,11 @@ inline void scan_lookup_chunks_avx512(const FastScanCache& c, const FastScanLook
     size_t first_chunk, size_t first, size_t count, float* out, int fixed_cid = -1) {
   const auto& lookup=*c.lookup;
   __m512 dots[Chunks][4];
-  lookup_chunks_avx512<Chunks>(lookup,q,lookup.codes.data()+block*lookup.pairs()*lookup_block_docs,first_chunk,dots,
-                               lookup.stride(block));
+  const uint8_t* base=lookup.codes.data()+block*lookup.pairs()*lookup_block_docs;
+  // Whole blocks keep their compile-time stride in the inlined loop; only a short tail block passes its own.
+  const size_t stride=lookup.stride(block);
+  if (stride==lookup_block_docs) lookup_chunks_avx512<Chunks>(lookup,q,base,first_chunk,dots);
+  else lookup_chunks_avx512<Chunks>(lookup,q,base,first_chunk,dots,stride);
   for(size_t chunk=0;chunk<Chunks;++chunk)for(size_t t=0;t<4;++t){
     const size_t doc=block*lookup_block_docs+(first_chunk+chunk)*lookup_chunk_docs+t*lookup_vector_docs;
     if(doc>=first && doc<first+count)lookup_epilogue(c,q,doc,dots[chunk][t],out,first,first+count,fixed_cid);

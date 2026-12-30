@@ -19,14 +19,15 @@
 #pragma once
 
 #include <tieredq/tieredq.h>
+#include <tieredq/tieredq_list_blocks.h>
 
 #include <cstdint>
 #include <memory>
 #include <vector>
 
-#include "index/ivf/tieredq/list_blocks.h"
-
 namespace knowhere::ivf_tieredq {
+
+using ListBlocks = tq::TieredQListBlocks;
 
 class ManifoldBlocks {
  public:

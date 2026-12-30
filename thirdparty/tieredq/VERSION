@@ -1,6 +1,5 @@
-# Pinned copy of TieredQ's include/ and src/ (MIT, see LICENSE).
+# Pinned copy of TieredQ's include/ and src/ (MIT, see LICENSE), unmodified.
 # Upstream: https://github.com/SeanPedersen/TieredQ
-# Left out: the IVFGraph, nested and IVF-flat indexes, which Knowhere does not use.
-# Changed: knowhere.patch lets ListBlocks (src/index/ivf/tieredq/list_blocks.h) scan lists in Knowhere's memory.
-# To update: copy the same files from the new commit, then run `patch -p1 < knowhere.patch` here.
-commit 00b246094cbd818a1c19dd1fb458a739e089f648
+# Left out: the IVFGraph index (src/ivf_graph* but its shared state header), which Knowhere does not use.
+# To update: copy the same files from the new commit.
+commit b7a7bb478a6ae072b4d067c3f7053be7f538c43d

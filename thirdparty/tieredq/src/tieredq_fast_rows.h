@@ -134,32 +134,49 @@ class FastRowReader {
   // Writes count rows (stride bytes each) of the documents docs[0..count) stored in cache.
   // Optional cids[i] supplies the centroid id when cache.centroid is omitted (implicit-centroid IVF).
   void read(const FastScanCache& cache,const uint32_t* docs,size_t count,uint8_t* rows,const uint8_t* cids=nullptr) const {
+    const auto& lookup=*cache.lookup;
+    const size_t pairs=lookup.pairs();
+    read_codes(pairs,count,[&](size_t i) {
+      const size_t block=docs[i]/lookup_block_docs;
+      return StoredCode{lookup.codes.data()+block*pairs*lookup_block_docs+docs[i]%lookup_block_docs,lookup.stride(block)};
+    },rows);
+    for (size_t i=0;i<count;++i)
+      fast_rows::write_metadata(cache,docs[i],code_bytes_,rows+i*stride_,cids ? int(cids[i]) : -1);
+  }
+  // A document's pair bytes: pair p at first[p * stride].
+  struct StoredCode { const uint8_t* first; size_t stride; };
+  // Writes the codes of count rows (stride bytes each, the rest zeroed), row i stored at locate(i).
+  template<class Locate> void read_codes(size_t pairs,size_t count,Locate locate,uint8_t* rows) const {
     using namespace fast_rows;
     std::fill_n(rows,count*stride_,uint8_t(0));
     // Documents' pair bytes lie a block stride (lookup_block_docs) apart, one cache line each. Gathering pair by
     // pair across all documents keeps many independent misses in flight (#26: one document at a time cost ~45 us
     // per 1536-dimension row); each row then decodes from its compact copy.
-    const auto& lookup=*cache.lookup;
-    const size_t pairs=lookup.pairs();
     thread_local std::vector<uint32_t> packed; thread_local std::vector<uint8_t> gathered;
     thread_local std::vector<const uint8_t*> first; thread_local std::vector<size_t> strides;
     const bool lanes=program_.contiguous && count>=min_lane_documents && lane_decoding_supported();
     const size_t slots=lanes ? (count+decode_lanes-1)/decode_lanes*decode_lanes : count;
     packed.resize(ranks_); gathered.resize(slots*pairs); first.resize(count); strides.resize(count);
+    bool whole_blocks=true;
     for (size_t i=0;i<count;++i) {
-      const size_t block=docs[i]/lookup_block_docs;
-      first[i]=lookup.codes.data()+block*pairs*lookup_block_docs+docs[i]%lookup_block_docs;
-      strides[i]=lookup.stride(block);
+      const StoredCode code=locate(i);
+      first[i]=code.first; strides[i]=code.stride;
+      whole_blocks&=code.stride==lookup_block_docs;
     }
     // Pair-major copy: contiguous stores here, and each document decodes at stride `slots`.
     constexpr size_t prefetch_pairs=16;
-    for (size_t p=0;p<pairs;++p) {
-      uint8_t* out=gathered.data()+p*slots;
-      for (size_t i=0;i<count;++i) {
-        if (p+prefetch_pairs<pairs) __builtin_prefetch(first[i]+(p+prefetch_pairs)*strides[i]);
-        out[i]=first[i][p*strides[i]];
+    const auto gather=[&](auto stride_of) {
+      for (size_t p=0;p<pairs;++p) {
+        uint8_t* out=gathered.data()+p*slots;
+        for (size_t i=0;i<count;++i) {
+          if (p+prefetch_pairs<pairs) __builtin_prefetch(first[i]+(p+prefetch_pairs)*stride_of(i));
+          out[i]=first[i][p*stride_of(i)];
+        }
       }
-    }
+    };
+    // Whole blocks keep a compile-time stride; only short tail blocks look theirs up.
+    if (whole_blocks) gather([](size_t) { return lookup_block_docs; });
+    else gather([&](size_t i) { return strides[i]; });
     if (lanes) {
       thread_local std::vector<uint8_t> columns;
       for (size_t i=0;i<count;i+=decode_lanes)
@@ -167,7 +184,6 @@ class FastRowReader {
     } else {
       for (size_t i=0;i<count;++i) read_lookup_codes(program_,gathered.data()+i,slots,packed,rows+i*stride_);
     }
-    for (size_t i=0;i<count;++i) write_metadata(cache,docs[i],code_bytes_,rows+i*stride_,cids ? int(cids[i]) : -1);
   }
 
  private:

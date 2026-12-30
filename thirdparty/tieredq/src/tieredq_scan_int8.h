@@ -85,8 +85,9 @@ inline uint8_t quantize_u8_affine(float value, float lo, float inv_step) {
 
 // Updates per-centroid [lo, step] calibration for incoming rows [base_doc, base_doc + count), re-quantizing
 // any previously stored rows whose centroid bounds expanded, and quantizes the new batch into factor_q/correction_q.
+// Rows go to documents base_doc.. or, given places, to those among the base_doc existing ones.
 inline void calibrate_compact_metadata(FastScanCache& cache, size_t base_doc, size_t count,
-    size_t stride, size_t code_bytes, size_t num_centroids, const uint8_t* rows) {
+    size_t stride, size_t code_bytes, size_t num_centroids, const uint8_t* rows, const uint32_t* places = nullptr) {
   if (cache.f_lo.size() != num_centroids) {
     cache.f_lo.assign(num_centroids, 0.0f);
     cache.f_step.assign(num_centroids, 0.0f);
@@ -167,7 +168,7 @@ inline void calibrate_compact_metadata(FastScanCache& cache, size_t base_doc, si
   }
   tieredq_detail::parallel_for(count, [&](size_t i) {
     const uint8_t* row = rows + i * stride;
-    const size_t doc = base_doc + i;
+    const size_t doc = places ? places[i] : base_doc + i;
     const uint8_t c = row[code_bytes];
     cache.centroid[doc] = c;
     const float sf = std::sqrt(std::max(0.0f, layout.factor(row)));

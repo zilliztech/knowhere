@@ -32,6 +32,9 @@ struct FastScanLookupCache {
   AdditiveSplits splits; // per code width, present when that codebook is additive
   std::vector<uint32_t> section_ends; // exclusive last group of each section of groups sharing a table scale
   std::vector<float> code_probability; // per group and nibble code, for unit-Gaussian coordinates (pruning bounds)
+  FastScanLookupCache without_codes() const {
+    return {projection,groups,{},levels,tier_levels,splits,section_ends,code_probability};
+  }
   // A view of one caller block (ListBlocks) may end on a shorter block: tail_block's pair rows are tail_docs
   // apart (a multiple of lookup_vector_docs, with read slack after it); every other block keeps lookup_block_docs.
   size_t tail_block = SIZE_MAX, tail_docs = lookup_block_docs;
@@ -142,26 +145,46 @@ struct FastGroupPacker {
 };
 // Packs rows[0..count) into lookup.codes starting at first_doc, parallelized across disjoint lookup_block_docs blocks
 // with sequential pair-major writes inside each block.
+inline void pack_lookup_row(FastScanLookupCache& lookup, const uint8_t* row, size_t doc) {
+  for (size_t g = 0; g < lookup.groups.size(); ++g) {
+    const uint8_t code = uint8_t(lookup_group_code(lookup, lookup.groups[g], row));
+    const size_t pos = fast_lookup_position(lookup, doc, g);
+    const size_t shift = (g % lookup_pair_groups) * lookup_code_bits;
+    lookup.codes[pos] = uint8_t((lookup.codes[pos] & ~((lookup_table_entries - 1) << shift)) | (code << shift));
+  }
+}
+inline std::vector<FastGroupPacker> lookup_packers(const FastScanLookupCache& lookup) {
+  std::vector<FastGroupPacker> packers;
+  packers.reserve(lookup.groups.size());
+  for (const auto& group : lookup.groups) packers.emplace_back(lookup, group);
+  return packers;
+}
+// Writes the pair bytes of n rows to the first n lanes of a block whose pair rows are block_stride apart.
+inline void pack_lookup_block(const std::vector<FastGroupPacker>& packers, const uint8_t* rows, size_t stride, size_t n,
+                              uint8_t* block, size_t block_stride) {
+  for (size_t g = 0; g < packers.size(); g += lookup_pair_groups, block += block_stride) {
+    const auto& p0 = packers[g];
+    if (g + 1 < packers.size()) {
+      const auto& p1 = packers[g + 1];
+      for (size_t lane = 0; lane < n; ++lane) {
+        const uint8_t* row = rows + lane * stride;
+        block[lane] = uint8_t(p0.pack(row) | (p1.pack(row) << lookup_code_bits));
+      }
+    } else {
+      for (size_t lane = 0; lane < n; ++lane) block[lane] = p0.pack(rows + lane * stride);
+    }
+  }
+}
 inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, size_t stride,
                              size_t first_doc, size_t count) {
   if (!count) return;
-  const size_t ngroups = lookup.groups.size(), pairs = lookup.pairs();
+  const size_t pairs = lookup.pairs();
   const size_t rem_in_block = first_doc % lookup_block_docs;
   const size_t lead = rem_in_block ? std::min(count, lookup_block_docs - rem_in_block) : 0;
-  for (size_t i = 0; i < lead; ++i) {
-    const uint8_t* row = rows + i * stride;
-    const size_t doc = first_doc + i;
-    for (size_t g = 0; g < ngroups; ++g) {
-      const uint8_t code = uint8_t(lookup_group_code(lookup, lookup.groups[g], row));
-      const size_t pos = fast_lookup_position(lookup, doc, g);
-      const size_t shift = (g % lookup_pair_groups) * lookup_code_bits;
-      lookup.codes[pos] = uint8_t((lookup.codes[pos] & ~((lookup_table_entries - 1) << shift)) | (code << shift));
-    }
-  }
+  for (size_t i = 0; i < lead; ++i) pack_lookup_row(lookup, rows + i * stride, first_doc + i);
   const size_t rest = count - lead;
   if (!rest) return;
-  std::vector<FastGroupPacker> packers(ngroups);
-  for (size_t g = 0; g < ngroups; ++g) packers[g] = FastGroupPacker(lookup, lookup.groups[g]);
+  const auto packers = lookup_packers(lookup);
   const size_t start_doc = first_doc + lead;
   const size_t num_blocks = (rest + lookup_block_docs - 1) / lookup_block_docs;
   tieredq_detail::parallel_for(num_blocks, [&](size_t b) {
@@ -170,20 +193,7 @@ inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, s
     const size_t block_idx = (start_doc / lookup_block_docs) + b;
     const size_t block_stride = lookup.stride(block_idx);
     uint8_t* block_dst = lookup.codes.data() + block_idx * pairs * lookup_block_docs;
-    for (size_t p = 0; p < pairs; ++p) {
-      uint8_t* dst = block_dst + p * block_stride;
-      const auto& p0 = packers[p * lookup_pair_groups];
-      const bool has_hi = (p * lookup_pair_groups + 1) < ngroups;
-      if (has_hi) {
-        const auto& p1 = packers[p * lookup_pair_groups + 1];
-        for (size_t lane = 0; lane < n; ++lane) {
-          const uint8_t* row = rows + (i0 + lane) * stride;
-          dst[lane] = uint8_t(p0.pack(row) | (p1.pack(row) << lookup_code_bits));
-        }
-      } else {
-        for (size_t lane = 0; lane < n; ++lane) dst[lane] = p0.pack(rows + (i0 + lane) * stride);
-      }
-    }
+    pack_lookup_block(packers, rows + i0 * stride, stride, n, block_dst, block_stride);
   }, num_blocks > 1 ? 0 : 1);
 }
 struct FastScanLookupQuery {
@@ -244,7 +254,15 @@ inline std::shared_ptr<FastScanCache> build_fast_lookup_cache(
   lookup->projection=std::move(projection); lookup->levels=levels;
   const bool has_tier_levels=!tier_levels.empty();
   lookup->tier_levels=std::move(tier_levels);
-  lookup->splits=has_tier_levels ? AdditiveSplits{} : additive_splits(levels);
+  if (has_tier_levels) {
+    // Per-tier codebooks: 3-bit codes split only when one codebook serves all of them.
+    const auto three=std::find_if(tiers.begin(),tiers.end(),[](const auto& tier) { return tier.bits==split_code_bits; });
+    if (three!=tiers.end()) lookup->levels[split_code_bits]=lookup->tier_levels[size_t(three-tiers.begin())];
+    bool shared=three!=tiers.end();
+    for (size_t t=0;t<tiers.size();++t)
+      shared&=tiers[t].bits!=split_code_bits || lookup->tier_levels[t]==lookup->levels[split_code_bits];
+    if (shared) lookup->splits=additive_splits(lookup->levels);
+  } else lookup->splits=additive_splits(levels);
   lookup->groups=fast_lookup_groups(tiers,lookup->splits,has_tier_levels);
   uniform_lookup_sections(*lookup,lookup_scale_groups);
   lookup_code_probabilities(*lookup);

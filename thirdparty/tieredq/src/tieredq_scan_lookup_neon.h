@@ -105,8 +105,10 @@ inline void scan_lookup_vectors_neon(const FastScanCache& cache,const FastScanLo
     size_t doc,size_t end,float* out,int fixed_cid=-1) {
   float32x4_t dots[Vectors][lookup_neon_quarters];
   for (auto& vector:dots) for (auto& dot:vector) dot=vdupq_n_f32(0);
-  lookup_sections_neon<Vectors>(*cache.lookup,q,base,0,cache.lookup->section_ends.size(),dots,
-                                cache.lookup->stride(doc/lookup_block_docs));
+  // Whole blocks keep their compile-time stride in the inlined loop; only a short tail block passes its own.
+  const size_t sections=cache.lookup->section_ends.size(),stride=cache.lookup->stride(doc/lookup_block_docs);
+  if (stride==lookup_block_docs) lookup_sections_neon<Vectors>(*cache.lookup,q,base,0,sections,dots);
+  else lookup_sections_neon<Vectors>(*cache.lookup,q,base,0,sections,dots,stride);
   for (size_t v=0;v<Vectors && doc+v*lookup_vector_docs<end;++v) {
     const size_t at=doc+v*lookup_vector_docs;
     lookup_epilogue_neon(cache,q,at,dots[v],out+v*lookup_vector_docs,std::min(lookup_vector_docs,end-at),fixed_cid);

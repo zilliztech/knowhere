@@ -67,11 +67,13 @@ inline bool better_hit(const TieredQHit& a,const TieredQHit& b) {
 class TopK {
  public:
   explicit TopK(size_t k) : k_(k) { hits_.reserve(k); }
-  void add(const float* scores,size_t n,size_t base) {
+  // allowed: a bit per id, tested only on scores that would enter (null: every id).
+  void add(const float* scores,size_t n,size_t base,const uint64_t* allowed=nullptr) {
     const size_t found=hits_.size()<k_ ? (std::iota(candidates_.begin(),candidates_.begin()+n,0u),n)
                                        : select_above(scores,n,hits_.front().score,candidates_.data());
     for (size_t c=0;c<found;++c) {
       TieredQHit hit{scores[candidates_[c]],uint32_t(base+candidates_[c])};
+      if (allowed && !test_bit(allowed,hit.id)) continue;
       if (hits_.size()<k_) { hits_.push_back(hit); std::push_heap(hits_.begin(),hits_.end(),better_hit); }
       else if (better_hit(hit,hits_.front())) {
         std::pop_heap(hits_.begin(),hits_.end(),better_hit); hits_.back()=hit; std::push_heap(hits_.begin(),hits_.end(),better_hit);

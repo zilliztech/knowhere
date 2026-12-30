@@ -24,6 +24,9 @@ struct DecodeRows {
   size_t count;
   float* rows;
   float* offsets;  // null: not requested
+  // Rows that hold a prefix of each code: their tiers and a codebook per tier (null: the model's whole codes).
+  const std::vector<TieredQTier>* prefix_tiers=nullptr;
+  const std::vector<std::vector<float>>* prefix_books=nullptr;
   size_t id(size_t i) const { return ids ? ids[i] : i; }
   const uint8_t* code(size_t i) const { return payload+id(i)*stride; }
   uint32_t centroid(size_t i) const { return uint32_t(code(i)[metadata_offset])-centroid_base; }

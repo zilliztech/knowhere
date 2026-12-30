@@ -20,6 +20,7 @@
 #include "tieredq_train_codebook_data.h"
 #include "tieredq_train_allocation.h"
 #include "tieredq_train_fine.h"
+#include "tieredq_list_prefix.h"
 #include "tieredq_metric.h"
 #include "training_rng.h"
 #include <algorithm>
@@ -400,6 +401,7 @@ TieredQ TieredQ::train(TieredQConfig config,const float* sample,size_t rows,uint
     model_config.dimensions=uint32_t(lifted.model_dimensions()); model_config.metric=TieredQMetric::inner_product;
     if (!config.allocation_power)
       model_config.allocation_power=config.metric==TieredQMetric::l2 ? 1.0 : 0.0;
+    if (config.metric==TieredQMetric::l2) model_config.prefix_bits=0;  // see tieredq_list_prefix.h
     // Cosine rows are normalized on access; the L2 lift is a matrix product, so its rows are lifted once.
     std::vector<float> model_rows;
     auto model_sample=tieredq_detail::TrainingRows{sample,d}.normalized(rows);
@@ -698,6 +700,14 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   // requested; the model stores what its codes use.
   c.config_.code_bits=offset;
   const int m=int(ranks.size());
+  if (config.prefix_bits && config.prefix_bits<offset) {
+    std::vector<TieredQTier> rank_tiers; std::vector<double> variance;
+    for (int r=0;r<m;++r) {
+      rank_tiers.push_back({uint32_t(r),1,bits[size_t(ranks[r])],0,0});
+      variance.push_back(allocation.variance[size_t(ranks[r])]);
+    }
+    tieredq_detail::fit_tiers_to_prefix(rank_tiers,variance,config,c.tiers_,c.levels_);
+  }
   std::vector<float> pca_basis(product(d,m));
   std::vector<std::vector<float>> rotations(c.tiers_.size());
   if (use_fp32_eigen) {

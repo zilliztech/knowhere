@@ -239,20 +239,24 @@ inline void scan_fast_lookup_avx2_range_cid(const FastScanCache& cache,const Fas
   for (size_t doc=first;doc<end;) {
     const size_t block=doc/lookup_block_docs;
     const size_t block_end=std::min(end,(block+1)*lookup_block_docs);
+    // Whole blocks keep their compile-time stride in the inlined loops; only a short tail block passes its own.
     const size_t block_stride=lookup.stride(block);
+    const bool whole=block_stride==lookup_block_docs;
     const uint8_t* codes=lookup_codes_avx2(lookup,doc);
     if (doc+2*fast_lookup_avx2_docs<=block_end) {
       __m256 dots0[fast_lookup_avx2_vectors],dots1[fast_lookup_avx2_vectors];
       for (auto& dot:dots0) dot=_mm256_setzero_ps();
       for (auto& dot:dots1) dot=_mm256_setzero_ps();
-      lookup_sections_avx2_64(lookup,q,codes,0,sections,dots0,dots1,block_stride);
+      if (whole) lookup_sections_avx2_64(lookup,q,codes,0,sections,dots0,dots1);
+      else lookup_sections_avx2_64(lookup,q,codes,0,sections,dots0,dots1,block_stride);
       lookup_chunk_epilogue_avx2(cache,q,doc,first,end,dots0,scores,fixed_cid,compact_ptr);
       lookup_chunk_epilogue_avx2(cache,q,doc+fast_lookup_avx2_docs,first,end,dots1,scores,fixed_cid,compact_ptr);
       doc+=2*fast_lookup_avx2_docs;
     } else {
       __m256 dots[fast_lookup_avx2_vectors];
       for (auto& dot:dots) dot=_mm256_setzero_ps();
-      lookup_sections_avx2(lookup,q,codes,0,sections,dots,block_stride);
+      if (whole) lookup_sections_avx2(lookup,q,codes,0,sections,dots);
+      else lookup_sections_avx2(lookup,q,codes,0,sections,dots,block_stride);
       lookup_chunk_epilogue_avx2(cache,q,doc,first,end,dots,scores,fixed_cid,compact_ptr);
       doc+=fast_lookup_avx2_docs;
     }
@@ -280,8 +284,9 @@ inline void scan_fast_lookup_avx2_range2_cid(const FastScanCache& cache,const Fa
     __m256 dots0[fast_lookup_avx2_vectors],dots1[fast_lookup_avx2_vectors];
     for (auto& dot:dots0) dot=_mm256_setzero_ps();
     for (auto& dot:dots1) dot=_mm256_setzero_ps();
-    lookup_sections_avx2_2q(lookup,q0,q1,lookup_codes_avx2(lookup,doc),0,sections,dots0,dots1,
-                            lookup.stride(doc/lookup_block_docs));
+    const size_t block_stride=lookup.stride(doc/lookup_block_docs);
+    if (block_stride==lookup_block_docs) lookup_sections_avx2_2q(lookup,q0,q1,lookup_codes_avx2(lookup,doc),0,sections,dots0,dots1);
+    else lookup_sections_avx2_2q(lookup,q0,q1,lookup_codes_avx2(lookup,doc),0,sections,dots0,dots1,block_stride);
     lookup_chunk_epilogue_avx2(cache,q0,doc,first,end,dots0,scores0,fixed_cid,cp0);
     lookup_chunk_epilogue_avx2(cache,q1,doc,first,end,dots1,scores1,fixed_cid,cp1);
   }

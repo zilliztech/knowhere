@@ -9,12 +9,12 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
-// IndexIVFTieredQ serialization (v4): a header, the coarse quantizer as faiss::write_index bytes, the TieredQ codec,
+// IndexIVFTieredQ serialization: a header, the coarse quantizer as faiss::write_index bytes, the TieredQ codec,
 // each list's manifold and (count, capacity) directory, followed by three aligned
 // contiguous bulk sections (ids, 64-byte-aligned blocks, and fine rows with fine_read_slack trailing bytes).
 // Reading through a faiss::MappedFileIOReader binds TieredQInvertedLists directly to zero-copy views into the
 // mapping; any other faiss::IOReader loads the sections into memory.
-//   magic u32 | version u32 (5) | d u64 | nlist u64 | metric u32 | code_bits u32 | ntotal u64
+//   magic u32 | version u32 (6) | d u64 | nlist u64 | metric u32 | code_bits u32 | ntotal u64
 //   quantizer (faiss::write_index) | codec: bytes u64, data
 //   list manifolds u8[nlist] | wide ids u32 | per-list (count u64, capacity u64)[nlist]
 //   [pad to 8] ids: (u32 or, when wide, i64)[sum(count)]
@@ -37,7 +37,7 @@ namespace knowhere::ivf_tieredq {
 
 namespace {
 constexpr uint32_t format_magic = 0x4B465154;  // "TQFK"
-constexpr uint32_t format_version = 5;
+constexpr uint32_t format_version = 6;
 constexpr size_t ids_alignment = alignof(idx_t);
 constexpr size_t block_alignment = ListBlocks::alignment;
 constexpr size_t fine_alignment = alignof(uint64_t);

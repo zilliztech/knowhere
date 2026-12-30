@@ -21,7 +21,7 @@ inline size_t fast_search_segments(size_t query_tiles,size_t documents,size_t wo
 
 template<size_t document_tile,class Prepared,class Scan,class Finish>
 void search_fast_document_tiles(const std::vector<Prepared>& queries,size_t documents,size_t k,
-    size_t query_tile,size_t available,Scan scan,Finish finish) {
+    size_t query_tile,size_t available,Scan scan,Finish finish,const uint64_t* allowed) {
   const size_t tiles=(queries.size()+query_tile-1)/query_tile;
   const size_t segments=fast_search_segments(tiles,documents,available,document_tile);
   const size_t document_tiles=(documents+document_tile-1)/document_tile;
@@ -47,7 +47,7 @@ void search_fast_document_tiles(const std::vector<Prepared>& queries,size_t docu
           scan(queries.data()+first,rows,begin,count,scratch.data(),stride,top.data());
         else scan(queries.data()+first,rows,begin,count,scratch.data(),stride);
         for (size_t row=0;row<rows;++row) for (size_t block=0;block<count;block+=selection_block)
-          top[row].add(scratch.data()+row*stride+block,std::min(selection_block,count-block),begin+block);
+          top[row].add(scratch.data()+row*stride+block,std::min(selection_block,count-block),begin+block,allowed);
       }
       for (size_t row=0;row<rows;++row) partial[(first+row)*segments+segment]=top[row].finish();
     } catch (...) {
@@ -70,11 +70,11 @@ void search_fast_document_tiles(const std::vector<Prepared>& queries,size_t docu
 
 template<class Prepared,class Scan,class Finish>
 void search_fast_tiles(const std::vector<Prepared>& queries,size_t documents,size_t k,
-    size_t query_tile,Scan scan,Finish finish) {
+    size_t query_tile,Scan scan,Finish finish,const uint64_t* allowed=nullptr) {
   if (queries.empty()) return;
   const size_t available=tieredq_detail::in_parallel() ? 1 : std::max<size_t>(1,tieredq_detail::max_threads());
   if (available>1)
-    search_fast_document_tiles<fast_search_parallel_document_tile>(queries,documents,k,query_tile,available,scan,finish);
-  else search_fast_document_tiles<fast_search_document_tile>(queries,documents,k,query_tile,available,scan,finish);
+    search_fast_document_tiles<fast_search_parallel_document_tile>(queries,documents,k,query_tile,available,scan,finish,allowed);
+  else search_fast_document_tiles<fast_search_document_tile>(queries,documents,k,query_tile,available,scan,finish,allowed);
 }
 } // namespace tq::tieredq_detail

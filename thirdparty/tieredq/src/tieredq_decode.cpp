@@ -42,7 +42,7 @@ void TieredQ::decode_block(const DecodeRows& in,size_t first,size_t count,Tiered
   const bool lifted=config_.metric==TieredQMetric::l2;
   const TieredQKernel kernel=kernel_available(TieredQKernel::neon) ? TieredQKernel::neon : TieredQKernel::automatic;
   const Layout layout{in.metadata_offset};
-  for (size_t i=0;i<count;++i) unpack_projected(in.code(first+i),layout.factor(in.code(first+i)),scratch.projected.data()+i*m);
+  for (size_t i=0;i<count;++i) unpack_projected(in,in.code(first+i),layout.factor(in.code(first+i)),scratch.projected.data()+i*m);
 
   // Scale of each row's centroid: the stored correction e adds c * e / |c|^2, the vector the scorer's weight stands for.
   double centroid_scale[tieredq_detail::decode_block_rows];
@@ -76,9 +76,12 @@ void TieredQ::decode_block(const DecodeRows& in,size_t first,size_t count,Tiered
       if (output+live>d) in.offsets[id]=values[d-output]*lift_scale_*lift_scale_;
     });
 }
-void TieredQ::unpack_projected(const uint8_t* code,double factor,float* projected) const {
-  for (const auto& t:tiers_) {
-    const float* levels=levels_[t.bits].data();
+void TieredQ::unpack_projected(const DecodeRows& in,const uint8_t* code,double factor,float* projected) const {
+  if (in.prefix_tiers) std::copy(mean_.begin(),mean_.end(),projected);  // ranks past the prefix reconstruct as their mean
+  const auto& tiers=in.prefix_tiers ? *in.prefix_tiers : tiers_;
+  for (size_t ti=0;ti<tiers.size();++ti) {
+    const auto& t=tiers[ti];
+    const float* levels=(in.prefix_books ? (*in.prefix_books)[ti] : levels_[t.bits]).data();
     for (uint32_t j=0;j<t.dimensions;++j) {
       const size_t r=t.start+j;
       const float level=levels[tieredq_detail::read_wide_code(code,t.bit_offset+j*t.bits,t.bits)];

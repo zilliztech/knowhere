@@ -11,6 +11,7 @@ constexpr uint32_t fast_flag_fine_tiers = 2;
 constexpr uint32_t fast_flag_compact_meta = 4;
 constexpr uint32_t fast_flag_external_fine = 8;
 constexpr uint32_t fast_flag_custom_split = 16;
+constexpr uint32_t fast_flag_refitted_prefix = 32;
 constexpr size_t fast_metadata_bytes=sizeof(uint16_t)*2+sizeof(uint8_t);
 constexpr size_t fast_compact_metadata_bytes=sizeof(uint8_t)*2+sizeof(uint8_t);
 inline size_t fast_storage_bytes(const FastScanCache& cache) {
@@ -39,11 +40,31 @@ inline void reserve_fast_rows(FastScanCache& cache,size_t total) {
   cache.centroid.reserve(padded);
   cache.lookup->codes.reserve(product(product(blocks,cache.lookup->pairs()),block_docs));
 }
+// Appends to flat indexes over-allocate by half; lists by an eighth, since an index grows by small shares of itself.
+constexpr size_t append_growth_divisor=2,list_growth_divisor=8;
+template<class C> void reserve_growing(C& values,size_t required,size_t growth_divisor) {
+  if (required<=values.capacity()) return;
+  const size_t headroom=values.capacity()/growth_divisor;
+  const size_t grown=headroom>values.max_size()-values.capacity() ? required : values.capacity()+headroom;
+  values.reserve(std::max(required,grown));
+}
+// Zeroed room for total documents; the count stays the caller's to set.
+inline void grow_fast_rows(FastScanCache& cache,size_t total,size_t growth_divisor) {
+  const size_t blocks=(total+lookup_block_docs-1)/lookup_block_docs,padded=blocks*lookup_block_docs;
+  const auto grow=[&](auto& values,size_t required) {
+    reserve_growing(values,required,growth_divisor);
+    values.resize(required,0);
+  };
+  if (cache.compact_meta) { grow(cache.factor_q,padded);grow(cache.correction_q,padded); }
+  else { grow(cache.factor,padded);grow(cache.correction,padded); }
+  grow(cache.centroid,padded);
+  grow(cache.lookup->codes,product(product(blocks,cache.lookup->pairs()),lookup_block_docs));
+  cache.blocks=blocks;
+}
 inline void append_fast_rows(FastScanCache& cache,size_t stride,size_t code_bytes,size_t centroids,
     const uint8_t* rows,size_t count) {
   if (!count) return;
-  const size_t total=cache.count+count,block_docs=lookup_block_docs;
-  const size_t blocks=(total+block_docs-1)/block_docs,padded=blocks*block_docs;
+  const size_t total=cache.count+count;
   const Layout layout{code_bytes};
   int bad_centroid = 0, bad_payload = 0;
   std::mutex reduction_mutex;
@@ -61,25 +82,7 @@ inline void append_fast_rows(FastScanCache& cache,size_t stride,size_t code_byte
   }, count >= 256 ? 0 : 1);
   if (bad_centroid) bad("invalid fast centroid id");
   if (bad_payload) bad("nonfinite fp16 metadata");
-  auto reserve=[](auto& values,size_t required) {
-    if (required<=values.capacity()) return;
-    constexpr size_t growth_divisor=2;
-    const size_t headroom=values.capacity()/growth_divisor;
-    const size_t grown=headroom>values.max_size()-values.capacity() ? required : values.capacity()+headroom;
-    values.reserve(std::max(required,grown));
-  };
-  if (cache.compact_meta) {
-    reserve(cache.factor_q,padded);reserve(cache.correction_q,padded);reserve(cache.centroid,padded);
-  } else {
-    reserve(cache.factor,padded);reserve(cache.correction,padded);reserve(cache.centroid,padded);
-  }
-  reserve(cache.lookup->codes,product(product(blocks,cache.lookup->pairs()),block_docs));
-  if (cache.compact_meta) {
-    cache.factor_q.resize(padded,0);cache.correction_q.resize(padded,0);cache.centroid.resize(padded,0);
-  } else {
-    cache.factor.resize(padded,0);cache.correction.resize(padded,0);cache.centroid.resize(padded,0);
-  }
-  cache.lookup->codes.resize(product(product(blocks,cache.lookup->pairs()),block_docs),0);
+  grow_fast_rows(cache,total,append_growth_divisor);
   const size_t base_doc = cache.count;
   if (cache.compact_meta) {
     calibrate_compact_metadata(cache, base_doc, count, stride, code_bytes, centroids, rows);
@@ -93,7 +96,49 @@ inline void append_fast_rows(FastScanCache& cache,size_t stride,size_t code_byte
     }, count >= 1024 ? 0 : 1);
   }
   pack_lookup_rows(*cache.lookup, rows, stride, base_doc, count);
-  cache.count=total;cache.blocks=blocks;
+  cache.count=total;
+}
+// Rows at given documents of a cache of at least `documents` documents; unused ones hold zeros.
+inline void write_fast_rows(FastScanCache& cache,size_t stride,size_t code_bytes,size_t centroids,
+    const uint8_t* rows,size_t count,const uint32_t* places,size_t documents) {
+  const Layout layout{code_bytes};
+  for (size_t i=0;i<count;++i)
+    if (rows[i*stride+code_bytes]>=centroids) bad("invalid fast centroid id");
+  if (documents>cache.count) grow_fast_rows(cache,documents,list_growth_divisor);
+  if (cache.compact_meta) calibrate_compact_metadata(cache,cache.count,count,stride,code_bytes,centroids,rows,places);
+  else for (size_t i=0;i<count;++i) {
+    const uint8_t* row=rows+i*stride;
+    cache.factor[places[i]]=layout.half(row,layout.factor_offset());
+    cache.correction[places[i]]=layout.half(row,layout.correction_offset());
+    cache.centroid[places[i]]=row[code_bytes];
+  }
+  for (size_t i=0;i<count;++i) pack_lookup_row(*cache.lookup,rows+i*stride,places[i]);
+  cache.count=std::max(cache.count,documents);
+}
+// The given documents of a cache, in that order, under the same query tables and metadata ranges.
+inline std::shared_ptr<FastScanCache> select_fast_rows(const FastScanCache& cache,const std::vector<uint32_t>& documents) {
+  auto out=std::make_shared<FastScanCache>();
+  out->dimensions=cache.dimensions; out->compact_meta=cache.compact_meta; out->cal_seen=cache.cal_seen;
+  out->f_lo=cache.f_lo; out->f_step=cache.f_step; out->c_lo=cache.c_lo; out->c_step=cache.c_step;
+  out->lookup=std::make_shared<FastScanLookupCache>(cache.lookup->without_codes());
+  grow_fast_rows(*out,documents.size(),append_growth_divisor);
+  out->count=documents.size();
+  if (cache.centroid.empty()) out->centroid={};
+  const size_t groups=cache.lookup->groups.size();
+  parallel_for(out->blocks,[&](size_t block) {
+    const size_t first=block*lookup_block_docs,last=std::min(documents.size(),first+lookup_block_docs);
+    const auto gather=[&](const auto& from,auto& to) {
+      if (!from.empty()) for (size_t doc=first;doc<last;++doc) to[doc]=from[documents[doc]];
+    };
+    gather(cache.factor,out->factor); gather(cache.correction,out->correction);
+    gather(cache.factor_q,out->factor_q); gather(cache.correction_q,out->correction_q);
+    gather(cache.centroid,out->centroid);
+    for (size_t group=0;group<groups;group+=lookup_pair_groups)  // a pair of groups shares a byte
+      for (size_t doc=first;doc<last;++doc)
+        out->lookup->codes[fast_lookup_position(*out->lookup,doc,group)]=
+            cache.lookup->codes[fast_lookup_position(*cache.lookup,documents[doc],group)];
+  });
+  return out;
 }
 template<class C> void write_fast_bytes(Writer& writer,const C& bytes) {
   using T=typename C::value_type;

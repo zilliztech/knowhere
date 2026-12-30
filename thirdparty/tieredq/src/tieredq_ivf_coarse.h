@@ -41,6 +41,10 @@ struct CoarseQuantizer {
     }
     return q;
   }
+  float centroid(size_t c,size_t k) const {
+    constexpr size_t PANEL=TieredQPanels::PANEL;
+    return half_decode(panels.data[(c/PANEL*dimensions+k)*PANEL+c%PANEL])*scales[c];
+  }
   std::vector<float> centroids() const {
     std::vector<float> out(product(lists,dimensions));
     for (size_t c=0;c<lists;++c) for (size_t k=0;k<dimensions;++k) out[c*dimensions+k]=centroid(c,k);
@@ -79,10 +83,6 @@ struct CoarseQuantizer {
   }
  private:
   static constexpr size_t assign_chunk_rows = 4096;
-  float centroid(size_t c,size_t k) const {
-    constexpr size_t PANEL=TieredQPanels::PANEL;
-    return half_decode(panels.data[(c/PANEL*dimensions+k)*PANEL+c%PANEL])*scales[c];
-  }
 };
 
 // Lloyd k-means from lists distinct seeded sample rows, as the codec's centroid training; assign(quantizer, rows,
