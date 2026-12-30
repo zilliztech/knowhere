@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -560,6 +561,51 @@ class CRTPInvertedIndex : public DimMapInvertedIndex<DType, IsGrowable> {
     std::vector<float>
     get_all_distances(const SparseRow<DType>& query, const BitsetView& bitset,
                       const InvertedIndexSearchParams& search_params) const override;
+
+ protected:
+    // Include empty rows and use the original TF sums before posting quantization.
+    void
+    use_segment_avgdl() {
+        const auto& lengths = this->meta_data_.row_sums_;
+        if (lengths.empty()) {
+            return;
+        }
+        const double total = std::accumulate(lengths.begin(), lengths.end(), 0.0);
+        if (total <= 0 || !std::isfinite(total)) {
+            return;
+        }
+
+        auto config = this->get_scorer_config();
+        auto& avgdl = config.scorer_params.bm25.avgdl;
+        bm25_lengths_.segment_avgdl = static_cast<float>(total / lengths.size());
+        // Old readers ignore the header extension and rely on the configured average.
+        // A shorter segment must not shrink the bounds those readers see.
+        bm25_lengths_.bound_avgdl = std::max(avgdl, bm25_lengths_.segment_avgdl);
+        if (bm25_lengths_.bound_avgdl > avgdl) {
+            avgdl = bm25_lengths_.bound_avgdl;
+            this->set_build_scorer(config);
+        }
+    }
+
+    Status
+    read_bm25_lengths(MemoryIOReader& reader) {
+        reader.read(&bm25_lengths_, sizeof(bm25_lengths_));
+        const auto& stats = bm25_lengths_;
+        if (stats.segment_avgdl == 0 && stats.bound_avgdl == 0) {
+            return Status::success;  // Legacy index. Keep the configured build average.
+        }
+        if (!std::isfinite(stats.segment_avgdl) || stats.segment_avgdl <= 0 || !std::isfinite(stats.bound_avgdl) ||
+            stats.bound_avgdl < std::max(1.0f, stats.segment_avgdl) || !this->build_scorer_ ||
+            this->get_scorer_config().scorer_type != IndexScorerType::BM25) {
+            return Status::invalid_serialized_index_type;
+        }
+        auto config = this->get_scorer_config();
+        config.scorer_params.bm25.avgdl = stats.bound_avgdl;
+        this->set_build_scorer(config);
+        return Status::success;
+    }
+
+    Bm25LengthStats bm25_lengths_;
 };
 
 template <typename IndexType, typename DType, bool IsGrowable>

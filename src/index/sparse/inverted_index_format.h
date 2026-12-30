@@ -41,6 +41,15 @@ enum class InvertedIndexQuantType : uint32_t {
 
 static_assert(sizeof(InvertedIndexQuantType) == sizeof(uint32_t));
 
+// Block and Flatten store these values immediately after the posting type.
+// Older v1 files and IP indexes leave the entire region zeroed.
+struct Bm25LengthStats {
+    float segment_avgdl = 0;
+    float bound_avgdl = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(Bm25LengthStats) == kInvertedIndexHeaderReservedBytes);
+
 template <typename QType>
 constexpr InvertedIndexQuantType
 posting_quant_type() {

@@ -926,6 +926,7 @@ BlockInvertedIndex<DType, QType, MetricType>::build_raw_index(MemoryIOReader& re
         add_row_to_index(raw_row, i, raw_index_ids, raw_index_vals, curr_offsets);
     }
 
+    this->use_segment_avgdl();
     if (this->meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_MAX_SCORES_PER_DIM) {
         this->meta_data_.resize_max_score_per_dim(this->nr_inner_dims_, 0.0f);
 
@@ -1111,6 +1112,7 @@ BlockInvertedIndex<DType, QType, MetricType>::add(const SparseRow<DType>* data, 
 #endif
 
     auto row_scan = scan_rows_for_build(data, rows, dataset_nnz_stats, row_sums);
+    this->use_segment_avgdl();
     LOG_KNOWHERE_INFO_ << "BlockInvertedIndex row scan completed: external_dims=" << row_scan.external_dims.size();
 
     this->dim_map_.build_from_external_dims(row_scan.external_dims);
@@ -1265,8 +1267,7 @@ BlockInvertedIndex<DType, QType, MetricType>::serialize(MemoryIOWriter& writer) 
     writer.write(&this->nr_inner_dims_, sizeof(uint32_t));
     const auto quant_type = posting_quant_type<QType>();
     writer.write(&quant_type, sizeof(quant_type));
-    const std::array<uint8_t, kInvertedIndexHeaderReservedBytes> reserved{};
-    writer.write(reserved.data(), reserved.size());
+    writer.write(&this->bm25_lengths_, sizeof(this->bm25_lengths_));
 
     uint32_t nr_sections = 2;  // base sections: posting lists and dim map reverse
     constexpr auto dim_map_storage = DimMapMphfStorage::SeparateSection;
@@ -1377,9 +1378,7 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
         if (!validate_posting_quant_type<QType>(quant_type)) {
             return Status::invalid_serialized_index_type;
         }
-        reader.advance(kInvertedIndexHeaderReservedBytes);
-
-        return Status::success;
+        return this->read_bm25_lengths(reader);
     };
 
     auto sections_handler = [&]() {

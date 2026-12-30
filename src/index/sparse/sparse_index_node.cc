@@ -186,7 +186,8 @@ class SparseInvertedIndexNode : public IndexNode {
         }
 
         if (IsMetricType(cfg.metric_type.value(), metric::BM25)) {
-            if (!cfg.bm25_k1.has_value() || !cfg.bm25_b.has_value() || !cfg.bm25_avgdl.has_value()) {
+            const bool sindi = NormalizeInvertedIndexAlgo(cfg.inverted_index_algo.value_or("")) == "SINDI";
+            if (!cfg.bm25_k1.has_value() || !cfg.bm25_b.has_value() || (sindi && !cfg.bm25_avgdl.has_value())) {
                 return Status::invalid_args;
             }
         }
@@ -855,11 +856,13 @@ class SparseInvertedIndexNode : public IndexNode {
                 index->set_build_algo(inverted_index_algo);
             }
             if (is_bm25) {
+                // Legacy files lack a stored average. Prefer the original build setting,
+                // falling back to the Milvus default if the caller omitted it.
                 index->set_build_scorer(sparse::inverted::IndexScorerConfig{
                     .scorer_type = sparse::inverted::IndexScorerType::BM25,
                     .scorer_params = {.bm25 = {.k1 = cfg.bm25_k1.value(),
                                                .b = cfg.bm25_b.value(),
-                                               .avgdl = std::max(cfg.bm25_avgdl.value(), 1.0f)}}});
+                                               .avgdl = std::max(cfg.bm25_avgdl.value_or(100.0f), 1.0f)}}});
                 return index;
             } else if (is_ip) {
                 index->set_build_scorer(sparse::inverted::IndexScorerConfig{
