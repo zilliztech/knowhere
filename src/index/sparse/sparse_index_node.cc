@@ -871,16 +871,14 @@ class SparseInvertedIndexNode : public IndexNode {
                 index->set_build_algo(inverted_index_algo);
             }
             if (is_bm25) {
-                // Use the Milvus default if omitted. A stored bound average, when present,
-                // will replace this provisional scorer during deserialization.
-                const bool known_avgdl = !encoding.has_value() || cfg.bm25_avgdl.has_value();
-                index->set_build_scorer(
-                    sparse::inverted::IndexScorerConfig{
-                        .scorer_type = sparse::inverted::IndexScorerType::BM25,
-                        .scorer_params = {.bm25 = {.k1 = cfg.bm25_k1.value(),
-                                                   .b = cfg.bm25_b.value(),
-                                                   .avgdl = std::max(cfg.bm25_avgdl.value_or(100.0f), 1.0f)}}},
-                    known_avgdl);
+                // Sealed builds replace this average with the measured mean, and loading restores it
+                // from the file. It only describes growing indexes and legacy files, which Milvus
+                // builds with 100 unless configured otherwise.
+                index->set_build_scorer(sparse::inverted::IndexScorerConfig{
+                    .scorer_type = sparse::inverted::IndexScorerType::BM25,
+                    .scorer_params = {.bm25 = {.k1 = cfg.bm25_k1.value(),
+                                               .b = cfg.bm25_b.value(),
+                                               .avgdl = std::max(cfg.bm25_avgdl.value_or(100.0f), 1.0f)}}});
                 return index;
             } else if (is_ip) {
                 index->set_build_scorer(sparse::inverted::IndexScorerConfig{
@@ -1254,7 +1252,7 @@ class SparseInvertedIndexNode : public IndexNode {
 
             if (algo == InvertedIndexAlgo::SINDI && same_parameters && ratio >= 1.0f && bm25.k1 > 0 && bm25.b > 0) {
                 // SINDI applies one multiplier to an already accumulated suffix bound.
-                ratio = std::max(ratio, bm25.avgdl / index_->bm25_bound_avgdl_floor());
+                ratio = std::max(ratio, bm25.avgdl / built.avgdl);
             }
         } else if (IsMetricType(config.metric_type.value(), metric::IP)) {
             if (index_->get_scorer_config().scorer_type != sparse::inverted::IndexScorerType::IP) {

@@ -443,11 +443,9 @@ class InvertedIndex {
      * @brief Set the build scorer type and parameters
      *
      * @param scorer_config Scorer config
-     * @param known_avgdl Whether the configured average describes the stored BM25 bounds.
      */
     void
-    set_build_scorer(const IndexScorerConfig& scorer_config, bool known_avgdl = true) {
-        known_build_avgdl_ = known_avgdl;
+    set_build_scorer(const IndexScorerConfig& scorer_config) {
         if (scorer_config.scorer_type == IndexScorerType::BM25) {
             meta_data_.flags_ |= InvertedIndexMetaData::FLAG_HAS_ROW_SUMS;
             build_scorer_ = std::make_shared<BM25IndexScorer>(
@@ -574,13 +572,6 @@ class InvertedIndex {
         return build_scorer_->config();
     }
 
-    // A legacy file may have been built with a custom average. When both sources
-    // are missing, 1 is the smallest possible clamped build average for pruning.
-    [[nodiscard]] float
-    bm25_bound_avgdl_floor() const {
-        return known_build_avgdl_ ? get_scorer_config().scorer_params.bm25.avgdl : 1.0f;
-    }
-
     /**
      * @brief Get the number of rows in the index
      *
@@ -621,8 +612,6 @@ class InvertedIndex {
 
     // Statistics for the build process, which will be used to generate the prometheus metrics
     InvertedIndexBuildStats build_stats_;
-
-    bool known_build_avgdl_{true};
 
     // Enables v11+ compact wire formats when building/serializing; deserialize always reads both legacy and compact.
     bool compact_format_enabled_{true};
@@ -681,6 +670,7 @@ class CRTPInvertedIndex : public DimMapInvertedIndex<DType, IsGrowable> {
                       const InvertedIndexSearchParams& search_params) const override;
 
  protected:
+    // Replace the configured average with the measured mean before computing any maxima.
     // Include empty rows and use the original TF sums before posting quantization.
     void
     use_segment_avgdl() {
@@ -694,44 +684,37 @@ class CRTPInvertedIndex : public DimMapInvertedIndex<DType, IsGrowable> {
         }
 
         auto config = this->get_scorer_config();
-        auto& avgdl = config.scorer_params.bm25.avgdl;
-        bm25_lengths_.segment_avgdl = static_cast<float>(total / lengths.size());
-        // Old readers ignore the header extension and rely on the configured average.
-        // A shorter segment must not shrink the bounds those readers see.
-        bm25_lengths_.bound_avgdl = std::max(avgdl, bm25_lengths_.segment_avgdl);
-        if (bm25_lengths_.bound_avgdl > avgdl) {
-            avgdl = bm25_lengths_.bound_avgdl;
-            this->set_build_scorer(config);
-        }
+        config.scorer_params.bm25.avgdl = std::max(static_cast<float>(total / lengths.size()), 1.0f);
+        this->set_build_scorer(config);
     }
 
     void
     write_header_tail(MemoryIOWriter& writer, uint32_t flags) const {
         std::array<uint8_t, kInvertedIndexHeaderReservedBytes> reserved{};
         std::memcpy(reserved.data(), &flags, sizeof(flags));
-        std::memcpy(reserved.data() + sizeof(flags), &bm25_lengths_, sizeof(bm25_lengths_));
+        if (this->build_scorer_ && this->get_scorer_config().scorer_type == IndexScorerType::BM25) {
+            const float avgdl = this->get_scorer_config().scorer_params.bm25.avgdl;
+            std::memcpy(reserved.data() + sizeof(flags), &avgdl, sizeof(avgdl));
+        }
         writer.write(reserved.data(), reserved.size());
     }
 
     Status
-    restore_bm25_lengths(const std::array<uint8_t, kInvertedIndexHeaderReservedBytes>& reserved) {
-        std::memcpy(&bm25_lengths_, reserved.data() + sizeof(uint32_t), sizeof(bm25_lengths_));
-        const auto& stats = bm25_lengths_;
-        if (stats.segment_avgdl == 0 && stats.bound_avgdl == 0) {
-            return Status::success;  // Legacy index. Keep the configured build average.
+    restore_build_avgdl(const std::array<uint8_t, kInvertedIndexHeaderReservedBytes>& reserved) {
+        float avgdl = 0;
+        std::memcpy(&avgdl, reserved.data() + sizeof(uint32_t), sizeof(avgdl));
+        if (avgdl == 0) {
+            return Status::success;  // Legacy index. Keep the average supplied for loading.
         }
-        if (!std::isfinite(stats.segment_avgdl) || stats.segment_avgdl <= 0 || !std::isfinite(stats.bound_avgdl) ||
-            stats.bound_avgdl < std::max(1.0f, stats.segment_avgdl) || !this->build_scorer_ ||
+        if (!std::isfinite(avgdl) || avgdl < 1.0f || !this->build_scorer_ ||
             this->get_scorer_config().scorer_type != IndexScorerType::BM25) {
             return Status::invalid_serialized_index_type;
         }
         auto config = this->get_scorer_config();
-        config.scorer_params.bm25.avgdl = stats.bound_avgdl;
+        config.scorer_params.bm25.avgdl = avgdl;
         this->set_build_scorer(config);
         return Status::success;
     }
-
-    Bm25LengthStats bm25_lengths_;
 };
 
 template <typename IndexType, typename DType, bool IsGrowable>
@@ -863,9 +846,10 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         }
     };
 
-    const float bound_avgdl =
-        search_params.scorer_config.scorer_type == IndexScorerType::BM25 ? this->bm25_bound_avgdl_floor() : 1.0f;
-    const ScoreUpperBound bounds(search_params.approx.dim_max_score_ratio, search_params.scorer_config, bound_avgdl);
+    const float build_avgdl = search_params.scorer_config.scorer_type == IndexScorerType::BM25
+                                  ? this->get_scorer_config().scorer_params.bm25.avgdl
+                                  : 1.0f;
+    const ScoreUpperBound bounds(search_params.approx.dim_max_score_ratio, search_params.scorer_config, build_avgdl);
     switch (search_params.algo) {
         case InvertedIndexAlgo::DAAT_WAND: {
             DaatWandSearcher<std::remove_reference_t<IndexType>> searcher(

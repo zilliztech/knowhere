@@ -1995,7 +1995,7 @@ BlockInvertedIndex<DType, QType, MetricType>::deserialize(MemoryIOReader& reader
             this->meta_data_.flags_ &= ~InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES;
         }
 
-        return this->restore_bm25_lengths(reserved);
+        return this->restore_build_avgdl(reserved);
     };
 
     auto sections_handler = [&]() {

@@ -793,7 +793,7 @@ FlattenInvertedIndex<DType, QType>::deserialize(MemoryIOReader& reader) {
         }
         std::array<uint8_t, kInvertedIndexHeaderReservedBytes> reserved{};
         reader.read(reserved.data(), reserved.size());
-        return this->restore_bm25_lengths(reserved);
+        return this->restore_build_avgdl(reserved);
     };
 
     auto sections_handler = [&]() {

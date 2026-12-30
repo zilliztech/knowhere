@@ -42,7 +42,7 @@ valid_bm25_scorer(const IndexScorerConfig& config) noexcept {
 // Convert a stored, unweighted term or block maximum into a query-time pruning bound.
 class ScoreUpperBound {
  public:
-    ScoreUpperBound(float ratio, const IndexScorerConfig& config, float bound_avgdl) : ratio_(ratio) {
+    ScoreUpperBound(float ratio, const IndexScorerConfig& config, float build_avgdl) : ratio_(ratio) {
         if (config.scorer_type != IndexScorerType::BM25 || ratio < 1.0f) {
             return;
         }
@@ -50,8 +50,8 @@ class ScoreUpperBound {
         calibrate_ = true;
         ratio_ = std::max(ratio_, kRoundingMargin);
         const auto& bm25 = config.scorer_params.bm25;
-        if (bm25.avgdl > bound_avgdl && bm25.k1 > 0 && bm25.b > 0) {
-            r_ = static_cast<double>(bound_avgdl) / bm25.avgdl;
+        if (bm25.avgdl > build_avgdl && bm25.k1 > 0 && bm25.b > 0) {
+            r_ = static_cast<double>(build_avgdl) / bm25.avgdl;
             slope_ = (1.0 - r_) / (1.0f + bm25.k1);
         }
     }
@@ -66,7 +66,7 @@ class ScoreUpperBound {
             return floor;
         }
         // Write the build score as K/(1+x+y) <= M, with K=1+k1, x=k1*(1-b)/tf
-        // and y=k1*b*dl/(bound_avgdl*tf). At search time 1+x+r*y >= 1-r+r*K/M.
+        // and y=k1*b*dl/(build_avgdl*tf). At search time 1+x+r*y >= 1-r+r*K/M.
         // Thus M/(r+(1-r)*M/K) bounds the score. Apply the query weight only afterwards.
         const double upper = maximum / (r_ + slope_ * maximum);
         return std::max(floor, static_cast<float>(upper * weight * kRoundingMargin));
