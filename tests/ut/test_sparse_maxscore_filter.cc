@@ -366,6 +366,73 @@ TEST_CASE("DAAT WAND and MaxScore use the same configured dimension bound", "[sp
     }
 }
 
+TEST_CASE("BM25 calibrates unweighted maxima before applying query weights", "[sparse][maxscore-filter][avgdl]") {
+    using namespace sparse::inverted;
+    RowSumsStorage lengths;
+    lengths.set_raw({44, 60, 1000});
+    for (float k1 : {0.0f, 1.2f, 2.0f}) {
+        for (float b : {0.0f, 0.75f, 1.0f}) {
+            const BM25IndexScorer build(k1, b, 10.0f, lengths);
+            for (float avgdl : {5.0f, 10.0f, 11.0f, 20.0f, 1000.0f}) {
+                const BM25IndexScorer search(k1, b, avgdl, lengths);
+                const ScoreUpperBound bound(1.0f, search.config(), 10.0f);
+                for (float weight : {0.12f, 1.1f, 3.0f}) {
+                    const auto score = search.dim_scorer(weight);
+                    for (uint32_t id = 0; id < lengths.size(); ++id) {
+                        for (float tf : {1.0f, 15.0f, 44.0f}) {
+                            CAPTURE(k1, b, avgdl, weight, id, tf);
+                            const float m = build.vec_score(id, tf);
+                            const float upper = bound(m, weight);
+                            REQUIRE(upper >= score(id, tf));
+                            const double r = k1 * b > 0 ? std::min(1.0, 10.0 / avgdl) : 1.0;
+                            REQUIRE(upper == Catch::Approx(weight * m / (r + (1 - r) * m / (1 + k1))).epsilon(4e-6));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const BM25IndexScorer search(1.2f, 0.75f, 20.0f, lengths);
+    const ScoreUpperBound bound(1.0f, search.config(), 10.0f);
+    const ScoreUpperBound padded(1.3f, search.config(), 10.0f);
+    const ScoreUpperBound discounted(0.8f, search.config(), 10.0f);
+    REQUIRE(bound(0.0f, 2.0f) == 0.0f);
+    REQUIRE(bound(1.0f, 0.0f) == 0.0f);
+    REQUIRE(padded(2.0f, 0.5f) == 1.3f);
+    REQUIRE(padded(0.5f, 1.0f) == bound(0.5f, 1.0f));
+    REQUIRE(discounted(0.5f, 2.0f) == 0.8f);
+    REQUIRE(ScoreUpperBound(1.05f, IPIndexScorer().config(), 1.0f)(0.5f, 2.0f) == 1.05f);
+}
+
+TEST_CASE("BM25 MaxScore allows for rounding when completing a near-tied hit", "[sparse][maxscore-filter][avgdl]") {
+    using Row = sparse::SparseRow<float>;
+    // Adding the two small terms to 4 individually rounds up twice. Adding their
+    // sum to 4 rounds up only once, which ties the first hit and would prune ID 1.
+    std::vector<Row> rows{Row({{0, 1}, {4, 2}}), Row({{1, 1}, {2, 1}, {3, 1}})};
+    Row query({{0, std::nextafter(4.0f, 5.0f)}, {1, 4}, {2, 3.5e-7f}, {3, 3.5e-7f}});
+    auto data = GenDataSet(2, 5, rows.data());
+    auto q = GenDataSet(1, 5, &query);
+    data->SetIsSparse(true);
+    q->SetIsSparse(true);
+    auto index = IndexFactory::Instance().Create<sparse_u32_f32>(IndexEnum::INDEX_SPARSE_INVERTED_INDEX, 11).value();
+    Json params{{"metric_type", "BM25"},
+                {"dim", 5},
+                {"bm25_k1", 1},
+                {"bm25_b", 0.5},
+                {"bm25_avgdl", 3},
+                {"inverted_index_algo", "BLOCK_MAX_MAXSCORE"},
+                {"k", 1}};
+    REQUIRE(index.Build(data, params) == Status::success);
+    for (auto algo : {"TAAT_NAIVE", "DAAT_MAXSCORE", "BLOCK_MAX_MAXSCORE"}) {
+        CAPTURE(algo);
+        params["search_algo"] = algo;
+        const auto hits = index.Search(q, params, BitsetView{});
+        REQUIRE(hits.has_value());
+        REQUIRE(hits.value()->GetIds()[0] == 1);
+    }
+}
+
 TEST_CASE("Sparse pruning scales BM25 bounds when the query avgdl increases", "[sparse][maxscore-filter]") {
     using Row = sparse::SparseRow<float>;
     const auto storage = GENERATE(std::string("Block"), std::string("Flatten"), std::string("Growable"));
@@ -384,6 +451,18 @@ TEST_CASE("Sparse pruning scales BM25 bounds when the query avgdl increases", "[
         // 1.66, beating the first document's 1.58 even with the default 1.05 margin.
         rows[0] = Row({{0, 1}, {2, 3}});
         rows[128] = Row({{1, 1}, {2, 59}});
+        query = Row({{0, 1}, {1, 2}});
+        params["bm25_avgdl"] = 40.0;
+    }
+    SECTION("A low-scoring block needs a larger correction than its whole list") {
+        rows[0] = Row({{0, 1}, {2, 3}});
+        for (uint32_t i = 1; i < 128; ++i) {
+            rows[i] = Row({{1, 1}, {2, 399}});
+        }
+        rows[128] = Row({{1, 1}, {2, 59}});
+        // The filtered last posting sets the term maximum near saturation. Applying
+        // its small growth factor to the previous block would drop the true winner.
+        rows[129] = Row({{1, 100}});
         query = Row({{0, 1}, {1, 2}});
         params["bm25_avgdl"] = 40.0;
     }
@@ -406,6 +485,7 @@ TEST_CASE("Sparse pruning scales BM25 bounds when the query avgdl increases", "[
                {"bm25_k1", 1.2},
                {"bm25_b", 0.75},
                {"bm25_avgdl", 20.0},
+               {"block_max_block_size", 64},
                {"inverted_index_algo", "BLOCK_MAX_MAXSCORE"},
                {"inverted_index_codec", storage == "Block" ? "block_adaptive" : ""}};
     REQUIRE(index.Build(data, build) == Status::success);

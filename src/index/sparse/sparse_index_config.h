@@ -129,13 +129,12 @@ class SparseInvertedIndexConfig : public BaseConfig {
             .description("legacy unused integer multiplier; SINDI refinement uses refine_k")
             .set_default(1)
             .for_search();
-        // WAND and MaxScore prune with cached score bounds. For BM25, search raises ratios >= 1
-        // as needed to cover increases in average document length.
-        // A ratio below 1 explicitly trades recall for more aggressive pruning.
+        // BM25 WAND and MaxScore calibrate each bound at search time. An explicit
+        // ratio >= 1 sets a floor, while a ratio below 1 opts into approximate pruning.
         KNOWHERE_CONFIG_DECLARE_FIELD(dim_max_score_ratio)
             .set_range(0.5, 1.3)
-            .set_default(1.05)
-            .description("ratio to upscale/downscale the max score of each dimension")
+            .allow_empty_without_default()
+            .description("scale score bounds (default 1 for BM25 WAND/MaxScore, 1.05 otherwise)")
             .for_search();
         KNOWHERE_CONFIG_DECLARE_FIELD(bulk_query_nnz_threshold)
             .description("minimum effective query nnz to use bulk-window MaxScore scoring")

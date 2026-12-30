@@ -58,12 +58,12 @@ class DaatWandSearcher : public RankedSearcher {
 
     explicit DaatWandSearcher(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                               const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
-                              const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio,
+                              const uint32_t max_vec_id, const BitsetView& bitset, const ScoreUpperBound& bounds,
                               float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
           filter_(bitset, max_vec_id, shared_filter_threshold),
           bm25_context_(index.get_row_sums(), *search_scorer),
-          cursors_(make_cursors(index, query, search_scorer, bm25_context_, filter_, dim_max_score_ratio)),
+          cursors_(make_cursors(index, query, search_scorer, bm25_context_, filter_, bounds)),
           max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
           filter_mode_(GetPostingFilterMode(bitset, max_vec_id)) {
@@ -183,7 +183,7 @@ class DaatWandSearcher : public RankedSearcher {
     static std::vector<Cursor>
     make_cursors(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                  const std::shared_ptr<IndexScorer>& index_scorer, const BM25ScoringContext& bm25_context,
-                 const SharedFilter& filter, float dim_max_score_ratio) {
+                 const SharedFilter& filter, const ScoreUpperBound& bounds) {
         if (filter.bounds.lower_bound >= filter.bounds.upper_bound) {
             return {};
         }
@@ -191,7 +191,7 @@ class DaatWandSearcher : public RankedSearcher {
         cursors.reserve(query.size());
         for (const auto& [dim_id, dim_val] : query) {
             cursors.push_back(Cursor{filter.posting_cursor(index, dim_id), index_scorer->dim_scorer(dim_val),
-                                     dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val),
+                                     bounds(index.get_dim_max_score(dim_id), dim_val),
                                      bm25_context.query_component(dim_val)});
         }
         return cursors;

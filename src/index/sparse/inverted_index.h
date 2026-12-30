@@ -254,7 +254,7 @@ struct InvertedIndexSearchParams {
 
     struct {
         float drop_ratio_search;
-        float dim_max_score_ratio;
+        float dim_max_score_ratio = 1.05f;
     } approx;
 
     // Set by the node after validating the query batch. Direct calls validate their input.
@@ -558,16 +558,10 @@ class InvertedIndex {
         return meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES;
     }
 
-    /**
-     * @brief Get the maximum score for a dimension
-     *
-     * @param dim_id The dimension ID
-     * @param dim_val The value of the dimension
-     * @return float The maximum score
-     */
-    float
-    get_dim_max_score(std::uint32_t dim_id, DType dim_val) const {
-        return dim_val * meta_data_.get_max_score_per_dim(dim_id);
+    // Query weights are applied after calibrating the unweighted maximum.
+    [[nodiscard]] float
+    get_dim_max_score(std::uint32_t dim_id) const {
+        return meta_data_.get_max_score_per_dim(dim_id);
     }
 
     /**
@@ -869,20 +863,22 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         }
     };
 
+    const float bound_avgdl =
+        search_params.scorer_config.scorer_type == IndexScorerType::BM25 ? this->bm25_bound_avgdl_floor() : 1.0f;
+    const ScoreUpperBound bounds(search_params.approx.dim_max_score_ratio, search_params.scorer_config, bound_avgdl);
     switch (search_params.algo) {
         case InvertedIndexAlgo::DAAT_WAND: {
             DaatWandSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
         }
         case InvertedIndexAlgo::DAAT_MAXSCORE: {
             DaatMaxScoreSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold,
-                search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.bulk_query_nnz_threshold, search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
@@ -896,17 +892,16 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         }
         case InvertedIndexAlgo::BLOCK_MAX_MAXSCORE: {
             BlockMaxMaxScoreSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold,
-                search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.bulk_query_nnz_threshold, search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
         }
         case InvertedIndexAlgo::BLOCK_MAX_WAND: {
             BlockMaxWandSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;

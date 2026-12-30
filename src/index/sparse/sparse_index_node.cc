@@ -1169,7 +1169,6 @@ class SparseInvertedIndexNode : public IndexNode {
             .approx =
                 {
                     .drop_ratio_search = config.drop_ratio_search.value_or(0.0f),
-                    .dim_max_score_ratio = config.dim_max_score_ratio.value_or(1.05f),
                 },
         };
 
@@ -1217,8 +1216,11 @@ class SparseInvertedIndexNode : public IndexNode {
                 Status::invalid_value_in_json, "search algorithm requires block_max_data");
         }
 
-        // prepare and check search metric type
-        if (IsMetricType(config.metric_type.value(), metric::BM25)) {
+        // Only BM25 WAND and MaxScore calibrate individual term and block maxima.
+        const bool is_bm25 = IsMetricType(config.metric_type.value(), metric::BM25);
+        auto& ratio = search_params.approx.dim_max_score_ratio;
+        ratio = config.dim_max_score_ratio.value_or(is_bm25 && need_max_scores ? 1.0f : 1.05f);
+        if (is_bm25) {
             if (!config.bm25_avgdl.has_value()) {
                 return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
                     Status::invalid_args, "BM25 parameter avgdl must be set when searching");
@@ -1250,15 +1252,9 @@ class SparseInvertedIndexNode : public IndexNode {
                     "BM25 parameters k1 and b in search config must be same as built index");
             }
 
-            // With fixed k1 and b the denominator is A + B / avgdl, where A and B are nonnegative.
-            // Increasing avgdl by a factor r can increase any score by at most r. Apply that floor
-            // to both term and block bounds, preserving explicitly discounted (approximate) searches.
-            auto& ratio = search_params.approx.dim_max_score_ratio;
-            if (same_parameters && ratio >= 1.0f && bm25.k1 > 0 && bm25.b > 0) {
-                const float bound_avgdl = index_->bm25_bound_avgdl_floor();
-                if (bm25.avgdl > bound_avgdl) {
-                    ratio = std::max(ratio, bm25.avgdl / bound_avgdl);
-                }
+            if (algo == InvertedIndexAlgo::SINDI && same_parameters && ratio >= 1.0f && bm25.k1 > 0 && bm25.b > 0) {
+                // SINDI applies one multiplier to an already accumulated suffix bound.
+                ratio = std::max(ratio, bm25.avgdl / index_->bm25_bound_avgdl_floor());
             }
         } else if (IsMetricType(config.metric_type.value(), metric::IP)) {
             if (index_->get_scorer_config().scorer_type != sparse::inverted::IndexScorerType::IP) {
