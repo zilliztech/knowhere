@@ -35,6 +35,7 @@
 #include "faiss/cppcontrib/knowhere/utils/binary_distances.h"
 #include "faiss/invlists/InvertedLists.h"
 #include "hnswlib/hnswalg.h"
+#include "index/ivf/ivf_config.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
@@ -586,9 +587,78 @@ TEST_CASE("Test Mem Index With Float Vector", "[float metrics]") {
     }
 }
 
+TEST_CASE("Test IVF SuperKMeans threshold selection", "[float metrics][superkmeans]") {
+    constexpr int kDefaultNiter = 10;
+
+    // Explicit opt-out or invalid parameters always disable SuperKMeans.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(false, 768, 1024, false, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(false, 768, 1024, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 0, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 1024, true, 0, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 1024, true, -5, 8));
+
+    // Dimensions below Faiss's hard floor (kSuperKMeansMinDim = 32) always fall back to Clustering.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 16, 16384, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(
+        knowhere::ShouldUseSuperKMeans(true, knowhere::kSuperKMeansMinDim - 1, 16384, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(
+        knowhere::ShouldUseSuperKMeans(true, knowhere::kSuperKMeansMinDim - 1, 16384, false, kDefaultNiter, 8));
+
+    // Work floor: dim * nlist * clamp(omp_threads, 1, 8) >= 1M (no hardcoded dim cutoff beyond 32).
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 32, 4095, true, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 32, 4096, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 128, 1023, false, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 128, 1024, false, kDefaultNiter, 8));
+    // Effective threads are clamped at kSuperKMeansMaxEffThreads (8) and at least 1.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 128, 1023, false, kDefaultNiter, 64));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 128, 1024, false, kDefaultNiter, 64));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1024, 1023, true, kDefaultNiter, 0));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1024, 1024, true, kDefaultNiter, 0));
+
+    // Single-threaded Milvus Growing workloads (omp=1, nlist=128) fall back across all common dims.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 128, 128, false, kDefaultNiter, 1));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 128, true, kDefaultNiter, 1));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1024, 128, true, kDefaultNiter, 1));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1536, 128, true, kDefaultNiter, 1));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 3072, 128, true, kDefaultNiter, 1));
+
+    // Dense-rotation amortization: non-Hadamard paths require 2 * nlist * niter >= 5 * dim.
+    // Non-power-of-two spherical dimensions use dense RandomRotationMatrix:
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 768, 191, true, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 768, 192, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1536, 383, true, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1536, 384, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 3072, 767, true, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 3072, 768, true, kDefaultNiter, 8));
+
+    // Power-of-two spherical (HadamardRotation) bypasses the dense-rotation floor, while L2 does not.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1024, 127, true, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1024, 128, true, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1024, 128, false, kDefaultNiter, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1024, 255, false, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1024, 256, false, kDefaultNiter, 8));
+
+    // Larger niter amortizes dense rotation at proportionally smaller nlist.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1536, 256, true, 10, 8));
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, 1536, 153, true, 25, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1536, 154, true, 25, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1536, 256, true, 25, 8));
+
+    // Flagship multi-threaded sealed IVF workloads (#1783) remain enabled.
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 128, 1024, false, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 768, 1024, true, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1536, 1024, true, kDefaultNiter, 8));
+
+    // Overflow safety on extreme synthetic dimensions/nlist/niter.
+    REQUIRE_FALSE(knowhere::ShouldUseSuperKMeans(true, std::numeric_limits<int64_t>::max(), 1024, false, 1, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1LL << 30, 1, true, kDefaultNiter, 8));
+    REQUIRE(knowhere::ShouldUseSuperKMeans(true, 1536, std::numeric_limits<size_t>::max(), true,
+                                           std::numeric_limits<int>::max(), 8));
+}
+
 TEST_CASE("Test IVF SuperKMeans opt-out and low-dimensional fallback", "[float metrics][superkmeans]") {
-    const auto name =
-        GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, knowhere::IndexEnum::INDEX_FAISS_SCANN);
+    const auto name = GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                               knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, knowhere::IndexEnum::INDEX_FAISS_SCANN);
     const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
     constexpr int64_t nb = 256, nq = 4, topk = 5;
     int64_t dim = 32;

@@ -13,6 +13,8 @@
 #define IVF_CONFIG_H
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
@@ -22,6 +24,59 @@
 #include "simd/hook.h"
 
 namespace knowhere {
+// Physics-based gating thresholds for faiss::SuperKMeans coarse quantizer
+// training, calibrated across x86_64 (AVX-512) and ARM64 (Neoverse-V2 SVE2)
+// over 13 dimensions (32..3072), 6 real datasets, niter=10/25, and
+// omp=1/2/4/8 with single-threaded OpenBLAS (OPENBLAS_NUM_THREADS=1):
+// 1. Hard dimension floor: SuperKMeans requires dim >= 2 * d_prime_min (32).
+// 2. Work floor: BLAS-backed faiss::Clustering runs single-threaded SGEMM,
+//    whereas SuperKMeans parallelizes ADSampling pruning across OpenMP
+//    threads. SuperKMeans only amortizes its setup/pruning overhead when
+//    dim * nlist * clamp(omp_threads, 1, 8) >= 1M (1024 * 1024).
+// 3. Dense rotation amortization: faiss::SuperKMeans only uses O(n d log d)
+//    HadamardRotation when (spherical && is_pow2(dim)); all L2 and
+//    non-power-of-two spherical workloads run single-threaded O(n d^2 + d^3)
+//    dense RandomRotationMatrix, requiring nlist * niter >= 2.5 * dim
+//    (i.e. 2 * nlist * niter >= 5 * dim) to break even.
+inline constexpr int64_t kSuperKMeansMinDim = 32;
+inline constexpr int64_t kSuperKMeansWorkThreshold = 1024 * 1024;
+inline constexpr int64_t kSuperKMeansMaxEffThreads = 8;
+inline constexpr int64_t kSuperKMeansRotNlistNiterFactor = 2;
+inline constexpr int64_t kSuperKMeansRotDimFactor = 5;
+
+inline bool
+ShouldUseSuperKMeans(bool enabled, int64_t dim, size_t nlist, bool spherical, int niter, int omp_threads) {
+    if (!enabled || dim < kSuperKMeansMinDim || nlist == 0 || niter <= 0) {
+        return false;
+    }
+    const int64_t eff_threads = std::clamp<int64_t>(omp_threads, 1, kSuperKMeansMaxEffThreads);
+    if (dim < kSuperKMeansWorkThreshold) {
+        const int64_t work_per_list = dim * eff_threads;
+        const auto min_nlist_work =
+            static_cast<size_t>((kSuperKMeansWorkThreshold + work_per_list - 1) / work_per_list);
+        if (nlist < min_nlist_work) {
+            return false;
+        }
+    }
+    const bool fast_hadamard = spherical && ((dim & (dim - 1)) == 0);
+    if (fast_hadamard) {
+        return true;
+    }
+    const uint64_t dim_u64 = static_cast<uint64_t>(dim);
+    const uint64_t rot_denom = static_cast<uint64_t>(kSuperKMeansRotNlistNiterFactor) * static_cast<uint64_t>(niter);
+    const uint64_t quot = dim_u64 / rot_denom;
+    const uint64_t rem = dim_u64 % rot_denom;
+    if (quot > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(kSuperKMeansRotDimFactor)) {
+        return false;
+    }
+    const uint64_t scaled_quot = quot * static_cast<uint64_t>(kSuperKMeansRotDimFactor);
+    const uint64_t extra = (rem * static_cast<uint64_t>(kSuperKMeansRotDimFactor) + rot_denom - 1) / rot_denom;
+    if (scaled_quot > std::numeric_limits<uint64_t>::max() - extra) {
+        return false;
+    }
+    return static_cast<uint64_t>(nlist) >= scaled_quot + extra;
+}
+
 class IvfConfig : public BaseConfig {
  public:
     CFG_INT nlist;
@@ -50,8 +105,9 @@ class IvfConfig : public BaseConfig {
         KNOWHERE_CONFIG_DECLARE_FIELD(use_super_kmeans)
             .set_default(true)
             .description(
-                "use SuperKMeans for coarse quantizer training; fall back to Clustering below its minimum "
-                "dimension (32 by default)")
+                "use SuperKMeans for coarse quantizer training when workload meets the cost model "
+                "(dim >= 32, dim * nlist * min(omp_threads, 8) >= 1M, and either spherical power-of-two dim "
+                "or 2 * nlist * niter >= 5 * dim); otherwise fall back to Clustering")
             .for_train();
         KNOWHERE_CONFIG_DECLARE_FIELD(ensure_topk_full)
             .set_default(true)
