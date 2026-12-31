@@ -52,17 +52,23 @@ void exhaustive_inner_product_impl_typed(
             resi.add_result(ip, j);
         };
         if constexpr (std::is_same_v<IDSelector, IDSelectorArray>) {
-            // todo: need more tests about this branch
-            auto filter = [](const size_t j) { return true; };
+            auto filter = [&selector, ny](const size_t pos) {
+                return selector.ids[pos] >= 0 &&
+                        static_cast<size_t>(selector.ids[pos]) < ny;
+            };
+            auto apply_by_idx = [&apply, &selector](
+                                        const float ip, const size_t pos) {
+                apply(ip, selector.ids[pos]);
+            };
             if constexpr (std::is_same_v<DataType, ::knowhere::fp16>) {
                 fp16_vec_inner_products_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector.n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             } else if constexpr (std::is_same_v<DataType, ::knowhere::bf16>) {
                 bf16_vec_inner_products_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector.n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             } else if constexpr (std::is_same_v<DataType, ::knowhere::int8>) {
                 int8_vec_inner_products_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector.n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             }
         } else {
             // the lambda that filters acceptable elements.
@@ -103,17 +109,23 @@ void exhaustive_L2sqr_seq_impl_typed(
             resi.add_result(ip, j);
         };
         if constexpr (std::is_same_v<IDSelector, IDSelectorArray>) {
-            // todo: need more tests about this branch
-            auto filter = [](const size_t j) { return true; };
+            auto filter = [&selector, ny](const size_t pos) {
+                return selector.ids[pos] >= 0 &&
+                        static_cast<size_t>(selector.ids[pos]) < ny;
+            };
+            auto apply_by_idx = [&apply, &selector](
+                                        const float dis, const size_t pos) {
+                apply(dis, selector.ids[pos]);
+            };
             if constexpr (std::is_same_v<DataType, ::knowhere::fp16>) {
                 fp16_vec_L2sqr_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector->n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             } else if constexpr (std::is_same_v<DataType, ::knowhere::bf16>) {
                 bf16_vec_L2sqr_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector->n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             } else if constexpr (std::is_same_v<DataType, ::knowhere::int8>) {
                 int8_vec_L2sqr_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector->n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             }
         } else {
             // the lambda that filters acceptable elements.
@@ -170,17 +182,23 @@ void exhaustive_cosine_seq_impl_typed(
         resi.begin(i);
         // the lambda that applies a filtered element
         if constexpr (std::is_same_v<IDSelector, IDSelectorArray>) {
-            // todo: need more tests about this branch
-            auto filter = [](const size_t j) { return true; };
+            auto filter = [&selector, ny](const size_t pos) {
+                return selector.ids[pos] >= 0 &&
+                        static_cast<size_t>(selector.ids[pos]) < ny;
+            };
+            auto apply_by_idx = [&apply, &selector](
+                                        const float ip, const size_t pos) {
+                apply(ip, selector.ids[pos]);
+            };
             if constexpr (std::is_same_v<DataType, ::knowhere::fp16>) {
                 fp16_vec_inner_products_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector->n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             } else if constexpr (std::is_same_v<DataType, ::knowhere::bf16>) {
                 bf16_vec_inner_products_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector->n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             } else if constexpr (std::is_same_v<DataType, ::knowhere::int8>) {
                 int8_vec_inner_products_ny_by_idx_if(
-                        x_i, y, selector.ids, d, selector->n, filter, apply);
+                        x_i, y, selector.ids, d, selector.n, filter, apply_by_idx);
             }
         } else {
             // the lambda that filters acceptable elements.
@@ -224,6 +242,9 @@ void knn_inner_product_typed(
         if (const auto* sel_bs =
                     dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
             exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_bs);
+        } else if (const auto* sel_arr =
+                           dynamic_cast<const IDSelectorArray*>(sel)) {
+            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_arr);
         } else if (sel == nullptr) {
             exhaustive_inner_product_impl_typed(
                     x, y, d, nx, ny, res, IDSelectorAll());
@@ -235,6 +256,9 @@ void knn_inner_product_typed(
         if (const auto* sel_bs =
                     dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
             exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_bs);
+        } else if (const auto* sel_arr =
+                           dynamic_cast<const IDSelectorArray*>(sel)) {
+            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_arr);
         } else if (sel == nullptr) {
             exhaustive_inner_product_impl_typed(
                     x, y, d, nx, ny, res, IDSelectorAll());
@@ -325,6 +349,9 @@ void knn_L2sqr_typed(
         if (const auto* sel_bs =
                     dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
             exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_bs);
+        } else if (const auto* sel_arr =
+                           dynamic_cast<const IDSelectorArray*>(sel)) {
+            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_arr);
         } else if (sel == nullptr) {
             exhaustive_L2sqr_seq_impl_typed(
                     x, y, d, nx, ny, res, IDSelectorAll());
@@ -336,6 +363,9 @@ void knn_L2sqr_typed(
         if (const auto* sel_bs =
                     dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
             exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_bs);
+        } else if (const auto* sel_arr =
+                           dynamic_cast<const IDSelectorArray*>(sel)) {
+            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_arr);
         } else if (sel == nullptr) {
             exhaustive_L2sqr_seq_impl_typed(
                     x, y, d, nx, ny, res, IDSelectorAll());
@@ -426,6 +456,10 @@ void knn_cosine_typed(
                     dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
             exhaustive_cosine_seq_impl_typed(
                     x, y, y_inv_norms, d, nx, ny, res, *sel_bs);
+        } else if (const auto* sel_arr =
+                           dynamic_cast<const IDSelectorArray*>(sel)) {
+            exhaustive_cosine_seq_impl_typed(
+                    x, y, y_inv_norms, d, nx, ny, res, *sel_arr);
         } else if (sel == nullptr) {
             exhaustive_cosine_seq_impl_typed(
                     x, y, y_inv_norms, d, nx, ny, res, IDSelectorAll());
@@ -439,6 +473,10 @@ void knn_cosine_typed(
                     dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
             exhaustive_cosine_seq_impl_typed(
                     x, y, y_inv_norms, d, nx, ny, res, *sel_bs);
+        } else if (const auto* sel_arr =
+                           dynamic_cast<const IDSelectorArray*>(sel)) {
+            exhaustive_cosine_seq_impl_typed(
+                    x, y, y_inv_norms, d, nx, ny, res, *sel_arr);
         } else if (sel == nullptr) {
             exhaustive_cosine_seq_impl_typed(
                     x, y, y_inv_norms, d, nx, ny, res, IDSelectorAll());

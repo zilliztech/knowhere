@@ -12,11 +12,10 @@
 #include "knowhere/comp/brute_force.h"
 
 #include <faiss/cppcontrib/knowhere/utils/binary_distances.h>
-#include <faiss/utils/Heap.h>
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -147,249 +146,33 @@ GetInverseVecNorms(const DataSetPtr& base) {
     }
 }
 
-template <typename DataType>
-float
-ComputeSingleInvNorm(const DataType* vec, size_t dim) {
-    if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-        const float l2sqr = faiss::cppcontrib::knowhere::fvec_norm_L2sqr(vec, dim);
-        return (l2sqr == 0.0f) ? 1.0f : 1.0f / std::sqrt(l2sqr);
-    } else if constexpr (std::is_same_v<DataType, knowhere::fp16>) {
-        const float l2sqr = faiss::cppcontrib::knowhere::fp16_vec_norm_L2sqr(vec, dim);
-        return (l2sqr == 0.0f) ? 1.0f : 1.0f / std::sqrt(l2sqr);
-    } else if constexpr (std::is_same_v<DataType, knowhere::bf16>) {
-        const float l2sqr = faiss::cppcontrib::knowhere::bf16_vec_norm_L2sqr(vec, dim);
-        return (l2sqr == 0.0f) ? 1.0f : 1.0f / std::sqrt(l2sqr);
-    } else if constexpr (std::is_same_v<DataType, knowhere::int8>) {
-        const float norm =
-            std::sqrt(faiss::cppcontrib::knowhere::int8_vec_norm_L2sqr(reinterpret_cast<const int8_t*>(vec), dim));
-        return 1.0f / std::max(norm, FLT_MIN);
-    } else {
-        return 1.0f;
-    }
-}
-
 inline bool
 CanEnumerateSortedBruteForceMetric(faiss::MetricType faiss_metric_type) {
     return faiss_metric_type == faiss::METRIC_L2 || faiss_metric_type == faiss::METRIC_INNER_PRODUCT ||
            faiss_metric_type == faiss::METRIC_Jaccard || faiss_metric_type == faiss::METRIC_Hamming;
 }
 
-template <typename HeapC>
-struct SortedBruteForceTopK {
-    size_t k;
-    size_t filled = 0;
-    float* vals;
-    int64_t* ids;
-
-    SortedBruteForceTopK(size_t topk, float* out_dis, int64_t* out_ids) : k(topk), vals(out_dis), ids(out_ids) {
+inline void
+BuildChunkLocalValidIds(const BitsetView& bitset, size_t chunk_pub_begin, size_t chunk_rows,
+                        std::vector<faiss::idx_t>& local_ids) {
+    local_ids.clear();
+    const int32_t* all_valid = bitset.sorted_valid_ids();
+    const size_t all_valid_cnt = bitset.sorted_valid_count();
+    if (all_valid_cnt == 0 || chunk_rows == 0 ||
+        chunk_pub_begin > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        return;
     }
-
-    inline void
-    Add(float dis, int64_t id) {
-        if (k == 0) {
-            return;
-        }
-        if (filled < k) {
-            faiss::heap_push<HeapC>(++filled, vals, ids, dis, id);
-        } else if (HeapC::cmp(vals[0], dis)) {
-            faiss::heap_replace_top<HeapC>(k, vals, ids, dis, id);
-        }
+    const size_t chunk_pub_end = chunk_pub_begin + chunk_rows;
+    const int32_t* begin_it =
+        std::lower_bound(all_valid, all_valid + all_valid_cnt, static_cast<int32_t>(chunk_pub_begin));
+    const int32_t* end_it =
+        chunk_pub_end > static_cast<size_t>(std::numeric_limits<int32_t>::max())
+            ? (all_valid + all_valid_cnt)
+            : std::lower_bound(begin_it, all_valid + all_valid_cnt, static_cast<int32_t>(chunk_pub_end));
+    local_ids.resize(static_cast<size_t>(end_it - begin_it));
+    for (size_t i = 0; i < local_ids.size(); ++i) {
+        local_ids[i] = static_cast<faiss::idx_t>(static_cast<size_t>(begin_it[i]) - chunk_pub_begin);
     }
-
-    inline void
-    Finalize(float empty_dis_pad) {
-        if (filled > 0) {
-            faiss::heap_reorder<HeapC>(filled, vals, ids);
-        }
-        for (size_t j = filled; j < k; ++j) {
-            ids[j] = -1;
-            vals[j] = empty_dis_pad;
-        }
-    }
-};
-
-// Enumerates `valid_public_ids[0..valid_count)` within a contiguous chunk `[chunk_public_begin, ...)`
-// and pushes computed distances directly into `heap` without scanning filtered rows.
-template <typename DataType, typename HeapC>
-Status
-AccumulateSortedValidIdsForChunk(const void* xq, size_t query_idx, const DataType* xb_normed_q, float q_inv_norm,
-                                 const void* xb, const float* valid_inv_norms, size_t dim,
-                                 faiss::MetricType faiss_metric_type, bool is_cosine, const int32_t* valid_public_ids,
-                                 size_t valid_count, size_t chunk_public_begin, SortedBruteForceTopK<HeapC>& heap) {
-    if (valid_count == 0) {
-        return Status::success;
-    }
-    switch (faiss_metric_type) {
-        case faiss::METRIC_L2: {
-            if constexpr (std::is_same_v<DataType, knowhere::fp32> || KnowhereLowPrecisionTypeCheck<DataType>::value) {
-                const auto* cur_q = static_cast<const DataType*>(xq) + dim * query_idx;
-                const auto* base = static_cast<const DataType*>(xb);
-                size_t i = 0;
-                for (; i + 4 <= valid_count; i += 4) {
-                    const size_t l0 = static_cast<size_t>(valid_public_ids[i + 0]) - chunk_public_begin;
-                    const size_t l1 = static_cast<size_t>(valid_public_ids[i + 1]) - chunk_public_begin;
-                    const size_t l2 = static_cast<size_t>(valid_public_ids[i + 2]) - chunk_public_begin;
-                    const size_t l3 = static_cast<size_t>(valid_public_ids[i + 3]) - chunk_public_begin;
-                    float d0, d1, d2, d3;
-                    if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-                        faiss::cppcontrib::knowhere::fvec_L2sqr_batch_4(cur_q, base + l0 * dim, base + l1 * dim,
-                                                                        base + l2 * dim, base + l3 * dim, dim, d0, d1,
-                                                                        d2, d3);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::fp16>) {
-                        faiss::cppcontrib::knowhere::fp16_vec_L2sqr_batch_4(cur_q, base + l0 * dim, base + l1 * dim,
-                                                                            base + l2 * dim, base + l3 * dim, dim, d0,
-                                                                            d1, d2, d3);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::bf16>) {
-                        faiss::cppcontrib::knowhere::bf16_vec_L2sqr_batch_4(cur_q, base + l0 * dim, base + l1 * dim,
-                                                                            base + l2 * dim, base + l3 * dim, dim, d0,
-                                                                            d1, d2, d3);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::int8>) {
-                        const auto* q8 = reinterpret_cast<const int8_t*>(cur_q);
-                        const auto* b8 = reinterpret_cast<const int8_t*>(base);
-                        faiss::cppcontrib::knowhere::int8_vec_L2sqr_batch_4(
-                            q8, b8 + l0 * dim, b8 + l1 * dim, b8 + l2 * dim, b8 + l3 * dim, dim, d0, d1, d2, d3);
-                    }
-                    heap.Add(d0, valid_public_ids[i + 0]);
-                    heap.Add(d1, valid_public_ids[i + 1]);
-                    heap.Add(d2, valid_public_ids[i + 2]);
-                    heap.Add(d3, valid_public_ids[i + 3]);
-                }
-                for (; i < valid_count; ++i) {
-                    const size_t loc = static_cast<size_t>(valid_public_ids[i]) - chunk_public_begin;
-                    float d = 0.0f;
-                    if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-                        d = faiss::cppcontrib::knowhere::fvec_L2sqr(cur_q, base + loc * dim, dim);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::fp16>) {
-                        d = faiss::cppcontrib::knowhere::fp16_vec_L2sqr(cur_q, base + loc * dim, dim);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::bf16>) {
-                        d = faiss::cppcontrib::knowhere::bf16_vec_L2sqr(cur_q, base + loc * dim, dim);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::int8>) {
-                        d = faiss::cppcontrib::knowhere::int8_vec_L2sqr(
-                            reinterpret_cast<const int8_t*>(cur_q), reinterpret_cast<const int8_t*>(base + loc * dim),
-                            dim);
-                    }
-                    heap.Add(d, valid_public_ids[i]);
-                }
-            } else {
-                LOG_KNOWHERE_ERROR_ << "Metric L2 not supported for current vector type";
-                return Status::faiss_inner_error;
-            }
-            break;
-        }
-        case faiss::METRIC_INNER_PRODUCT: {
-            if constexpr (std::is_same_v<DataType, knowhere::fp32> || KnowhereLowPrecisionTypeCheck<DataType>::value) {
-                const auto* cur_q = (is_cosine && xb_normed_q != nullptr)
-                                        ? xb_normed_q
-                                        : (static_cast<const DataType*>(xq) + dim * query_idx);
-                const auto* base = static_cast<const DataType*>(xb);
-                size_t i = 0;
-                for (; i + 4 <= valid_count; i += 4) {
-                    const size_t l0 = static_cast<size_t>(valid_public_ids[i + 0]) - chunk_public_begin;
-                    const size_t l1 = static_cast<size_t>(valid_public_ids[i + 1]) - chunk_public_begin;
-                    const size_t l2 = static_cast<size_t>(valid_public_ids[i + 2]) - chunk_public_begin;
-                    const size_t l3 = static_cast<size_t>(valid_public_ids[i + 3]) - chunk_public_begin;
-                    float d0, d1, d2, d3;
-                    if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-                        faiss::cppcontrib::knowhere::fvec_inner_product_batch_4(cur_q, base + l0 * dim, base + l1 * dim,
-                                                                                base + l2 * dim, base + l3 * dim, dim,
-                                                                                d0, d1, d2, d3);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::fp16>) {
-                        faiss::cppcontrib::knowhere::fp16_vec_inner_product_batch_4(
-                            cur_q, base + l0 * dim, base + l1 * dim, base + l2 * dim, base + l3 * dim, dim, d0, d1, d2,
-                            d3);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::bf16>) {
-                        faiss::cppcontrib::knowhere::bf16_vec_inner_product_batch_4(
-                            cur_q, base + l0 * dim, base + l1 * dim, base + l2 * dim, base + l3 * dim, dim, d0, d1, d2,
-                            d3);
-                    } else if constexpr (std::is_same_v<DataType, knowhere::int8>) {
-                        const auto* q8 = reinterpret_cast<const int8_t*>(cur_q);
-                        const auto* b8 = reinterpret_cast<const int8_t*>(base);
-                        faiss::cppcontrib::knowhere::int8_vec_inner_product_batch_4(
-                            q8, b8 + l0 * dim, b8 + l1 * dim, b8 + l2 * dim, b8 + l3 * dim, dim, d0, d1, d2, d3);
-                    }
-                    if (is_cosine) {
-                        if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-                            d0 *= valid_inv_norms[i + 0];
-                            d1 *= valid_inv_norms[i + 1];
-                            d2 *= valid_inv_norms[i + 2];
-                            d3 *= valid_inv_norms[i + 3];
-                        } else {
-                            d0 *= (q_inv_norm * valid_inv_norms[i + 0]);
-                            d1 *= (q_inv_norm * valid_inv_norms[i + 1]);
-                            d2 *= (q_inv_norm * valid_inv_norms[i + 2]);
-                            d3 *= (q_inv_norm * valid_inv_norms[i + 3]);
-                        }
-                    }
-                    heap.Add(d0, valid_public_ids[i + 0]);
-                    heap.Add(d1, valid_public_ids[i + 1]);
-                    heap.Add(d2, valid_public_ids[i + 2]);
-                    heap.Add(d3, valid_public_ids[i + 3]);
-                }
-                for (; i < valid_count; ++i) {
-                    const size_t loc = static_cast<size_t>(valid_public_ids[i]) - chunk_public_begin;
-                    float d = 0.0f;
-                    if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-                        d = faiss::cppcontrib::knowhere::fvec_inner_product(cur_q, base + loc * dim, dim);
-                        if (is_cosine) {
-                            d *= valid_inv_norms[i];
-                        }
-                    } else if constexpr (std::is_same_v<DataType, knowhere::fp16>) {
-                        d = faiss::cppcontrib::knowhere::fp16_vec_inner_product(cur_q, base + loc * dim, dim);
-                        if (is_cosine) {
-                            d *= (q_inv_norm * valid_inv_norms[i]);
-                        }
-                    } else if constexpr (std::is_same_v<DataType, knowhere::bf16>) {
-                        d = faiss::cppcontrib::knowhere::bf16_vec_inner_product(cur_q, base + loc * dim, dim);
-                        if (is_cosine) {
-                            d *= (q_inv_norm * valid_inv_norms[i]);
-                        }
-                    } else if constexpr (std::is_same_v<DataType, knowhere::int8>) {
-                        d = faiss::cppcontrib::knowhere::int8_vec_inner_product(
-                            reinterpret_cast<const int8_t*>(cur_q), reinterpret_cast<const int8_t*>(base + loc * dim),
-                            dim);
-                        if (is_cosine) {
-                            d *= (q_inv_norm * valid_inv_norms[i]);
-                        }
-                    }
-                    heap.Add(d, valid_public_ids[i]);
-                }
-            } else {
-                LOG_KNOWHERE_ERROR_ << (is_cosine ? "Metric COSINE" : "Metric IP")
-                                    << " not supported for current vector type";
-                return Status::faiss_inner_error;
-            }
-            break;
-        }
-        case faiss::METRIC_Jaccard: {
-            const size_t code_size = dim / 8;
-            const auto* cur_q = static_cast<const uint8_t*>(xq) + code_size * query_idx;
-            const auto* base = static_cast<const uint8_t*>(xb);
-            for (size_t i = 0; i < valid_count; ++i) {
-                const size_t loc = static_cast<size_t>(valid_public_ids[i]) - chunk_public_begin;
-                float d = 0.0f;
-                faiss::cppcontrib::knowhere::all_jaccard_distances(cur_q, base + loc * code_size, code_size, 1, 1, &d,
-                                                                   nullptr);
-                heap.Add(d, valid_public_ids[i]);
-            }
-            break;
-        }
-        case faiss::METRIC_Hamming: {
-            const size_t code_size = dim / 8;
-            const auto* cur_q = static_cast<const uint8_t*>(xq) + code_size * query_idx;
-            const auto* base = static_cast<const uint8_t*>(xb);
-            for (size_t i = 0; i < valid_count; ++i) {
-                const size_t loc = static_cast<size_t>(valid_public_ids[i]) - chunk_public_begin;
-                int32_t hd = 0;
-                faiss::cppcontrib::knowhere::all_hamming_distances(cur_q, base + loc * code_size, code_size, 1, 1, &hd,
-                                                                   nullptr);
-                heap.Add(static_cast<float>(hd), valid_public_ids[i]);
-            }
-            break;
-        }
-        default:
-            return Status::invalid_metric_type;
-    }
-    return Status::success;
 }
 
 void
@@ -555,9 +338,10 @@ template <typename DataType>
 Status
 brute_force_dense_impl(const void* xq, size_t query_idx, const void* xb, const float* inv_norms, int64_t* cur_labels,
                        float* cur_distances, size_t dim, size_t nb, size_t topk, faiss::MetricType faiss_metric_type,
-                       const BitsetView& bitset, bool is_cosine) {
+                       const BitsetView& bitset, bool is_cosine, const faiss::IDSelector* override_selector = nullptr) {
     BitsetViewIDSelector bw_idselector(bitset);
-    faiss::IDSelector* id_selector = (bitset.empty()) ? nullptr : &bw_idselector;
+    faiss::IDSelector* id_selector = override_selector != nullptr ? const_cast<faiss::IDSelector*>(override_selector)
+                                                                  : ((bitset.empty()) ? nullptr : &bw_idselector);
     switch (faiss_metric_type) {
         case faiss::METRIC_L2: {
             auto cur_query = static_cast<const DataType*>(xq) + dim * query_idx;
@@ -936,88 +720,24 @@ BruteForceSearchWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr quer
         faiss::MetricType faiss_metric_type = result.value();
         bool is_cosine = IsMetricType(metric_str, metric::COSINE);
 
-        if (bitset.enumerable() && CanEnumerateSortedBruteForceMetric(faiss_metric_type) && xb_id_offset >= 0) {
-            const int32_t* all_valid = bitset.sorted_valid_ids();
-            const size_t all_valid_cnt = bitset.sorted_valid_count();
-            const size_t pub_begin = static_cast<size_t>(xb_id_offset);
-            const size_t pub_end = pub_begin + static_cast<size_t>(nb);
-            const int32_t* begin_it = all_valid;
-            const int32_t* end_it = all_valid;
-            if (all_valid_cnt > 0 && pub_begin <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-                begin_it = std::lower_bound(all_valid, all_valid + all_valid_cnt, static_cast<int32_t>(pub_begin));
-                const int32_t clamp_end = pub_end > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-                                              ? std::numeric_limits<int32_t>::max()
-                                              : static_cast<int32_t>(pub_end);
-                end_it = (pub_end > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-                             ? (all_valid + all_valid_cnt)
-                             : std::lower_bound(begin_it, all_valid + all_valid_cnt, clamp_end);
-            }
-            const size_t slice_cnt = static_cast<size_t>(end_it - begin_it);
-
-            std::vector<float> valid_inv_norms;
-            if (is_cosine && slice_cnt > 0) {
-                valid_inv_norms.resize(slice_cnt);
-                const auto* base_ptr = static_cast<const DataType*>(xb);
-                for (size_t idx = 0; idx < slice_cnt; ++idx) {
-                    const size_t loc = static_cast<size_t>(begin_it[idx]) - pub_begin;
-                    valid_inv_norms[idx] = ComputeSingleInvNorm<DataType>(base_ptr + loc * dim, dim);
-                }
-            }
-
-            const bool larger_is_closer = (faiss_metric_type == faiss::METRIC_INNER_PRODUCT);
-            auto pool = ThreadPool::GetGlobalSearchThreadPool();
-            std::vector<folly::Future<Status>> futs;
-            futs.reserve(nq);
-            for (int i = 0; i < nq; ++i) {
-                futs.emplace_back(pool->push([&, q_idx = i] {
-                    knowhere::checkCancellation(op_context);
-                    ThreadPool::ScopedSearchOmpSetter setter(1);
-                    auto* cur_labels = ids + topk * q_idx;
-                    auto* cur_distances = dis + topk * q_idx;
-
-                    std::unique_ptr<DataType[]> normed_q;
-                    float q_inv_norm = 1.0f;
-                    if (is_cosine) {
-                        const auto* raw_q = static_cast<const DataType*>(xq) + dim * q_idx;
-                        if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-                            normed_q = CopyAndNormalizeVecs(raw_q, 1, dim);
-                        } else if constexpr (KnowhereLowPrecisionTypeCheck<DataType>::value) {
-                            q_inv_norm = ComputeSingleInvNorm<DataType>(raw_q, dim);
-                            if constexpr (std::is_same_v<DataType, knowhere::int8>) {
-                                const float q_norm = std::sqrt(faiss::cppcontrib::knowhere::int8_vec_norm_L2sqr(
-                                    reinterpret_cast<const int8_t*>(raw_q), dim));
-                                q_inv_norm = (q_norm == 0.0f) ? 1.0f : 1.0f / q_norm;
-                            }
-                        }
-                    }
-
-                    if (larger_is_closer) {
-                        using C = faiss::CMin<float, int64_t>;
-                        SortedBruteForceTopK<C> heap(topk, cur_distances, cur_labels);
-                        RETURN_IF_ERROR((AccumulateSortedValidIdsForChunk<DataType, C>(
-                            xq, q_idx, normed_q.get(), q_inv_norm, xb, valid_inv_norms.data(), dim, faiss_metric_type,
-                            is_cosine, begin_it, slice_cnt, pub_begin, heap)));
-                        heap.Finalize(C::neutral());
-                    } else {
-                        using C = faiss::CMax<float, int64_t>;
-                        SortedBruteForceTopK<C> heap(topk, cur_distances, cur_labels);
-                        RETURN_IF_ERROR((AccumulateSortedValidIdsForChunk<DataType, C>(
-                            xq, q_idx, nullptr, 1.0f, xb, nullptr, dim, faiss_metric_type, false, begin_it, slice_cnt,
-                            pub_begin, heap)));
-                        heap.Finalize(C::neutral());
-                    }
-                    return Status::success;
-                }));
-            }
-            return WaitAllSuccess(futs);
+        const bool use_array_sel =
+            bitset.enumerable() && CanEnumerateSortedBruteForceMetric(faiss_metric_type) && xb_id_offset >= 0;
+        std::vector<faiss::idx_t> local_valid_ids;
+        const faiss::idx_t dummy_id = 0;
+        if (use_array_sel) {
+            BuildChunkLocalValidIds(bitset, static_cast<size_t>(xb_id_offset), static_cast<size_t>(nb),
+                                    local_valid_ids);
+        } else {
+            PrepareBitsetForInternalRange(bitset, nb, static_cast<size_t>(xb_id_offset));
         }
-
-        PrepareBitsetForInternalRange(bitset, nb, static_cast<size_t>(xb_id_offset));
+        faiss::IDSelectorArray arr_sel(local_valid_ids.size(),
+                                       local_valid_ids.empty() ? &dummy_id : local_valid_ids.data());
 
         auto labels = ids;
         auto distances = dis;
 
-        std::unique_ptr<float[]> inv_norms = is_cosine ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
+        std::unique_ptr<float[]> inv_norms =
+            (is_cosine && !use_array_sel) ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
         auto pool = ThreadPool::GetGlobalSearchThreadPool();
         std::vector<folly::Future<Status>> futs;
         futs.reserve(nq);
@@ -1027,9 +747,9 @@ BruteForceSearchWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr quer
                 ThreadPool::ScopedSearchOmpSetter setter(1);
                 auto cur_labels = labels + topk * index;
                 auto cur_distances = distances + topk * index;
-                RETURN_IF_ERROR(brute_force_dense_impl<DataType>(xq, index, xb, inv_norms.get(), cur_labels,
-                                                                 cur_distances, dim, nb, topk, faiss_metric_type,
-                                                                 bitset, is_cosine));
+                RETURN_IF_ERROR(brute_force_dense_impl<DataType>(
+                    xq, index, xb, inv_norms.get(), cur_labels, cur_distances, dim, nb, topk, faiss_metric_type, bitset,
+                    is_cosine, use_array_sel ? &arr_sel : nullptr));
 
                 return Status::success;
             }));
@@ -1117,124 +837,30 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
             larger_is_closer = false;
         }
 
-        if (bitset.enumerable() && CanEnumerateSortedBruteForceMetric(faiss_metric_type) && xb_id_offset >= 0) {
-            const int32_t* all_valid = bitset.sorted_valid_ids();
-            const size_t all_valid_cnt = bitset.sorted_valid_count();
-            const size_t base_pub_begin = static_cast<size_t>(xb_id_offset);
-
-            struct ChunkSlice {
-                int chunk_idx;
-                size_t chunk_pub_begin;
-                const int32_t* ids;
-                size_t count;
-                size_t norm_offset;
-            };
-            std::vector<ChunkSlice> active_chunks;
-            size_t total_active_valid = 0;
-            if (all_valid_cnt > 0 && base_pub_begin <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-                const int32_t* cur =
-                    std::lower_bound(all_valid, all_valid + all_valid_cnt, static_cast<int32_t>(base_pub_begin));
-                const int32_t* const valid_end = all_valid + all_valid_cnt;
-                for (int chunk_idx = 0; chunk_idx < num_chunk && cur < valid_end; ++chunk_idx) {
-                    const size_t c_begin = base_pub_begin + chunk_lims[chunk_idx];
-                    const size_t c_end = base_pub_begin + chunk_lims[chunk_idx + 1];
-                    if (c_begin > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-                        break;
-                    }
-                    const int32_t* c_it_begin = (static_cast<size_t>(*cur) < c_begin)
-                                                    ? std::lower_bound(cur, valid_end, static_cast<int32_t>(c_begin))
-                                                    : cur;
-                    const int32_t* c_it_end =
-                        (c_end > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-                            ? valid_end
-                            : std::lower_bound(c_it_begin, valid_end, static_cast<int32_t>(c_end));
-                    const size_t cnt = static_cast<size_t>(c_it_end - c_it_begin);
-                    if (cnt > 0) {
-                        active_chunks.push_back({chunk_idx, c_begin, c_it_begin, cnt, total_active_valid});
-                        total_active_valid += cnt;
-                    }
-                    cur = c_it_end;
-                }
-            }
-
-            std::vector<float> valid_inv_norms;
-            if (is_cosine && total_active_valid > 0) {
-                valid_inv_norms.resize(total_active_valid);
-                const auto* chunks_ptr = static_cast<const DataType* const*>(base_tensor);
-                for (const auto& cs : active_chunks) {
-                    const DataType* chunk_xb = chunks_ptr[cs.chunk_idx];
-                    for (size_t idx = 0; idx < cs.count; ++idx) {
-                        const size_t loc = static_cast<size_t>(cs.ids[idx]) - cs.chunk_pub_begin;
-                        valid_inv_norms[cs.norm_offset + idx] =
-                            ComputeSingleInvNorm<DataType>(chunk_xb + loc * dim, dim);
-                    }
-                }
-            }
-
-            auto pool = ThreadPool::GetGlobalSearchThreadPool();
-            std::vector<folly::Future<Status>> futs;
-            futs.reserve(nq);
-            for (int i = 0; i < nq; ++i) {
-                futs.emplace_back(pool->push([&, query_idx = i] {
-                    knowhere::checkCancellation(op_context);
-                    ThreadPool::ScopedSearchOmpSetter setter(1);
-                    auto* cur_labels = ids + k * query_idx;
-                    auto* cur_distances = dis + k * query_idx;
-
-                    std::unique_ptr<DataType[]> normed_q;
-                    float q_inv_norm = 1.0f;
-                    if (is_cosine) {
-                        const auto* raw_q = static_cast<const DataType*>(xq) + dim * query_idx;
-                        if constexpr (std::is_same_v<DataType, knowhere::fp32>) {
-                            normed_q = CopyAndNormalizeVecs(raw_q, 1, dim);
-                        } else if constexpr (KnowhereLowPrecisionTypeCheck<DataType>::value) {
-                            q_inv_norm = ComputeSingleInvNorm<DataType>(raw_q, dim);
-                            if constexpr (std::is_same_v<DataType, knowhere::int8>) {
-                                const float q_norm = std::sqrt(faiss::cppcontrib::knowhere::int8_vec_norm_L2sqr(
-                                    reinterpret_cast<const int8_t*>(raw_q), dim));
-                                q_inv_norm = (q_norm == 0.0f) ? 1.0f : 1.0f / q_norm;
-                            }
-                        }
-                    }
-
-                    const auto* chunks_ptr = static_cast<const DataType* const*>(base_tensor);
-                    if (larger_is_closer) {
-                        using C = faiss::CMin<float, int64_t>;
-                        SortedBruteForceTopK<C> heap(k, cur_distances, cur_labels);
-                        for (const auto& cs : active_chunks) {
-                            const float* cs_norms = is_cosine ? (valid_inv_norms.data() + cs.norm_offset) : nullptr;
-                            RETURN_IF_ERROR((AccumulateSortedValidIdsForChunk<DataType, C>(
-                                xq, query_idx, normed_q.get(), q_inv_norm, chunks_ptr[cs.chunk_idx], cs_norms, dim,
-                                faiss_metric_type, is_cosine, cs.ids, cs.count, cs.chunk_pub_begin, heap)));
-                        }
-                        heap.Finalize(std::numeric_limits<float>::min());
-                    } else {
-                        using C = faiss::CMax<float, int64_t>;
-                        SortedBruteForceTopK<C> heap(k, cur_distances, cur_labels);
-                        for (const auto& cs : active_chunks) {
-                            RETURN_IF_ERROR((AccumulateSortedValidIdsForChunk<DataType, C>(
-                                xq, query_idx, nullptr, 1.0f, chunks_ptr[cs.chunk_idx], nullptr, dim, faiss_metric_type,
-                                false, cs.ids, cs.count, cs.chunk_pub_begin, heap)));
-                        }
-                        heap.Finalize(std::numeric_limits<float>::max());
-                    }
-                    return Status::success;
-                }));
-            }
-            return WaitAllSuccess(futs);
-        }
-
-        std::unique_ptr<float[]> inv_norms = is_cosine ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
-        if (bitset.is_sorted_list()) {
-            bitset.EnsureDense();
-        }
+        const bool use_array_sel =
+            bitset.enumerable() && CanEnumerateSortedBruteForceMetric(faiss_metric_type) && xb_id_offset >= 0;
+        std::unique_ptr<float[]> inv_norms =
+            (is_cosine && !use_array_sel) ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
         std::vector<BitsetView> chunk_bitsets(num_chunk);
-        for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
-            auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
-            chunk_bitsets[chunk_idx] = bitset;
-            RETURN_IF_ERROR(UseOutIdsWindow(chunk_bitsets[chunk_idx], chunk_lims[chunk_idx], num_base_vectors));
-            PrepareBitsetForInternalRange(chunk_bitsets[chunk_idx], num_base_vectors,
-                                          xb_id_offset + chunk_lims[chunk_idx]);
+        std::vector<std::vector<faiss::idx_t>> chunk_valid_ids(use_array_sel ? num_chunk : 0);
+        if (use_array_sel) {
+            for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
+                const auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
+                chunk_bitsets[chunk_idx] = bitset;
+                BuildChunkLocalValidIds(bitset, static_cast<size_t>(xb_id_offset) + chunk_lims[chunk_idx],
+                                        num_base_vectors, chunk_valid_ids[chunk_idx]);
+            }
+        } else {
+            if (bitset.is_sorted_list()) {
+                bitset.EnsureDense();
+            }
+            for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
+                auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
+                chunk_bitsets[chunk_idx] = bitset;
+                RETURN_IF_ERROR(UseOutIdsWindow(chunk_bitsets[chunk_idx], chunk_lims[chunk_idx], num_base_vectors));
+                PrepareBitsetForInternalRange(chunk_bitsets[chunk_idx], num_base_vectors,
+                                              xb_id_offset + chunk_lims[chunk_idx]);
+            }
         }
 
         auto pool = ThreadPool::GetGlobalSearchThreadPool();
@@ -1250,6 +876,9 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
                 std::priority_queue<DistId, std::vector<DistId>, std::less<>> maxheap;
 
                 for (int chunk_idx = 0; chunk_idx < num_chunk; chunk_idx++) {
+                    if (use_array_sel && chunk_valid_ids[chunk_idx].empty()) {
+                        continue;
+                    }
                     const DataType* xb = (static_cast<const DataType* const*>(base_tensor))[chunk_idx];
                     auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
                     // reset tmp buffers for this chunk (faiss may not fully overwrite when nb < k)
@@ -1259,10 +888,13 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
 
                     const auto& chunk_bitset = chunk_bitsets[chunk_idx];
                     auto chunk_inv_norms = inv_norms == nullptr ? nullptr : inv_norms.get() + chunk_lims[chunk_idx];
+                    faiss::IDSelectorArray chunk_arr_sel(use_array_sel ? chunk_valid_ids[chunk_idx].size() : 0,
+                                                         use_array_sel ? chunk_valid_ids[chunk_idx].data() : nullptr);
 
                     RETURN_IF_ERROR(brute_force_dense_impl<DataType>(
                         xq, query_idx, xb, chunk_inv_norms, tmp_labels.data(), tmp_distances.data(), dim,
-                        num_base_vectors, k, faiss_metric_type, chunk_bitset, is_cosine));
+                        num_base_vectors, k, faiss_metric_type, chunk_bitset, is_cosine,
+                        use_array_sel ? &chunk_arr_sel : nullptr));
 
                     // merge chunk-topk results to heap
                     for (int j = 0; j < k; j++) {

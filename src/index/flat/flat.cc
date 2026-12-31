@@ -14,9 +14,7 @@
 #include "faiss/cppcontrib/knowhere/IndexCosine.h"
 #include "faiss/cppcontrib/knowhere/IndexFlat.h"
 #include "faiss/cppcontrib/knowhere/index_io.h"
-#include "faiss/cppcontrib/knowhere/utils/binary_distances.h"
 #include "faiss/impl/AuxIndexStructures.h"
-#include "faiss/utils/Heap.h"
 #include "index/flat/flat_config.h"
 #include "io/memory_io.h"
 #include "knowhere/bitsetview_idselector.h"
@@ -100,15 +98,36 @@ class FlatIndexNode : public IndexNode {
         BitsetView working_bitset = bitset;
         if (working_bitset.is_sorted_list()) {
             bool can_enumerate = working_bitset.enumerable();
-            if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryFlat>) {
-                if (index_->metric_type != faiss::METRIC_Hamming && index_->metric_type != faiss::METRIC_Jaccard) {
-                    can_enumerate = false;
-                }
+            if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
+                can_enumerate = can_enumerate && (index_->metric_type == faiss::METRIC_L2 ||
+                                                  index_->metric_type == faiss::METRIC_INNER_PRODUCT);
+            } else if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryFlat>) {
+                can_enumerate = can_enumerate && (index_->metric_type == faiss::METRIC_Hamming ||
+                                                  index_->metric_type == faiss::METRIC_Jaccard);
             }
             if (!can_enumerate) {
                 working_bitset.EnsureDense();
             }
         }
+
+        std::vector<faiss::idx_t> valid_ids;
+        const faiss::idx_t dummy_id = 0;
+        if (working_bitset.enumerable()) {
+            const int32_t* src = working_bitset.sorted_valid_ids();
+            const size_t cnt = working_bitset.sorted_valid_count();
+            const size_t ntotal = static_cast<size_t>(index_->ntotal);
+            const size_t limit =
+                (cnt == 0 || ntotal == 0)
+                    ? 0
+                    : (ntotal > static_cast<size_t>(std::numeric_limits<int32_t>::max())
+                           ? cnt
+                           : static_cast<size_t>(std::lower_bound(src, src + cnt, static_cast<int32_t>(ntotal)) - src));
+            valid_ids.resize(limit);
+            for (size_t i = 0; i < limit; ++i) {
+                valid_ids[i] = static_cast<faiss::idx_t>(src[i]);
+            }
+        }
+        faiss::IDSelectorArray arr_idselector(valid_ids.size(), valid_ids.empty() ? &dummy_id : valid_ids.data());
 
         auto len = k * nq;
         int64_t* ids = nullptr;
@@ -116,161 +135,6 @@ class FlatIndexNode : public IndexNode {
         try {
             ids = new (std::nothrow) int64_t[len];
             distances = new (std::nothrow) float[len];
-
-            if (working_bitset.enumerable()) {
-                const int32_t* all_valid = working_bitset.sorted_valid_ids();
-                const size_t all_valid_cnt = working_bitset.sorted_valid_count();
-                const size_t ntotal = static_cast<size_t>(index_->ntotal);
-                const int32_t* valid_end = all_valid;
-                if (all_valid_cnt > 0 && ntotal > 0) {
-                    valid_end =
-                        (ntotal > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-                            ? (all_valid + all_valid_cnt)
-                            : std::lower_bound(all_valid, all_valid + all_valid_cnt, static_cast<int32_t>(ntotal));
-                }
-                const size_t valid_cnt = static_cast<size_t>(valid_end - all_valid);
-
-                std::vector<folly::Future<folly::Unit>> futs;
-                futs.reserve(nq);
-                for (int i = 0; i < nq; ++i) {
-                    futs.emplace_back(search_pool_->push([&, q_idx = i] {
-                        knowhere::checkCancellation(op_context);
-                        ThreadPool::ScopedSearchOmpSetter setter(1);
-                        auto* cur_ids = ids + k * q_idx;
-                        auto* cur_dis = distances + k * q_idx;
-                        const size_t topk = static_cast<size_t>(k);
-
-                        auto push_to_heap = []<typename C>(size_t topk_cap, size_t& filled, float* vals,
-                                                           int64_t* out_ids, float dis, int64_t id) {
-                            if (topk_cap == 0) {
-                                return;
-                            }
-                            if (filled < topk_cap) {
-                                faiss::heap_push<C>(++filled, vals, out_ids, dis, id);
-                            } else if (C::cmp(vals[0], dis)) {
-                                faiss::heap_replace_top<C>(topk_cap, vals, out_ids, dis, id);
-                            }
-                        };
-                        auto finalize_heap = []<typename C>(size_t topk_cap, size_t filled, float* vals,
-                                                            int64_t* out_ids) {
-                            if (filled > 0) {
-                                faiss::heap_reorder<C>(filled, vals, out_ids);
-                            }
-                            for (size_t j = filled; j < topk_cap; ++j) {
-                                out_ids[j] = -1;
-                                vals[j] = C::neutral();
-                            }
-                        };
-
-                        if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
-                            const auto* cur_query = static_cast<const float*>(x) + dim * q_idx;
-                            std::unique_ptr<float[]> copied_query;
-                            const float* inv_norms = nullptr;
-                            if (is_cosine) {
-                                copied_query = CopyAndNormalizeVecs(cur_query, 1, dim);
-                                cur_query = copied_query.get();
-                                if (const auto* cos_idx =
-                                        dynamic_cast<const faiss::cppcontrib::knowhere::HasInverseL2Norms*>(
-                                            index_.get())) {
-                                    inv_norms = cos_idx->get_inverse_l2_norms();
-                                }
-                            }
-                            const float* xb = index_->get_xb();
-                            const size_t d = static_cast<size_t>(dim);
-                            if (index_->metric_type == faiss::METRIC_L2) {
-                                using C = faiss::CMax<float, int64_t>;
-                                size_t filled = 0;
-                                size_t idx = 0;
-                                for (; idx + 4 <= valid_cnt; idx += 4) {
-                                    const size_t i0 = static_cast<size_t>(all_valid[idx + 0]);
-                                    const size_t i1 = static_cast<size_t>(all_valid[idx + 1]);
-                                    const size_t i2 = static_cast<size_t>(all_valid[idx + 2]);
-                                    const size_t i3 = static_cast<size_t>(all_valid[idx + 3]);
-                                    float d0, d1, d2, d3;
-                                    faiss::cppcontrib::knowhere::fvec_L2sqr_batch_4(cur_query, xb + i0 * d, xb + i1 * d,
-                                                                                    xb + i2 * d, xb + i3 * d, d, d0, d1,
-                                                                                    d2, d3);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d0, i0);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d1, i1);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d2, i2);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d3, i3);
-                                }
-                                for (; idx < valid_cnt; ++idx) {
-                                    const size_t id = static_cast<size_t>(all_valid[idx]);
-                                    const float dis =
-                                        faiss::cppcontrib::knowhere::fvec_L2sqr(cur_query, xb + id * d, d);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, dis, id);
-                                }
-                                finalize_heap.template operator()<C>(topk, filled, cur_dis, cur_ids);
-                            } else {
-                                using C = faiss::CMin<float, int64_t>;
-                                size_t filled = 0;
-                                size_t idx = 0;
-                                for (; idx + 4 <= valid_cnt; idx += 4) {
-                                    const size_t i0 = static_cast<size_t>(all_valid[idx + 0]);
-                                    const size_t i1 = static_cast<size_t>(all_valid[idx + 1]);
-                                    const size_t i2 = static_cast<size_t>(all_valid[idx + 2]);
-                                    const size_t i3 = static_cast<size_t>(all_valid[idx + 3]);
-                                    float d0, d1, d2, d3;
-                                    faiss::cppcontrib::knowhere::fvec_inner_product_batch_4(
-                                        cur_query, xb + i0 * d, xb + i1 * d, xb + i2 * d, xb + i3 * d, d, d0, d1, d2,
-                                        d3);
-                                    if (inv_norms != nullptr) {
-                                        d0 *= inv_norms[i0];
-                                        d1 *= inv_norms[i1];
-                                        d2 *= inv_norms[i2];
-                                        d3 *= inv_norms[i3];
-                                    }
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d0, i0);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d1, i1);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d2, i2);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, d3, i3);
-                                }
-                                for (; idx < valid_cnt; ++idx) {
-                                    const size_t id = static_cast<size_t>(all_valid[idx]);
-                                    float dis =
-                                        faiss::cppcontrib::knowhere::fvec_inner_product(cur_query, xb + id * d, d);
-                                    if (inv_norms != nullptr) {
-                                        dis *= inv_norms[id];
-                                    }
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, dis, id);
-                                }
-                                finalize_heap.template operator()<C>(topk, filled, cur_dis, cur_ids);
-                            }
-                        }
-                        if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryFlat>) {
-                            using C = faiss::CMax<float, int64_t>;
-                            const size_t code_size = static_cast<size_t>((dim + 7) / 8);
-                            const auto* cur_q = static_cast<const uint8_t*>(x) + q_idx * code_size;
-                            const uint8_t* xb = index_->xb.data();
-                            size_t filled = 0;
-                            if (index_->metric_type == faiss::METRIC_Hamming) {
-                                for (size_t idx = 0; idx < valid_cnt; ++idx) {
-                                    const size_t id = static_cast<size_t>(all_valid[idx]);
-                                    int32_t hd = 0;
-                                    faiss::cppcontrib::knowhere::all_hamming_distances(cur_q, xb + id * code_size,
-                                                                                       code_size, 1, 1, &hd, nullptr);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids,
-                                                                        static_cast<float>(hd), id);
-                                }
-                            } else {
-                                for (size_t idx = 0; idx < valid_cnt; ++idx) {
-                                    const size_t id = static_cast<size_t>(all_valid[idx]);
-                                    float jd = 0.0f;
-                                    faiss::cppcontrib::knowhere::all_jaccard_distances(cur_q, xb + id * code_size,
-                                                                                       code_size, 1, 1, &jd, nullptr);
-                                    push_to_heap.template operator()<C>(topk, filled, cur_dis, cur_ids, jd, id);
-                                }
-                            }
-                            finalize_heap.template operator()<C>(topk, filled, cur_dis, cur_ids);
-                        }
-                    }));
-                }
-                WaitAllSuccess(futs);
-                auto res = GenResultDataSet(nq, k, ids, distances);
-                MapSearchResultIdsToOutIds(res);
-                return res;
-            }
 
             std::vector<folly::Future<folly::Unit>> futs;
             futs.reserve(nq);
@@ -283,7 +147,10 @@ class FlatIndexNode : public IndexNode {
                     auto cur_dis = distances + k * index;
 
                     BitsetViewIDSelector bw_idselector(working_bitset);
-                    faiss::IDSelector* id_selector = (working_bitset.empty()) ? nullptr : &bw_idselector;
+                    faiss::IDSelector* id_selector =
+                        working_bitset.enumerable()
+                            ? static_cast<faiss::IDSelector*>(&arr_idselector)
+                            : (working_bitset.empty() ? nullptr : static_cast<faiss::IDSelector*>(&bw_idselector));
 
                     if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
                         auto cur_query = static_cast<const DataType*>(x) + dim * index;

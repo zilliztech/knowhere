@@ -780,6 +780,24 @@ TEST_CASE("BitsetView sorted-list count_filtered_bits, PrepareBitset, BruteForce
                 REQUIRE(res_sorted.value()->GetDistance()[i] ==
                         Catch::Approx(res_dense.value()->GetDistance()[i]).margin(1e-5F));
             }
+
+            // Also verify fp16, bf16, and int8 BruteForce IDSelectorArray enumeration paths.
+            auto check_typed_bf = [&]<typename T>() {
+                auto t_base = knowhere::ConvertToDataTypeIfNeeded<T>(base_ds);
+                auto t_query = knowhere::ConvertToDataTypeIfNeeded<T>(query_ds);
+                auto ts = knowhere::BruteForce::Search<T>(t_base, t_query, conf, sorted_view, nullptr);
+                auto td = knowhere::BruteForce::Search<T>(t_base, t_query, conf, dense_view, nullptr);
+                REQUIRE(ts.has_value());
+                REQUIRE(td.has_value());
+                REQUIRE(sorted_view.is_sorted_list());
+                for (int i = 0; i < nq * 4; ++i) {
+                    REQUIRE(ts.value()->GetIds()[i] == td.value()->GetIds()[i]);
+                    REQUIRE(ts.value()->GetDistance()[i] == Catch::Approx(td.value()->GetDistance()[i]).margin(1e-3F));
+                }
+            };
+            check_typed_bf.template operator()<knowhere::fp16>();
+            check_typed_bf.template operator()<knowhere::bf16>();
+            check_typed_bf.template operator()<knowhere::int8>();
         }
 
         // Chunked offset window (xb_id_offset > 0) and empty valid set (valid_count == 0).
