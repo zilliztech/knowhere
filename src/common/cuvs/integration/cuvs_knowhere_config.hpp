@@ -19,6 +19,7 @@
 #include <string>
 
 #include "common/cuvs/proto/cuvs_index_kind.hpp"
+#include "knowhere/comp/index_param.h"
 
 namespace cuvs_knowhere {
 // This struct includes all parameters that may be passed to underlying cuVS
@@ -34,6 +35,11 @@ struct cuvs_knowhere_config {
     bool add_data_on_build = true;
     bool cache_dataset_on_device = false;
     float refine_ratio = 1.0f;
+
+    bool
+    is_similarity() const {
+        return metric_type == knowhere::metric::IP || metric_type == knowhere::metric::COSINE;
+    }
 
     // Shared IVF Parameters
     std::optional<int> nlist = std::nullopt;

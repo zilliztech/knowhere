@@ -800,4 +800,26 @@ TEST_CASE("Test GPU cuVS indexes pad filtered results", "[search][gpu][cuvs]") {
         }
     }
 }
+
+TEST_CASE("cuVS preserves negative similarities", "[search][gpu][cuvs]") {
+    for (const std::string metric : {knowhere::metric::IP, knowhere::metric::COSINE}) {
+        CAPTURE(metric);
+        float data[] = {-1, 0, -0.5f, 0.5f};
+        float query[] = {1, 0};
+        knowhere::Json config{
+            {knowhere::meta::DIM, 2}, {knowhere::meta::METRIC_TYPE, metric}, {knowhere::meta::TOPK, 2}};
+        auto index = knowhere::IndexFactory::Instance()
+                         .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_CUVS_BRUTEFORCE, GenTestVersionList())
+                         .value();
+        REQUIRE(index.Build(knowhere::GenDataSet(2, 2, data), config) == knowhere::Status::success);
+        auto result = index.Search(knowhere::GenDataSet(1, 2, query), config, nullptr);
+        REQUIRE(result.has_value());
+        const auto* ids = result.value()->GetIds();
+        const auto* scores = result.value()->GetDistance();
+        REQUIRE(ids[0] == 1);
+        REQUIRE(ids[1] == 0);
+        CHECK(scores[0] == Catch::Approx(metric == knowhere::metric::IP ? -0.5f : -0.70710678f));
+        CHECK(scores[1] == Catch::Approx(-1.0f));
+    }
+}
 #endif
