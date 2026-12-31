@@ -18,6 +18,7 @@
 #define GPU_CUVS_H
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -28,6 +29,7 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/cuvs/integration/cuvs_knowhere_config.hpp"
@@ -70,6 +72,37 @@ template <>
 struct KnowhereConfigType<cuvs_proto::cuvs_index_kind::cagra> {
     using Type = GpuCuvsCagraConfig;
 };
+
+inline void
+SortCuvsIvfResults(int64_t* ids, float* scores, int64_t rows, int k, bool similarity) {
+    using Hit = std::pair<int64_t, float>;
+    const auto before = [similarity](const Hit& a, const Hit& b) {
+        if (a.first < 0 || b.first < 0) {
+            return a.first >= 0;
+        }
+        if (std::isnan(a.second) || std::isnan(b.second)) {
+            return !std::isnan(a.second);
+        }
+        return similarity ? a.second > b.second : a.second < b.second;
+    };
+    std::vector<Hit> hits;
+    for (int64_t row = 0; row < rows; ++row, ids += k, scores += k) {
+        int i = 1;
+        for (; i < k && !before({ids[i], scores[i]}, {ids[i - 1], scores[i - 1]}); ++i) {
+        }
+        if (i >= k) {
+            continue;
+        }
+        hits.resize(k);
+        for (int j = 0; j < k; ++j) {
+            hits[j] = {ids[j], scores[j]};
+        }
+        std::stable_sort(hits.begin(), hits.end(), before);
+        for (int j = 0; j < k; ++j) {
+            std::tie(ids[j], scores[j]) = hits[j];
+        }
+    }
+}
 
 template <typename DataType, cuvs_proto::cuvs_index_kind K>
 struct GpuCuvsIndexNode : public IndexNode {
@@ -184,6 +217,12 @@ struct GpuCuvsIndexNode : public IndexNode {
                 std::this_thread::yield();
                 index_->synchronize();
                 auto res = GenResultDataSet(rows, cuvs_cfg.k, std::get<0>(search_result), std::get<1>(search_result));
+                if constexpr (K == cuvs_proto::cuvs_index_kind::ivf_flat || K == cuvs_proto::cuvs_index_kind::ivf_pq) {
+                    // cuVS does not guarantee sorted IVF results. Sort each query's results according to the metric.
+                    // TODO: Remove this sort once cuVS guarantees ordered IVF results (NVIDIA/cuvs#317).
+                    SortCuvsIvfResults(std::get<0>(search_result), std::get<1>(search_result), rows, cuvs_cfg.k,
+                                       cuvs_cfg.is_similarity());
+                }
                 MapSearchResultIdsToOutIds(res);
                 return res;
             } catch (const std::exception& e) {
