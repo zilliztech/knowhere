@@ -599,9 +599,24 @@ class BitsetView {
     void
     count_filtered_bits_impl_(size_t bit_offset, size_t bit_count, bool has_valid_bitmap, ValidByteAt valid_byte_at,
                               ValidWordAt valid_word_at) {
-        if (enumerable() && bit_offset == 0 && bit_count >= num_bits_ && !has_valid_bitmap) {
-            set_vector_count(num_bits_);
-            set_filter_count(num_bits_ - sorted_valid_count_);
+        if (enumerable() && bit_offset == 0 && !has_valid_bitmap) {
+            if (num_bits_ == 0 || bit_count == 0) {
+                set_vector_count(0);
+                set_filter_count(0);
+                return;
+            }
+            const size_t count_bits = std::min(bit_count, num_bits_);
+            const size_t valid_in_prefix =
+                (count_bits >= num_bits_ || sorted_valid_count_ == 0 || sorted_valid_ids_ == nullptr)
+                    ? (count_bits >= num_bits_ ? sorted_valid_count_ : 0)
+                    : static_cast<size_t>(
+                          std::lower_bound(sorted_valid_ids_, sorted_valid_ids_ + sorted_valid_count_,
+                                           count_bits > static_cast<size_t>(std::numeric_limits<int32_t>::max())
+                                               ? std::numeric_limits<int32_t>::max()
+                                               : static_cast<int32_t>(count_bits)) -
+                          sorted_valid_ids_);
+            set_vector_count(count_bits);
+            set_filter_count(count_bits - valid_in_prefix);
             return;
         }
         EnsureDense();

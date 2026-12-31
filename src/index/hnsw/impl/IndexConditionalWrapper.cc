@@ -39,6 +39,16 @@ WhetherPerformBruteForceSearch(const faiss::Index* index, const BaseConfig& cfg,
         return std::nullopt;
     }
 
+    if (bitset.enumerable()) {
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
+        if (bitset.size() > 0) {
+            double ratio = (static_cast<double>(bitset.count())) / bitset.size();
+            knowhere::knowhere_hnsw_bitset_ratio.Observe(ratio);
+        }
+#endif
+        return true;
+    }
+
     // decide
     const auto k = cfg.k.value();
 
@@ -70,6 +80,16 @@ WhetherPerformBruteForceRangeSearch(const faiss::Index* index, const FaissHnswCo
     // check if parameters have all we need
     if (!cfg.ef.has_value() || index == nullptr) {
         return std::nullopt;
+    }
+
+    if (bitset.enumerable()) {
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
+        if (bitset.size() > 0) {
+            double ratio = (static_cast<double>(bitset.count())) / bitset.size();
+            knowhere::knowhere_hnsw_bitset_ratio.Observe(ratio);
+        }
+#endif
+        return true;
     }
 
     // decide

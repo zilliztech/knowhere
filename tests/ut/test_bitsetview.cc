@@ -672,7 +672,7 @@ TEST_CASE("BitsetView DenseSubview validates bounds, retains EnsureDense owner, 
 
 TEST_CASE("BitsetView sorted-list count_filtered_bits, PrepareBitset, BruteForce, and FlatIndexNode integration",
           "[bitset][enumerable][count]") {
-    SECTION("count_filtered_bits fast path handles bit_count >= num_bits and falls back on subrange/valid_bitmap") {
+    SECTION("count_filtered_bits fast path handles prefix bit_offset == 0 and falls back on offset > 0/valid_bitmap") {
         auto fixture = SortedListTestFixture::Create(16, {2, 7, 14});
         auto view = fixture->MakeView(fixture);
 
@@ -691,12 +691,19 @@ TEST_CASE("BitsetView sorted-list count_filtered_bits, PrepareBitset, BruteForce
         REQUIRE(view.size() == 16);
         REQUIRE(view.count() == 13);
 
-        auto subrange_view = view;
-        subrange_view.count_filtered_bits(0, 8);
-        REQUIRE_FALSE(subrange_view.is_sorted_list());
-        REQUIRE_FALSE(subrange_view.enumerable());
-        REQUIRE(subrange_view.size() == 8);
-        REQUIRE(subrange_view.count() == 6);
+        auto prefix_count_view = view;
+        prefix_count_view.count_filtered_bits(0, 8);
+        REQUIRE(prefix_count_view.is_sorted_list());
+        REQUIRE(prefix_count_view.enumerable());
+        REQUIRE(prefix_count_view.size() == 8);
+        REQUIRE(prefix_count_view.count() == 6);
+
+        auto offset_subrange_view = view;
+        offset_subrange_view.count_filtered_bits(2, 8);
+        REQUIRE_FALSE(offset_subrange_view.is_sorted_list());
+        REQUIRE_FALSE(offset_subrange_view.enumerable());
+        REQUIRE(offset_subrange_view.size() == 8);
+        REQUIRE(offset_subrange_view.count() == 6);
 
         auto valid_bm = MakeBitmap(16, {0, 2, 7, 10});
         auto valid_view = view;
@@ -986,6 +993,291 @@ TEST_CASE("BitsetView sorted-list count_filtered_bits, PrepareBitset, BruteForce
                     std::vector<int64_t>(bfd.value()->GetIds(), bfd.value()->GetIds() + 3));
         }
 
+        // Open-source FAISS HNSW family (HNSW Flat fp32/fp16/bin1, HNSW_SQ, HNSW_PQ, HNSW_PRQ, HNSW_RABITQ):
+        // direct SortedList brute-force enumeration across Search, RangeSearch, and AnnIterator, plus MV / legacy
+        // hnswlib / IVF_FLAT EnsureDense() fallback.
+        {
+#ifdef KNOWHERE_WITH_CARDINAL
+            constexpr const char* kOssFaissHnswName = "HNSW_DEPRECATED";
+#else
+            const char* kOssFaissHnswName = knowhere::IndexEnum::INDEX_HNSW;
+#endif
+            constexpr int64_t h_nb = 256;
+            constexpr int64_t h_nq = 2;
+            constexpr int64_t h_dim = 32;
+            std::vector<float> h_base(h_nb * h_dim);
+            for (int64_t i = 0; i < h_nb; ++i) {
+                for (int64_t d = 0; d < h_dim; ++d) {
+                    h_base[i * h_dim + d] =
+                        static_cast<float>(((i * 17 + d * 13) % 97) + 1) * 0.05F + static_cast<float>(d + 1) * 0.01F;
+                }
+            }
+            std::vector<float> h_queries(h_nq * h_dim);
+            for (int64_t d = 0; d < h_dim; ++d) {
+                h_queries[d] = h_base[17 * h_dim + d] + 0.01F;
+                h_queries[h_dim + d] = h_base[129 * h_dim + d] - 0.01F;
+            }
+            auto h_base_ds = knowhere::GenDataSet(h_nb, h_dim, h_base.data());
+            auto h_q_ds = knowhere::GenDataSet(h_nq, h_dim, h_queries.data());
+
+            // 5 valid IDs out of 256 (~98.05% filtered -> Dense reference also triggers HNSW's >=97% BF path so
+            // Search, RangeSearch, and AnnIterator results are deterministic and identical).
+            auto h_fix = SortedListTestFixture::Create(h_nb, {3, 17, 65, 129, 240});
+            const auto h_sorted = h_fix->MakeView(h_fix);
+            const auto h_dense = h_fix->MakeDenseReferenceView();
+
+            // Oversized universe (universe > h_nb with trailing out-of-range valid ID 255 >= h_nb if tested on smaller
+            // index, or 300 > 256): verifies PrepareBitset + count_filtered_bits prefix O(log V) path keeps
+            // enumerable() == true without EnsureDense().
+            auto h_over_fix = SortedListTestFixture::Create(h_nb + 64, {3, 17, 65, 129, 240, 280});
+            const auto h_over_sorted = h_over_fix->MakeView(h_over_fix);
+
+            auto verify_hnsw_enum_equivalence = [&](auto& idx, const auto& q_ds, const std::string& metric,
+                                                    float radius, float range_filter, float dist_tol = 1e-4F) {
+                REQUIRE(idx.Node()->SupportsEnumerableFilter());
+                auto prep = idx.Node()->PrepareBitset(h_sorted);
+                REQUIRE(prep.has_value());
+                REQUIRE(prep.value().bitset.enumerable());
+
+                auto prep_over = idx.Node()->PrepareBitset(h_over_sorted);
+                REQUIRE(prep_over.has_value());
+                REQUIRE(prep_over.value().bitset.enumerable());
+                REQUIRE(prep_over.value().bitset.size() == static_cast<size_t>(h_nb));
+                REQUIRE(prep_over.value().bitset.count() == static_cast<size_t>(h_nb - 5));
+
+                const knowhere::Json sconf = {
+                    {knowhere::meta::DIM, q_ds->GetDim()},
+                    {knowhere::meta::METRIC_TYPE, metric},
+                    {knowhere::meta::TOPK, 4},
+                    {"ef", 32},
+                };
+                auto res_s = idx.Search(q_ds, sconf, h_sorted);
+                auto res_d = idx.Search(q_ds, sconf, h_dense);
+                auto res_over = idx.Search(q_ds, sconf, h_over_sorted);
+                REQUIRE(res_s.has_value());
+                REQUIRE(res_d.has_value());
+                REQUIRE(res_over.has_value());
+                for (int64_t i = 0; i < q_ds->GetRows() * 4; ++i) {
+                    REQUIRE(res_s.value()->GetIds()[i] == res_d.value()->GetIds()[i]);
+                    REQUIRE(res_over.value()->GetIds()[i] == res_d.value()->GetIds()[i]);
+                    REQUIRE(res_s.value()->GetDistance()[i] ==
+                            Catch::Approx(res_d.value()->GetDistance()[i]).margin(dist_tol));
+                }
+
+                const knowhere::Json rconf_h = {
+                    {knowhere::meta::DIM, q_ds->GetDim()},
+                    {knowhere::meta::METRIC_TYPE, metric},
+                    {knowhere::meta::RADIUS, radius},
+                    {knowhere::meta::RANGE_FILTER, range_filter},
+                    {"ef", 32},
+                };
+                auto rs_s = idx.RangeSearch(q_ds, rconf_h, h_sorted);
+                auto rs_d = idx.RangeSearch(q_ds, rconf_h, h_dense);
+                REQUIRE(rs_s.has_value());
+                REQUIRE(rs_d.has_value());
+                REQUIRE(rs_s.value()->GetLims()[q_ds->GetRows()] == rs_d.value()->GetLims()[q_ds->GetRows()]);
+                for (int64_t q = 0; q < q_ds->GetRows(); ++q) {
+                    const size_t s_beg = rs_s.value()->GetLims()[q];
+                    const size_t s_end = rs_s.value()->GetLims()[q + 1];
+                    const size_t d_beg = rs_d.value()->GetLims()[q];
+                    const size_t d_end = rs_d.value()->GetLims()[q + 1];
+                    std::vector<int64_t> s_ids(rs_s.value()->GetIds() + s_beg, rs_s.value()->GetIds() + s_end);
+                    std::vector<int64_t> d_ids(rs_d.value()->GetIds() + d_beg, rs_d.value()->GetIds() + d_end);
+                    std::sort(s_ids.begin(), s_ids.end());
+                    std::sort(d_ids.begin(), d_ids.end());
+                    REQUIRE(s_ids == d_ids);
+                }
+
+                auto it_s = idx.AnnIterator(q_ds, sconf, h_sorted, false);
+                auto it_d = idx.AnnIterator(q_ds, sconf, h_dense, false);
+                REQUIRE(it_s.has_value());
+                REQUIRE(it_d.has_value());
+                for (int64_t q = 0; q < q_ds->GetRows(); ++q) {
+                    size_t yielded = 0;
+                    while (it_d.value()[q]->HasNext().value()) {
+                        REQUIRE(it_s.value()[q]->HasNext().value());
+                        auto ps = it_s.value()[q]->Next().value();
+                        auto pd = it_d.value()[q]->Next().value();
+                        REQUIRE(ps.first == pd.first);
+                        REQUIRE(ps.second == Catch::Approx(pd.second).margin(dist_tol));
+                        ++yielded;
+                    }
+                    REQUIRE_FALSE(it_s.value()[q]->HasNext().value());
+                    REQUIRE(yielded == 5);
+                }
+            };
+
+            // 1. OSS FAISS HNSW Flat (fp32 L2/IP/COSINE, fp16 L2/COSINE, bin1 HAMMING/JACCARD + V=0 empty set).
+            for (const auto& hmetric : {knowhere::metric::L2, knowhere::metric::IP, knowhere::metric::COSINE}) {
+                auto h_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(kOssFaissHnswName, version);
+                REQUIRE(h_idx.has_value());
+                const knowhere::Json bconf = {
+                    {knowhere::meta::DIM, h_dim},
+                    {knowhere::meta::METRIC_TYPE, hmetric},
+                    {"M", 8},
+                    {"efConstruction", 40},
+                };
+                REQUIRE(h_idx.value().Build(h_base_ds, bconf) == knowhere::Status::success);
+                const bool sim = (hmetric != knowhere::metric::L2);
+                verify_hnsw_enum_equivalence(h_idx.value(), h_q_ds, hmetric, sim ? 0.0F : 500.0F,
+                                             sim ? 10000.0F : 0.0F);
+
+                if (hmetric == knowhere::metric::L2) {
+                    auto empty_sorted = knowhere::BitsetView::FromSortedValidIds(nullptr, nullptr, 0, h_nb);
+                    const knowhere::Json sconf = {
+                        {knowhere::meta::DIM, h_dim},
+                        {knowhere::meta::METRIC_TYPE, hmetric},
+                        {knowhere::meta::TOPK, 4},
+                        {"ef", 32},
+                    };
+                    auto es = h_idx.value().Search(h_q_ds, sconf, empty_sorted);
+                    REQUIRE(es.has_value());
+                    for (int i = 0; i < h_nq * 4; ++i) {
+                        REQUIRE(es.value()->GetIds()[i] == -1);
+                    }
+                    auto eit = h_idx.value().AnnIterator(h_q_ds, sconf, empty_sorted, false);
+                    REQUIRE(eit.has_value());
+                    REQUIRE_FALSE(eit.value()[0]->HasNext().value());
+                }
+            }
+
+            // fp16 OSS FAISS HNSW Flat
+            {
+                auto fp16_base = knowhere::ConvertToDataTypeIfNeeded<knowhere::fp16>(h_base_ds);
+                auto fp16_q = knowhere::ConvertToDataTypeIfNeeded<knowhere::fp16>(h_q_ds);
+                auto h16 = knowhere::IndexFactory::Instance().Create<knowhere::fp16>(kOssFaissHnswName, version);
+                REQUIRE(h16.has_value());
+                const knowhere::Json bconf = {
+                    {knowhere::meta::DIM, h_dim},
+                    {knowhere::meta::METRIC_TYPE, knowhere::metric::COSINE},
+                    {"M", 8},
+                    {"efConstruction", 40},
+                };
+                REQUIRE(h16.value().Build(fp16_base, bconf) == knowhere::Status::success);
+                verify_hnsw_enum_equivalence(h16.value(), fp16_q, knowhere::metric::COSINE, 0.0F, 10.0F, 1e-3F);
+            }
+
+            // bin1 OSS FAISS HNSW Flat (HAMMING & JACCARD)
+            {
+                constexpr int64_t hb_dim = 64;
+                std::vector<uint8_t> hb_base(h_nb * (hb_dim / 8));
+                for (size_t i = 0; i < hb_base.size(); ++i) {
+                    hb_base[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+                }
+                std::vector<uint8_t> hb_q(hb_base.begin() + 17 * 8, hb_base.begin() + 18 * 8);
+                auto hb_base_ds = knowhere::GenDataSet(h_nb, hb_dim, hb_base.data());
+                auto hb_q_ds = knowhere::GenDataSet(1, hb_dim, hb_q.data());
+                for (const auto& bmetric : {knowhere::metric::HAMMING, knowhere::metric::JACCARD}) {
+                    auto hbin = knowhere::IndexFactory::Instance().Create<knowhere::bin1>(kOssFaissHnswName, version);
+                    REQUIRE(hbin.has_value());
+                    const knowhere::Json bconf = {
+                        {knowhere::meta::DIM, hb_dim},
+                        {knowhere::meta::METRIC_TYPE, bmetric},
+                        {"M", 8},
+                        {"efConstruction", 40},
+                    };
+                    REQUIRE(hbin.value().Build(hb_base_ds, bconf) == knowhere::Status::success);
+                    const float brad = (bmetric == knowhere::metric::HAMMING) ? 64.0F : 1.0F;
+                    verify_hnsw_enum_equivalence(hbin.value(), hb_q_ds, bmetric, brad, 0.0F);
+                }
+            }
+
+            // 2. Quantized OSS FAISS HNSW family: HNSW_SQ, HNSW_PQ, HNSW_PRQ, HNSW_RABITQ (with & without refine).
+            struct QuantHnswCase {
+                const char* name;
+                knowhere::Json extra_build;
+            };
+            const std::vector<QuantHnswCase> quant_cases = {
+                {knowhere::IndexEnum::INDEX_HNSW_SQ, {{"sq_type", "SQ8"}, {"refine", false}}},
+                {knowhere::IndexEnum::INDEX_HNSW_SQ, {{"sq_type", "SQ8"}, {"refine", true}, {"refine_type", "FP32"}}},
+                {knowhere::IndexEnum::INDEX_HNSW_PQ,
+                 {{"m", 4}, {"nbits", 8}, {"refine", true}, {"refine_type", "FP32"}}},
+                {knowhere::IndexEnum::INDEX_HNSW_PRQ,
+                 {{"m", 4}, {"nrq", 2}, {"nbits", 8}, {"refine", true}, {"refine_type", "FP32"}}},
+                {knowhere::IndexEnum::INDEX_HNSW_RABITQ, {{"rbq_bits", 1}, {"refine", false}}},
+                {knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+                 {{"rbq_bits", 1}, {"refine", true}, {"refine_type", "FP32"}}},
+            };
+            for (const auto& qcase : quant_cases) {
+                for (const auto& qmetric : {knowhere::metric::L2, knowhere::metric::COSINE}) {
+                    auto qidx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(qcase.name, version);
+                    REQUIRE(qidx.has_value());
+                    knowhere::Json bconf = {
+                        {knowhere::meta::DIM, h_dim},
+                        {knowhere::meta::METRIC_TYPE, qmetric},
+                        {"M", 8},
+                        {"efConstruction", 40},
+                    };
+                    bconf.update(qcase.extra_build);
+                    REQUIRE(qidx.value().Build(h_base_ds, bconf) == knowhere::Status::success);
+                    const bool sim = (qmetric != knowhere::metric::L2);
+                    verify_hnsw_enum_equivalence(qidx.value(), h_q_ds, qmetric, sim ? -1.0F : 500.0F,
+                                                 sim ? 10.0F : 0.0F, 1e-3F);
+                }
+            }
+
+            // 3. Fallback coverage: OSS FAISS HNSW Partition-Key MV (multi-subindex SCALAR_INFO), legacy hnswlib
+            // (version 5 < faiss_hnsw_support_version=6), and IVF_FLAT convert via EnsureDense() once.
+            {
+                std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> scalar_info;
+                std::vector<uint32_t> part0, part1;
+                for (uint32_t i = 0; i < static_cast<uint32_t>(h_nb); ++i) {
+                    (i < 128 ? part0 : part1).push_back(i);
+                }
+                scalar_info[100] = {part0, part1};
+                auto mv_base_ds = knowhere::GenDataSet(h_nb, h_dim, h_base.data());
+                mv_base_ds->Set(knowhere::meta::SCALAR_INFO, scalar_info);
+                auto mv_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(kOssFaissHnswName, version);
+                REQUIRE(mv_idx.has_value());
+                const knowhere::Json mv_bconf = {
+                    {knowhere::meta::DIM, h_dim},
+                    {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                    {"M", 8},
+                    {"efConstruction", 40},
+                    {"partition_key_isolation_min_rows", 64},
+                };
+                REQUIRE(mv_idx.value().Build(mv_base_ds, mv_bconf) == knowhere::Status::success);
+                REQUIRE_FALSE(mv_idx.value().Node()->SupportsEnumerableFilter());
+
+                auto mv_fix = SortedListTestFixture::Create(h_nb, {3, 17, 65});
+                const knowhere::Json mv_sconf = {
+                    {knowhere::meta::DIM, h_dim},
+                    {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                    {knowhere::meta::TOPK, 3},
+                    {"ef", 32},
+                };
+                auto mvs = mv_idx.value().Search(h_q_ds, mv_sconf, mv_fix->MakeView(mv_fix));
+                auto mvd = mv_idx.value().Search(h_q_ds, mv_sconf, mv_fix->MakeDenseReferenceView());
+                REQUIRE(mvs.has_value());
+                REQUIRE(mvd.has_value());
+                REQUIRE(std::vector<int64_t>(mvs.value()->GetIds(), mvs.value()->GetIds() + 6) ==
+                        std::vector<int64_t>(mvd.value()->GetIds(), mvd.value()->GetIds() + 6));
+            }
+
+            {
+                constexpr int32_t kLegacyHnswlibVersion = 5;
+                auto hnswlib_idx =
+                    knowhere::IndexFactory::Instance().Create<knowhere::fp32>(kOssFaissHnswName, kLegacyHnswlibVersion);
+                REQUIRE(hnswlib_idx.has_value());
+                REQUIRE_FALSE(hnswlib_idx.value().Node()->SupportsEnumerableFilter());
+                const knowhere::Json lconf = {
+                    {knowhere::meta::DIM, h_dim},
+                    {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                    {"M", 8},
+                    {"efConstruction", 40},
+                    {knowhere::meta::TOPK, 4},
+                    {"ef", 32},
+                };
+                REQUIRE(hnswlib_idx.value().Build(h_base_ds, lconf) == knowhere::Status::success);
+                auto ls = hnswlib_idx.value().Search(h_q_ds, lconf, h_sorted);
+                auto ld = hnswlib_idx.value().Search(h_q_ds, lconf, h_dense);
+                REQUIRE(ls.has_value());
+                REQUIRE(ld.has_value());
+                REQUIRE(std::vector<int64_t>(ls.value()->GetIds(), ls.value()->GetIds() + 8) ==
+                        std::vector<int64_t>(ld.value()->GetIds(), ld.value()->GetIds() + 8));
+            }
+        }
+
 #ifdef KNOWHERE_WITH_CARDINAL
         // Cardinal v2 HNSW: direct SortedList enumeration for Search, RangeSearch, and AnnIterator,
         // plus explicit EnsureDense() fallback for SearchHints, MultiTenant, EmbList, and legacy HNSW_DEPRECATED.
@@ -1080,12 +1372,13 @@ TEST_CASE("BitsetView sorted-list count_filtered_bits, PrepareBitset, BruteForce
                 }
             }
 
-            // Edge case 2: Routed Cardinal v1 (version 8 -> HNSW_V1) & legacy FAISS HNSW_DEPRECATED -> EnsureDense()
-            // once.
+            // Edge case 2: Routed Cardinal v1 (version 8 -> HNSW_V1) & legacy hnswlib (HNSW_DEPRECATED version 5) ->
+            // EnsureDense() once.
             constexpr int32_t kRoutedV1Version = 8;
+            constexpr int32_t kLegacyHnswlibVersion = 5;
             for (const auto& [fb_name, fb_ver] :
                  {std::pair<const char*, int32_t>{knowhere::IndexEnum::INDEX_HNSW, kRoutedV1Version},
-                  std::pair<const char*, int32_t>{"HNSW_DEPRECATED", v2_version}}) {
+                  std::pair<const char*, int32_t>{"HNSW_DEPRECATED", kLegacyHnswlibVersion}}) {
                 auto legacy_idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(fb_name, fb_ver);
                 REQUIRE(legacy_idx.has_value());
                 REQUIRE_FALSE(legacy_idx.value().Node()->SupportsEnumerableFilter());

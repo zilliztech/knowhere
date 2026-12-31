@@ -72,14 +72,17 @@ IndexBruteForceWrapper::search(faiss::idx_t n, const float* __restrict x, faiss:
 
         // set up a filter
         faiss::IDSelector* sel = (params == nullptr) ? nullptr : params->sel;
+        const knowhere::BitsetViewIDSelector* __restrict bw_idselector =
+            dynamic_cast<const knowhere::BitsetViewIDSelector*>(sel);
 
         if (faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) {
             using C = faiss::CMin<float, idx_t>;
 
-            // try knowhere-specific filter
-            if (const knowhere::BitsetViewIDSelector* __restrict bw_idselector =
-                    dynamic_cast<const knowhere::BitsetViewIDSelector*>(sel);
-                bw_idselector && !bw_idselector->bitset_view.empty()) {
+            if (bw_idselector && bw_idselector->bitset_view.enumerable()) {
+                faiss::cppcontrib::knowhere::brute_force_search_impl_selected<C, faiss::DistanceComputer>(
+                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
+                    bw_idselector->bitset_view.sorted_valid_count(), k, local_distances, local_ids);
+            } else if (bw_idselector && !bw_idselector->bitset_view.empty()) {
                 BitsetViewIDSelectorWrapper bw_idselector_w(bw_idselector->bitset_view);
 
                 faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer,
@@ -93,10 +96,11 @@ IndexBruteForceWrapper::search(faiss::idx_t n, const float* __restrict x, faiss:
         } else {
             using C = faiss::CMax<float, idx_t>;
 
-            // try knowhere-specific filter
-            if (const knowhere::BitsetViewIDSelector* __restrict bw_idselector =
-                    dynamic_cast<const knowhere::BitsetViewIDSelector*>(sel);
-                bw_idselector && !bw_idselector->bitset_view.empty()) {
+            if (bw_idselector && bw_idselector->bitset_view.enumerable()) {
+                faiss::cppcontrib::knowhere::brute_force_search_impl_selected<C, faiss::DistanceComputer>(
+                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
+                    bw_idselector->bitset_view.sorted_valid_count(), k, local_distances, local_ids);
+            } else if (bw_idselector && !bw_idselector->bitset_view.empty()) {
                 BitsetViewIDSelectorWrapper bw_idselector_w(bw_idselector->bitset_view);
 
                 faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer,
@@ -138,13 +142,20 @@ IndexBruteForceWrapper::range_search(faiss::idx_t n, const float* x, float radiu
         // IndexBruteForceWrapper::search above.
         const knowhere::BitsetViewIDSelector* __restrict bw_idselector =
             dynamic_cast<const knowhere::BitsetViewIDSelector*>(sel);
-        const bool sel_accepts_all = (sel == nullptr) || (bw_idselector && bw_idselector->bitset_view.empty());
+        const bool is_enumerable = (bw_idselector && bw_idselector->bitset_view.enumerable());
+        const bool sel_accepts_all =
+            (sel == nullptr) || (!is_enumerable && bw_idselector && bw_idselector->bitset_view.empty());
 
         if (faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) {
             typename RH_max::SingleResultHandler res_max(bres_max);
             res_max.begin(i);
 
-            if (sel_accepts_all) {
+            if (is_enumerable) {
+                faiss::cppcontrib::knowhere::brute_force_range_search_impl_selected<
+                    typename RH_max::SingleResultHandler, faiss::DistanceComputer>(
+                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
+                    bw_idselector->bitset_view.sorted_valid_count(), res_max);
+            } else if (sel_accepts_all) {
                 // Compiler is expected to de-virtualize virtual method calls
                 faiss::IDSelectorAll sel_all;
 
@@ -162,7 +173,12 @@ IndexBruteForceWrapper::range_search(faiss::idx_t n, const float* x, float radiu
             typename RH_min::SingleResultHandler res_min(bres_min);
             res_min.begin(i);
 
-            if (sel_accepts_all) {
+            if (is_enumerable) {
+                faiss::cppcontrib::knowhere::brute_force_range_search_impl_selected<
+                    typename RH_min::SingleResultHandler, faiss::DistanceComputer>(
+                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
+                    bw_idselector->bitset_view.sorted_valid_count(), res_min);
+            } else if (sel_accepts_all) {
                 // Compiler is expected to de-virtualize virtual method calls
                 faiss::IDSelectorAll sel_all;
 
