@@ -17,8 +17,8 @@
 #include <utility>
 #include <vector>
 
-#include "index/sparse/block_max_data.h"
 #include "index/sparse/scorer.h"
+#include "index/sparse/searcher/block_max_cursor.h"
 #include "index/sparse/searcher/bulk_simd.h"
 #include "index/sparse/searcher/maxscore_filter.h"
 #include "index/sparse/searcher/searcher.h"
@@ -29,67 +29,18 @@ namespace knowhere::sparse::inverted {
 template <typename IndexType>
 class BlockMaxMaxScoreSearcher : public RankedSearcher {
  public:
-    struct Cursor {
-        typename IndexType::posting_list_iterator index_cursor;
-        DimScorer scorer;
-        float max_score;
-        BlockMaxDataCursor block_max_data_cursor;
-        float weight;
-        float qval_p1;
-
-        [[nodiscard]] uint32_t
-        vec_id() const noexcept {
-            return index_cursor.vec_id();
-        }
-
-        [[nodiscard]] float
-        score() noexcept {
-            return scorer(index_cursor.vec_id(), index_cursor.val());
-        }
-
-        template <PostingFilterMode FilterMode>
-        void
-        next() noexcept {
-            NextPosting<FilterMode>(index_cursor);
-        }
-
-        template <PostingFilterMode FilterMode>
-        void
-        next_geq(uint32_t vec_id) noexcept {
-            NextPostingGEQ<FilterMode>(index_cursor, vec_id);
-        }
-
-        [[nodiscard]] bool
-        valid() const noexcept {
-            return index_cursor.valid();
-        }
-
-        [[nodiscard]] float
-        block_max_score() const noexcept {
-            return block_max_data_cursor.score() * weight;
-        }
-
-        [[nodiscard]] uint32_t
-        block_max_vec_id() const noexcept {
-            return block_max_data_cursor.vec_id();
-        }
-
-        void
-        block_max_next_geq(uint32_t vec_id) {
-            block_max_data_cursor.next_geq(vec_id);
-        }
-    };
+    using Cursor = BlockMaxCursor<IndexType>;
 
     explicit BlockMaxMaxScoreSearcher(const IndexType& index, std::vector<std::pair<uint32_t, float>>& query,
                                       const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
-                                      const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio,
-                                      size_t bulk_query_nnz_threshold,
+                                      const uint32_t max_vec_id, const BitsetView& bitset,
+                                      const ScoreUpperBound& bounds, size_t bulk_query_nnz_threshold,
                                       float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
           filter_(bitset, max_vec_id, shared_filter_threshold),
           bm25_context_(index.get_row_sums(), *search_scorer),
           cursors_([&]() {
-              auto cursors = make_cursors(index, query, search_scorer, bm25_context_, filter_, dim_max_score_ratio);
+              auto cursors = make_cursors(index, query, search_scorer, bm25_context_, filter_, bounds);
               // Prefer cheaper high-impact lists as essential, just as in DAAT MaxScore.
               std::vector<size_t> order(cursors.size());
               for (size_t i = 0; i < order.size(); ++i) {
@@ -109,6 +60,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
               }
               return sorted;
           }()),
+          sum_margin_(bounds.sum_rounding_margin(cursors_)),
           max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
           bulk_query_nnz_threshold_(bulk_query_nnz_threshold),
@@ -132,7 +84,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     [[nodiscard]] std::vector<float>
     calc_upper_bounds() const {
         std::vector<float> upper_bounds(cursors_.size() + 1, 0.0f);
-        float bound_sum = 0.0f;
+        float bound_sum = sum_margin_;
         for (size_t i = cursors_.size() - 1; i + 1 > 0; --i) {
             bound_sum += cursors_[i].max_score;
             upper_bounds[i] = bound_sum;
@@ -201,7 +153,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
 
             if (score + upper_bounds[ne_start_cursor_id] > threshold) {
                 // Bounds are scaled for pruning. Never add them into the actual posting score.
-                float remaining_block_bound = 0.0F;
+                float remaining_block_bound = sum_margin_;
                 const auto first_non_essential = cursors_.begin() + ne_start_cursor_id;
                 auto suffix = upper_bounds.cbegin() + ne_start_cursor_id + 1;
                 for (auto it = first_non_essential; it != cursors_.end(); ++it, ++suffix) {
@@ -295,7 +247,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
                 return;
             }
 
-            cached_block_upper_bound = 0.0F;
+            cached_block_upper_bound = sum_margin_;
             cached_block_window_max = max_vec_id_;
             float* cached_score = cached_scores_data + essential_count;
             for (Cursor* it = cursor_data + essential_count; it != cursor_end; ++it, ++cached_score) {
@@ -484,7 +436,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     static std::vector<Cursor>
     make_cursors(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                  const std::shared_ptr<IndexScorer>& index_scorer, const BM25ScoringContext& bm25_context,
-                 const MaxScoreFilter& filter, float dim_max_score_ratio) {
+                 const MaxScoreFilter& filter, const ScoreUpperBound& bounds) {
         if (filter.bounds.lower_bound >= filter.bounds.upper_bound) {
             return {};
         }
@@ -492,8 +444,8 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
         cursors.reserve(query.size());
         for (const auto& [dim_id, dim_val] : query) {
             cursors.push_back(Cursor{filter.posting_cursor(index, dim_id), index_scorer->dim_scorer(dim_val),
-                                     dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val),
-                                     index.get_block_max_data_cursor(dim_id), dim_val * dim_max_score_ratio,
+                                     bounds(index.get_dim_max_score(dim_id), dim_val),
+                                     index.get_block_max_data_cursor(dim_id), bounds, dim_val,
                                      bm25_context.query_component(dim_val)});
         }
         return cursors;
@@ -502,6 +454,7 @@ class BlockMaxMaxScoreSearcher : public RankedSearcher {
     MaxScoreFilter filter_;
     BM25ScoringContext bm25_context_;
     std::vector<Cursor> cursors_;
+    const float sum_margin_;
     uint32_t max_vec_id_;
     IndexScorerType scorer_type_;
     const size_t bulk_query_nnz_threshold_;

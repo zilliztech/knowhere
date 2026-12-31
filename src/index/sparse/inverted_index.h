@@ -4,11 +4,14 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -251,7 +254,7 @@ struct InvertedIndexSearchParams {
 
     struct {
         float drop_ratio_search;
-        float dim_max_score_ratio;
+        float dim_max_score_ratio = 1.05f;
     } approx;
 
     // Set by the node after validating the query batch. Direct calls validate their input.
@@ -553,16 +556,10 @@ class InvertedIndex {
         return meta_data_.flags_ & InvertedIndexMetaData::FLAG_HAS_BLOCK_MAX_SCORES;
     }
 
-    /**
-     * @brief Get the maximum score for a dimension
-     *
-     * @param dim_id The dimension ID
-     * @param dim_val The value of the dimension
-     * @return float The maximum score
-     */
-    float
-    get_dim_max_score(std::uint32_t dim_id, DType dim_val) const {
-        return dim_val * meta_data_.get_max_score_per_dim(dim_id);
+    // Query weights are applied after calibrating the unweighted maximum.
+    [[nodiscard]] float
+    get_dim_max_score(std::uint32_t dim_id) const {
+        return meta_data_.get_max_score_per_dim(dim_id);
     }
 
     /**
@@ -671,6 +668,53 @@ class CRTPInvertedIndex : public DimMapInvertedIndex<DType, IsGrowable> {
     std::vector<float>
     get_all_distances(const SparseRow<DType>& query, const BitsetView& bitset,
                       const InvertedIndexSearchParams& search_params) const override;
+
+ protected:
+    // Replace the configured average with the measured mean before computing any maxima.
+    // Include empty rows and use the original TF sums before posting quantization.
+    void
+    use_segment_avgdl() {
+        const auto lengths = this->meta_data_.row_sums_.raw_float_view();
+        if (lengths.empty()) {
+            return;
+        }
+        const double total = std::accumulate(lengths.begin(), lengths.end(), 0.0);
+        if (total <= 0 || !std::isfinite(total)) {
+            return;
+        }
+
+        auto config = this->get_scorer_config();
+        config.scorer_params.bm25.avgdl = std::max(static_cast<float>(total / lengths.size()), 1.0f);
+        this->set_build_scorer(config);
+    }
+
+    void
+    write_header_tail(MemoryIOWriter& writer, uint32_t flags) const {
+        std::array<uint8_t, kInvertedIndexHeaderReservedBytes> reserved{};
+        std::memcpy(reserved.data(), &flags, sizeof(flags));
+        if (this->build_scorer_ && this->get_scorer_config().scorer_type == IndexScorerType::BM25) {
+            const float avgdl = this->get_scorer_config().scorer_params.bm25.avgdl;
+            std::memcpy(reserved.data() + sizeof(flags), &avgdl, sizeof(avgdl));
+        }
+        writer.write(reserved.data(), reserved.size());
+    }
+
+    Status
+    restore_build_avgdl(const std::array<uint8_t, kInvertedIndexHeaderReservedBytes>& reserved) {
+        float avgdl = 0;
+        std::memcpy(&avgdl, reserved.data() + sizeof(uint32_t), sizeof(avgdl));
+        if (avgdl == 0) {
+            return Status::success;  // Legacy index. Keep the average supplied for loading.
+        }
+        if (!std::isfinite(avgdl) || avgdl < 1.0f || !this->build_scorer_ ||
+            this->get_scorer_config().scorer_type != IndexScorerType::BM25) {
+            return Status::invalid_serialized_index_type;
+        }
+        auto config = this->get_scorer_config();
+        config.scorer_params.bm25.avgdl = avgdl;
+        this->set_build_scorer(config);
+        return Status::success;
+    }
 };
 
 template <typename IndexType, typename DType, bool IsGrowable>
@@ -802,20 +846,23 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         }
     };
 
+    const float build_avgdl = search_params.scorer_config.scorer_type == IndexScorerType::BM25
+                                  ? this->get_scorer_config().scorer_params.bm25.avgdl
+                                  : 1.0f;
+    const ScoreUpperBound bounds(search_params.approx.dim_max_score_ratio, search_params.scorer_config, build_avgdl);
     switch (search_params.algo) {
         case InvertedIndexAlgo::DAAT_WAND: {
             DaatWandSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
         }
         case InvertedIndexAlgo::DAAT_MAXSCORE: {
             DaatMaxScoreSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold,
-                search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.bulk_query_nnz_threshold, search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
@@ -829,17 +876,16 @@ CRTPInvertedIndex<IndexType, DType, IsGrowable>::search(const SparseRow<DType>& 
         }
         case InvertedIndexAlgo::BLOCK_MAX_MAXSCORE: {
             BlockMaxMaxScoreSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.bulk_query_nnz_threshold,
-                search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.bulk_query_nnz_threshold, search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;
         }
         case InvertedIndexAlgo::BLOCK_MAX_WAND: {
             BlockMaxWandSearcher<std::remove_reference_t<IndexType>> searcher(
-                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset,
-                search_params.approx.dim_max_score_ratio, search_params.shared_filter_threshold);
+                *static_cast<const IndexType*>(this), q_vec, search_scorer, k, this->nr_rows_, bitset, bounds,
+                search_params.shared_filter_threshold);
             searcher.search();
             process_search_results(searcher);
             break;

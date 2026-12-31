@@ -50,6 +50,10 @@ enum class InvertedIndexQuantType : uint32_t {
 
 static_assert(sizeof(InvertedIndexQuantType) == sizeof(uint32_t));
 
+// Average document length behind the stored BM25 maxima, as a float. Legacy files,
+// SINDI and IP indexes leave it zero. The last four header bytes stay reserved.
+inline constexpr size_t kInvertedIndexHeaderBm25AvgdlOffset = kInvertedIndexHeaderFlagsOffset + sizeof(uint32_t);
+
 template <typename QType>
 constexpr InvertedIndexQuantType
 posting_quant_type() {

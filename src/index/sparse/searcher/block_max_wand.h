@@ -12,8 +12,8 @@
 #include <utility>
 #include <vector>
 
-#include "index/sparse/block_max_data.h"
 #include "index/sparse/scorer.h"
+#include "index/sparse/searcher/block_max_cursor.h"
 #include "index/sparse/searcher/searcher.h"
 #include "index/sparse/searcher/wand_filter.h"
 #include "knowhere/bitsetview.h"
@@ -23,65 +23,16 @@ namespace knowhere::sparse::inverted {
 template <typename IndexType>
 class BlockMaxWandSearcher : public RankedSearcher {
  public:
-    struct Cursor {
-        typename IndexType::posting_list_iterator index_cursor;
-        DimScorer scorer;
-        float max_score;
-        BlockMaxDataCursor block_max_data_cursor;
-        float weight;
-        float qval_p1;
-
-        [[nodiscard]] uint32_t
-        vec_id() const noexcept {
-            return index_cursor.vec_id();
-        }
-
-        [[nodiscard]] float
-        score() noexcept {
-            return scorer(index_cursor.vec_id(), index_cursor.val());
-        }
-
-        template <PostingFilterMode FilterMode>
-        void
-        next() noexcept {
-            NextPosting<FilterMode>(index_cursor);
-        }
-
-        template <PostingFilterMode FilterMode>
-        void
-        next_geq(uint32_t vec_id) noexcept {
-            NextPostingGEQ<FilterMode>(index_cursor, vec_id);
-        }
-
-        [[nodiscard]] bool
-        valid() const noexcept {
-            return index_cursor.valid();
-        }
-
-        [[nodiscard]] float
-        block_max_score() const noexcept {
-            return block_max_data_cursor.score() * weight;
-        }
-
-        [[nodiscard]] uint32_t
-        block_max_vec_id() const noexcept {
-            return block_max_data_cursor.vec_id();
-        }
-
-        void
-        block_max_next_geq(uint32_t vec_id) {
-            block_max_data_cursor.next_geq(vec_id);
-        }
-    };
+    using Cursor = BlockMaxCursor<IndexType>;
 
     explicit BlockMaxWandSearcher(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                                   const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
-                                  const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio,
+                                  const uint32_t max_vec_id, const BitsetView& bitset, const ScoreUpperBound& bounds,
                                   float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
           filter_(bitset, max_vec_id, shared_filter_threshold),
           bm25_context_(index.get_row_sums(), *search_scorer),
-          cursors_(make_cursors(index, query, search_scorer, bm25_context_, filter_, dim_max_score_ratio)),
+          cursors_(make_cursors(index, query, search_scorer, bm25_context_, filter_, bounds)),
           max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
           filter_mode_(GetPostingFilterMode(bitset, max_vec_id)) {
@@ -116,7 +67,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
 
         while (true) {
             // find pivot
-            float upper_bound = 0.F;
+            WandAccumulator<ScorerType> upper_bound = 0;
             size_t pivot;
             bool found_pivot = false;
             uint32_t pivot_id = max_vec_id_;
@@ -127,7 +78,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
                 }
 
                 upper_bound += ordered_cursors[pivot]->max_score;
-                if (topk_.WouldEnter(upper_bound)) {
+                if (topk_.WouldEnter(static_cast<float>(upper_bound))) {
                     found_pivot = true;
                     pivot_id = ordered_cursors[pivot]->vec_id();
                     for (; pivot + 1 < ordered_cursors.size() && ordered_cursors[pivot + 1]->vec_id() == pivot_id;
@@ -142,7 +93,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
                 break;
             }
 
-            float block_upper_bound = 0;
+            WandAccumulator<ScorerType> block_upper_bound = 0;
 
             for (size_t i = 0; i < pivot + 1; ++i) {
                 if (ordered_cursors[i]->block_max_vec_id() < pivot_id) {
@@ -152,10 +103,10 @@ class BlockMaxWandSearcher : public RankedSearcher {
                 block_upper_bound += ordered_cursors[i]->block_max_score();
             }
 
-            if (topk_.WouldEnter(block_upper_bound)) {
+            if (topk_.WouldEnter(static_cast<float>(block_upper_bound))) {
                 // check if pivot is a possible match
                 if (pivot_id == ordered_cursors[0]->vec_id()) {
-                    float score = 0;
+                    WandAccumulator<ScorerType> score = 0;
                     float doc_norm = 0.0F;
                     if constexpr (ScorerType == IndexScorerType::BM25) {
                         doc_norm = bm25_context_.doc_norm(pivot_id);
@@ -173,7 +124,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
                         en->template next<FilterMode>();
                     }
 
-                    topk_.Push(score, pivot_id);
+                    topk_.Push(static_cast<float>(score), pivot_id);
                     // resort by vector id
                     sort_cursors();
 
@@ -260,7 +211,7 @@ class BlockMaxWandSearcher : public RankedSearcher {
     static std::vector<Cursor>
     make_cursors(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                  const std::shared_ptr<IndexScorer>& index_scorer, const BM25ScoringContext& bm25_context,
-                 const SharedFilter& filter, float dim_max_score_ratio) {
+                 const SharedFilter& filter, const ScoreUpperBound& bounds) {
         if (filter.bounds.lower_bound >= filter.bounds.upper_bound) {
             return {};
         }
@@ -268,8 +219,8 @@ class BlockMaxWandSearcher : public RankedSearcher {
         cursors.reserve(query.size());
         for (const auto& [dim_id, dim_val] : query) {
             cursors.push_back(Cursor{filter.posting_cursor(index, dim_id), index_scorer->dim_scorer(dim_val),
-                                     dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val),
-                                     index.get_block_max_data_cursor(dim_id), dim_val * dim_max_score_ratio,
+                                     bounds(index.get_dim_max_score(dim_id), dim_val),
+                                     index.get_block_max_data_cursor(dim_id), bounds, dim_val,
                                      bm25_context.query_component(dim_val)});
         }
         return cursors;

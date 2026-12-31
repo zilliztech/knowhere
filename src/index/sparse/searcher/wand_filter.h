@@ -2,12 +2,19 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "index/sparse/scorer.h"
 #include "index/sparse/searcher/shared_filter.h"
 
 namespace knowhere::sparse::inverted {
+
+// WAND can add a large contribution before many terms smaller than half an FP32 ulp.
+// Accumulate both bounds and candidate scores in the same wider type for BM25.
+// Only the value passed to the float heap is rounded, never the running sum.
+template <IndexScorerType ScorerType>
+using WandAccumulator = std::conditional_t<ScorerType == IndexScorerType::BM25, double, float>;
 
 // The filter supplies candidate IDs in increasing order. Once aligned, all
 // lists at the candidate form the first group in WAND's DocID order. We
@@ -21,7 +28,7 @@ RunSharedWand(const SharedFilter& filter, std::vector<Cursor>& cursors, const BM
     auto id = filter.bounds.lower_bound;
     while (id < filter.bounds.upper_bound) {
         matches.clear();
-        float upper_bound = 0;
+        WandAccumulator<ScorerType> upper_bound = 0;
         auto next = filter.bounds.upper_bound;
         for (auto& cursor : cursors) {
             cursor.template next_geq<PostingFilterMode::None>(id);
@@ -36,13 +43,13 @@ RunSharedWand(const SharedFilter& filter, std::vector<Cursor>& cursors, const BM
         // Before the next list joins, only these matches can contribute.
         // If their combined maximum cannot reach the threshold, the first
         // possible pivot is at or beyond that next list.
-        if (matches.empty() || !topk.WouldEnter(upper_bound)) {
+        if (matches.empty() || !topk.WouldEnter(static_cast<float>(upper_bound))) {
             id = filter.advance(next);
             continue;
         }
 
         if constexpr (BlockMax) {
-            float block_bound = 0;
+            WandAccumulator<ScorerType> block_bound = 0;
             auto block_end = filter.bounds.upper_bound;
             for (auto* cursor : matches) {
                 if (cursor->block_max_vec_id() < id) {
@@ -51,7 +58,7 @@ RunSharedWand(const SharedFilter& filter, std::vector<Cursor>& cursors, const BM
                 block_bound += cursor->block_max_score();
                 block_end = std::min(block_end, cursor->block_max_vec_id());
             }
-            if (!topk.WouldEnter(block_bound)) {
+            if (!topk.WouldEnter(static_cast<float>(block_bound))) {
                 // The block bound expires when a block ends or another list joins.
                 id = filter.advance(block_end < next ? block_end + 1 : next);
                 continue;
@@ -64,7 +71,7 @@ RunSharedWand(const SharedFilter& filter, std::vector<Cursor>& cursors, const BM
         }
         // Score every matching term once the candidate passes the bounds. Subtracting
         // a large block maximum from a float sum can erase smaller contributions.
-        float score = 0;
+        WandAccumulator<ScorerType> score = 0;
         for (auto* cursor : matches) {
             if constexpr (ScorerType == IndexScorerType::BM25) {
                 score += context.score(cursor->qval_p1, static_cast<float>(cursor->index_cursor.val()), norm);
@@ -75,7 +82,7 @@ RunSharedWand(const SharedFilter& filter, std::vector<Cursor>& cursors, const BM
             cursor->template next<PostingFilterMode::None>();
             next = std::min(next, cursor->vec_id());
         }
-        topk.Push(score, id);
+        topk.Push(static_cast<float>(score), id);
         id = filter.advance(next);
     }
 }

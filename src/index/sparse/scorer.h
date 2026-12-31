@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -36,6 +38,67 @@ valid_bm25_scorer(const IndexScorerConfig& config) noexcept {
     return std::isfinite(bm25.k1) && bm25.k1 >= 0 && std::isfinite(bm25.b) && bm25.b >= 0 && bm25.b <= 1 &&
            std::isfinite(bm25.avgdl) && bm25.avgdl > 0;
 }
+
+// Convert a stored, unweighted term or block maximum into a query-time pruning bound.
+// BM25 first corrects the maximum for the search avgdl. The configured ratio then scales
+// the corrected bound, so a ratio below 1 prunes equally hard whatever the averages are.
+class ScoreUpperBound {
+ public:
+    ScoreUpperBound(float ratio, const IndexScorerConfig& config, float build_avgdl) : ratio_(ratio) {
+        if (config.scorer_type != IndexScorerType::BM25) {
+            return;
+        }
+        // Leave room for FP32 rounding in the build and search scorers, including FMA differences.
+        calibrate_ = true;
+        margin_ = kRoundingMargin;
+        const auto& bm25 = config.scorer_params.bm25;
+        if (bm25.avgdl > build_avgdl && bm25.k1 > 0 && bm25.b > 0) {
+            r_ = static_cast<double>(build_avgdl) / bm25.avgdl;
+            slope_ = (1.0 - r_) / (1.0f + bm25.k1);
+        }
+    }
+
+    [[nodiscard]] float
+    operator()(float maximum, float weight) const noexcept {
+        if (weight == 0) {
+            return 0;
+        }
+        const float floor = margin_ * (maximum * weight);
+        if (slope_ == 0 || maximum <= 0 || !std::isfinite(maximum)) {
+            return ratio_ * floor;
+        }
+        // Write the build score as K/(1+x+y) <= M, with K=1+k1, x=k1*(1-b)/tf
+        // and y=k1*b*dl/(build_avgdl*tf). At search time 1+x+r*y >= 1-r+r*K/M.
+        // Thus M/(r+(1-r)*M/K) bounds the score. Apply the query weight only afterwards.
+        const double upper = maximum / (r_ + slope_ * maximum);
+        return ratio_ * std::max(floor, static_cast<float>(upper * weight * margin_));
+    }
+
+    // MaxScore compares a partial score plus a suffix sum against the heap threshold.
+    // Adding small terms one at a time to a large prefix can round up even when the
+    // grouped sum ties the threshold. Reserve an absolute margin at the scale of the
+    // entire query for scoring, accumulating bounds and subtracting completed blocks.
+    template <typename Cursor>
+    [[nodiscard]] float
+    sum_rounding_margin(const std::vector<Cursor>& cursors) const noexcept {
+        if (!calibrate_ || cursors.size() < 2) {
+            return 0;
+        }
+        double total = 0;
+        for (const auto& cursor : cursors) {
+            total += cursor.max_score;
+        }
+        return static_cast<float>(2 * std::numeric_limits<float>::epsilon() * cursors.size() * total);
+    }
+
+ private:
+    static constexpr float kRoundingMargin = 1.0f + 16 * std::numeric_limits<float>::epsilon();
+    float ratio_;
+    float margin_ = 1.0f;
+    bool calibrate_ = false;
+    double r_ = 1.0;
+    double slope_ = 0.0;
+};
 
 /**
  * DimScorer is a function that computes a relevance score for a vector.

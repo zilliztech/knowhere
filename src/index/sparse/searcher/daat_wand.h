@@ -58,12 +58,12 @@ class DaatWandSearcher : public RankedSearcher {
 
     explicit DaatWandSearcher(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                               const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
-                              const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio,
+                              const uint32_t max_vec_id, const BitsetView& bitset, const ScoreUpperBound& bounds,
                               float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
           filter_(bitset, max_vec_id, shared_filter_threshold),
           bm25_context_(index.get_row_sums(), *search_scorer),
-          cursors_(make_cursors(index, query, search_scorer, bm25_context_, filter_, dim_max_score_ratio)),
+          cursors_(make_cursors(index, query, search_scorer, bm25_context_, filter_, bounds)),
           max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
           filter_mode_(GetPostingFilterMode(bitset, max_vec_id)) {
@@ -101,7 +101,7 @@ class DaatWandSearcher : public RankedSearcher {
         sort_cursors();
         while (true) {
             // find pivot
-            float upper_bound = 0;
+            WandAccumulator<ScorerType> upper_bound = 0;
             size_t pivot = 0;
             bool found_pivot = false;
             for (pivot = 0; pivot < ordered_cursors.size(); ++pivot) {
@@ -109,7 +109,7 @@ class DaatWandSearcher : public RankedSearcher {
                     break;
                 }
                 upper_bound += ordered_cursors[pivot]->max_score;
-                if (this->topk_.WouldEnter(upper_bound)) {  // Access base class topk_
+                if (this->topk_.WouldEnter(static_cast<float>(upper_bound))) {
                     found_pivot = true;
                     break;
                 }
@@ -123,7 +123,7 @@ class DaatWandSearcher : public RankedSearcher {
             // check if pivot is a possible match
             uint64_t pivot_id = ordered_cursors[pivot]->vec_id();
             if (pivot_id == ordered_cursors[0]->vec_id()) {
-                float score = 0;
+                WandAccumulator<ScorerType> score = 0;
                 float doc_norm = 0.0F;
                 if constexpr (ScorerType == IndexScorerType::BM25) {
                     doc_norm = bm25_context_.doc_norm(pivot_id);
@@ -140,7 +140,7 @@ class DaatWandSearcher : public RankedSearcher {
                     }
                     en->template next<FilterMode>();
                 }
-                this->topk_.Push(score, pivot_id);  // Access base class topk_
+                this->topk_.Push(static_cast<float>(score), pivot_id);
                 // resort by vector id
                 sort_cursors();
             } else {
@@ -183,7 +183,7 @@ class DaatWandSearcher : public RankedSearcher {
     static std::vector<Cursor>
     make_cursors(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                  const std::shared_ptr<IndexScorer>& index_scorer, const BM25ScoringContext& bm25_context,
-                 const SharedFilter& filter, float dim_max_score_ratio) {
+                 const SharedFilter& filter, const ScoreUpperBound& bounds) {
         if (filter.bounds.lower_bound >= filter.bounds.upper_bound) {
             return {};
         }
@@ -191,7 +191,7 @@ class DaatWandSearcher : public RankedSearcher {
         cursors.reserve(query.size());
         for (const auto& [dim_id, dim_val] : query) {
             cursors.push_back(Cursor{filter.posting_cursor(index, dim_id), index_scorer->dim_scorer(dim_val),
-                                     dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val),
+                                     bounds(index.get_dim_max_score(dim_id), dim_val),
                                      bm25_context.query_component(dim_val)});
         }
         return cursors;

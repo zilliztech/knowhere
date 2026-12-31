@@ -63,13 +63,14 @@ class DaatMaxScoreSearcher : public RankedSearcher {
 
     explicit DaatMaxScoreSearcher(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                                   const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
-                                  const uint32_t max_vec_id, const BitsetView& bitset, float dim_max_score_ratio,
+                                  const uint32_t max_vec_id, const BitsetView& bitset, const ScoreUpperBound& bounds,
                                   size_t bulk_query_nnz_threshold,
                                   float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
           filter_(bitset, max_vec_id, shared_filter_threshold),
           bm25_context_(index.get_row_sums(), *search_scorer),
-          cursors_(make_cursors(index, query, bm25_context_, filter_, dim_max_score_ratio)),
+          cursors_(make_cursors(index, query, bm25_context_, filter_, bounds)),
+          sum_margin_(bounds.sum_rounding_margin(cursors_)),
           max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
           bulk_query_nnz_threshold_(bulk_query_nnz_threshold),
@@ -101,7 +102,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     calc_upper_bounds(std::vector<Cursor>& cursors) -> std::vector<float> {
         std::vector<float> upper_bounds(cursors.size());
         auto out = upper_bounds.rbegin();
-        float bound = 0.0;
+        float bound = sum_margin_;
         for (auto pos = cursors.rbegin(); pos != cursors.rend(); ++pos) {
             bound += pos->max_score;
             *out++ = bound;
@@ -447,7 +448,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
  private:
     static std::vector<Cursor>
     make_cursors(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
-                 const BM25ScoringContext& bm25_context, const MaxScoreFilter& filter, float dim_max_score_ratio) {
+                 const BM25ScoringContext& bm25_context, const MaxScoreFilter& filter, const ScoreUpperBound& bounds) {
         if (filter.bounds.lower_bound >= filter.bounds.upper_bound) {
             return {};
         }
@@ -455,7 +456,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
         cursors.reserve(query.size());
         for (const auto& [dim_id, dim_val] : query) {
             cursors.push_back(Cursor{filter.posting_cursor(index, dim_id),
-                                     dim_max_score_ratio * index.get_dim_max_score(dim_id, dim_val),
+                                     bounds(index.get_dim_max_score(dim_id), dim_val),
                                      bm25_context.query_component(dim_val)});
         }
         return cursors;
@@ -464,6 +465,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     MaxScoreFilter filter_;
     BM25ScoringContext bm25_context_;
     std::vector<Cursor> cursors_;
+    const float sum_margin_;
     uint32_t max_vec_id_;
     IndexScorerType scorer_type_;
     const size_t bulk_query_nnz_threshold_;

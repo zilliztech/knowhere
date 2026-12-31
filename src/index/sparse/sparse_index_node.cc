@@ -186,7 +186,8 @@ class SparseInvertedIndexNode : public IndexNode {
         }
 
         if (IsMetricType(cfg.metric_type.value(), metric::BM25)) {
-            if (!cfg.bm25_k1.has_value() || !cfg.bm25_b.has_value() || !cfg.bm25_avgdl.has_value()) {
+            const bool sindi = NormalizeInvertedIndexAlgo(cfg.inverted_index_algo.value_or("")) == "SINDI";
+            if (!cfg.bm25_k1.has_value() || !cfg.bm25_b.has_value() || (sindi && !cfg.bm25_avgdl.has_value())) {
                 return Status::invalid_args;
             }
         }
@@ -870,11 +871,14 @@ class SparseInvertedIndexNode : public IndexNode {
                 index->set_build_algo(inverted_index_algo);
             }
             if (is_bm25) {
+                // Sealed builds replace this average with the measured mean, and loading restores it
+                // from the file. It only describes growing indexes and legacy files, which Milvus
+                // builds with 100 unless configured otherwise.
                 index->set_build_scorer(sparse::inverted::IndexScorerConfig{
                     .scorer_type = sparse::inverted::IndexScorerType::BM25,
                     .scorer_params = {.bm25 = {.k1 = cfg.bm25_k1.value(),
                                                .b = cfg.bm25_b.value(),
-                                               .avgdl = std::max(cfg.bm25_avgdl.value(), 1.0f)}}});
+                                               .avgdl = std::max(cfg.bm25_avgdl.value_or(100.0f), 1.0f)}}});
                 return index;
             } else if (is_ip) {
                 index->set_build_scorer(sparse::inverted::IndexScorerConfig{
@@ -1163,7 +1167,6 @@ class SparseInvertedIndexNode : public IndexNode {
             .approx =
                 {
                     .drop_ratio_search = config.drop_ratio_search.value_or(0.0f),
-                    .dim_max_score_ratio = config.dim_max_score_ratio.value_or(1.05f),
                 },
         };
 
@@ -1211,8 +1214,11 @@ class SparseInvertedIndexNode : public IndexNode {
                 Status::invalid_value_in_json, "search algorithm requires block_max_data");
         }
 
-        // prepare and check search metric type
-        if (IsMetricType(config.metric_type.value(), metric::BM25)) {
+        // Only BM25 WAND and MaxScore calibrate individual term and block maxima.
+        const bool is_bm25 = IsMetricType(config.metric_type.value(), metric::BM25);
+        auto& ratio = search_params.approx.dim_max_score_ratio;
+        ratio = config.dim_max_score_ratio.value_or(is_bm25 && need_max_scores ? 1.0f : 1.05f);
+        if (is_bm25) {
             if (!config.bm25_avgdl.has_value()) {
                 return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
                     Status::invalid_args, "BM25 parameter avgdl must be set when searching");
@@ -1232,26 +1238,21 @@ class SparseInvertedIndexNode : public IndexNode {
                                                                                   "Invalid BM25 search scorer");
             }
             bm25.avgdl = std::max(bm25.avgdl, 1.0f);
-            if (PackedStorageEnabled()) {
-                const auto& stored = index_->get_scorer_config().scorer_params.bm25;
-                const auto& requested = search_params.scorer_config.scorer_params.bm25;
-                // avgdl is a query-time collection statistic, even for sealed segments.
-                // Allow it to vary using the existing dim_max_score_ratio pruning policy.
-                if (requested.k1 != stored.k1 || requested.b != stored.b) {
-                    return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
-                        Status::invalid_args, "Packed BM25 search parameters k1 and b must match the built index");
-                }
+            const auto& built = index_->get_scorer_config().scorer_params.bm25;
+            const bool same_parameters = bm25.k1 == built.k1 && bm25.b == built.b;
+            if (PackedStorageEnabled() && !same_parameters) {
+                return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
+                    Status::invalid_args, "Packed BM25 search parameters k1 and b must match the built index");
+            }
+            if (need_max_scores && !same_parameters) {
+                return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
+                    Status::invalid_value_in_json,
+                    "BM25 parameters k1 and b in search config must be same as built index");
             }
 
-            if (need_max_scores) {
-                if (search_params.scorer_config.scorer_params.bm25.k1 !=
-                        index_->get_scorer_config().scorer_params.bm25.k1 ||
-                    search_params.scorer_config.scorer_params.bm25.b !=
-                        index_->get_scorer_config().scorer_params.bm25.b) {
-                    return expected<sparse::inverted::InvertedIndexSearchParams>::Err(
-                        Status::invalid_value_in_json,
-                        "BM25 parameters k1 and b in search config must be same as built index");
-                }
+            if (algo == InvertedIndexAlgo::SINDI && same_parameters && bm25.k1 > 0 && bm25.b > 0) {
+                // SINDI applies one multiplier to an already accumulated suffix bound.
+                ratio *= std::max(1.0f, bm25.avgdl / built.avgdl);
             }
         } else if (IsMetricType(config.metric_type.value(), metric::IP)) {
             if (index_->get_scorer_config().scorer_type != sparse::inverted::IndexScorerType::IP) {
