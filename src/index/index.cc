@@ -691,6 +691,17 @@ Index<T>::GetEmbListByIds(const DataSetPtr dataset, const std::string& metric_ty
 }
 
 template <typename T>
+expected<std::shared_ptr<const EmbListOffset>>
+Index<T>::GetEmbListOffsets() const noexcept {
+    return GuardedCall([&]() -> expected<std::shared_ptr<const EmbListOffset>> {
+        if (node == nullptr) {
+            return expected<std::shared_ptr<const EmbListOffset>>::Err(Status::empty_index, "index is empty");
+        }
+        return this->node->GetEmbListOffsets();
+    });
+}
+
+template <typename T>
 inline expected<DataSetPtr>
 Index<T>::CalcDistByIDs(const DataSetPtr dataset, const BitsetView& bitset, const int64_t* labels,
                         const size_t labels_len, const bool is_cosine, milvus::OpContext* op_context) const noexcept {

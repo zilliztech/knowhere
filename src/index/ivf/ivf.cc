@@ -134,6 +134,8 @@ class IvfIndexNode : public IndexNode {
                 bool use_knowhere_search_pool, milvus::OpContext* op_context) const override;
     expected<DataSetPtr>
     GetVectorByIds(const DataSetPtr dataset, milvus::OpContext* op_context) const override;
+    expected<std::shared_ptr<const EmbListOffset>>
+    GetEmbListOffsets() const override;
     std::optional<size_t>
     GetQueryCodeSize(const DataSetPtr dataset) const override {
         // only support fp32
@@ -1203,6 +1205,17 @@ IvfIndexNode<DataType, IndexType>::SearchEmbList(const DataSetPtr dataset, std::
                                                  const BitsetView& bitset, milvus::OpContext* op_context) const {
     FairReadLockGuard guard(*this->base_index_lock_);
     return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
+}
+
+template <typename DataType, typename IndexType>
+expected<std::shared_ptr<const EmbListOffset>>
+IvfIndexNode<DataType, IndexType>::GetEmbListOffsets() const {
+    FairReadLockGuard guard(*this->base_index_lock_);
+    auto res = IndexNode::GetEmbListOffsets();
+    if (!res.has_value()) {
+        return res;
+    }
+    return std::make_shared<const EmbListOffset>(res.value()->offset);
 }
 
 template <typename DataType, typename IndexType>

@@ -2664,6 +2664,15 @@ class HNSWIndexNodeWithFallback : public IndexNode {
         }
     }
 
+    expected<std::shared_ptr<const EmbListOffset>>
+    GetEmbListOffsets() const override {
+        const auto* target = use_base_index ? base_index.get() : fallback_search_index.get();
+        if (target == nullptr) {
+            return expected<std::shared_ptr<const EmbListOffset>>::Err(Status::empty_index, "index not loaded");
+        }
+        return target->GetEmbListOffsets();
+    }
+
  protected:
     bool use_base_index = true;
     std::unique_ptr<IndexNode> base_index;

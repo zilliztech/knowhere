@@ -1085,6 +1085,28 @@ class IndexNode : public Object {
     GetEmbListByIds(const DataSetPtr dataset, const std::string& metric_type,
                     milvus::OpContext* op_context = nullptr) const;
 
+    /**
+     * @brief Retrieve the physical (non-null) embedding-list offset table.
+     *
+     * Returns a zero-copy shared read-only handle on immutable indexes, or an
+     * immutable snapshot on indexes that support concurrent AddEmbList.
+     * Returns Status::not_implemented when no embedding-list offsets exist
+     * (including non-emb-list indexes and all-null nullable builds).
+     */
+    virtual expected<std::shared_ptr<const EmbListOffset>>
+    GetEmbListOffsets() const {
+        if (emb_list_offset_ != nullptr && !emb_list_offset_->offset.empty()) {
+            return std::shared_ptr<const EmbListOffset>(emb_list_offset_);
+        }
+        if (emb_list_strategy_ != nullptr) {
+            if (auto offset = emb_list_strategy_->GetEmbListOffset(); offset != nullptr && !offset->offset.empty()) {
+                return std::shared_ptr<const EmbListOffset>(std::move(offset));
+            }
+        }
+        return expected<std::shared_ptr<const EmbListOffset>>::Err(Status::not_implemented,
+                                                                   "emb_list offsets are not available");
+    }
+
  protected:
     /**
      * @brief Parse EMB_LIST_META header from raw bytes.
