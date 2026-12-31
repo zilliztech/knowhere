@@ -40,15 +40,17 @@ valid_bm25_scorer(const IndexScorerConfig& config) noexcept {
 }
 
 // Convert a stored, unweighted term or block maximum into a query-time pruning bound.
+// BM25 first corrects the maximum for the search avgdl. The configured ratio then scales
+// the corrected bound, so a ratio below 1 prunes equally hard whatever the averages are.
 class ScoreUpperBound {
  public:
     ScoreUpperBound(float ratio, const IndexScorerConfig& config, float build_avgdl) : ratio_(ratio) {
-        if (config.scorer_type != IndexScorerType::BM25 || ratio < 1.0f) {
+        if (config.scorer_type != IndexScorerType::BM25) {
             return;
         }
         // Leave room for FP32 rounding in the build and search scorers, including FMA differences.
         calibrate_ = true;
-        ratio_ = std::max(ratio_, kRoundingMargin);
+        margin_ = kRoundingMargin;
         const auto& bm25 = config.scorer_params.bm25;
         if (bm25.avgdl > build_avgdl && bm25.k1 > 0 && bm25.b > 0) {
             r_ = static_cast<double>(build_avgdl) / bm25.avgdl;
@@ -61,15 +63,15 @@ class ScoreUpperBound {
         if (weight == 0) {
             return 0;
         }
-        const float floor = ratio_ * (maximum * weight);
+        const float floor = margin_ * (maximum * weight);
         if (slope_ == 0 || maximum <= 0 || !std::isfinite(maximum)) {
-            return floor;
+            return ratio_ * floor;
         }
         // Write the build score as K/(1+x+y) <= M, with K=1+k1, x=k1*(1-b)/tf
         // and y=k1*b*dl/(build_avgdl*tf). At search time 1+x+r*y >= 1-r+r*K/M.
         // Thus M/(r+(1-r)*M/K) bounds the score. Apply the query weight only afterwards.
         const double upper = maximum / (r_ + slope_ * maximum);
-        return std::max(floor, static_cast<float>(upper * weight * kRoundingMargin));
+        return ratio_ * std::max(floor, static_cast<float>(upper * weight * margin_));
     }
 
     // MaxScore compares a partial score plus a suffix sum against the heap threshold.
@@ -92,6 +94,7 @@ class ScoreUpperBound {
  private:
     static constexpr float kRoundingMargin = 1.0f + 16 * std::numeric_limits<float>::epsilon();
     float ratio_;
+    float margin_ = 1.0f;
     bool calibrate_ = false;
     double r_ = 1.0;
     double slope_ = 0.0;

@@ -1250,9 +1250,9 @@ class SparseInvertedIndexNode : public IndexNode {
                     "BM25 parameters k1 and b in search config must be same as built index");
             }
 
-            if (algo == InvertedIndexAlgo::SINDI && same_parameters && ratio >= 1.0f && bm25.k1 > 0 && bm25.b > 0) {
+            if (algo == InvertedIndexAlgo::SINDI && same_parameters && bm25.k1 > 0 && bm25.b > 0) {
                 // SINDI applies one multiplier to an already accumulated suffix bound.
-                ratio = std::max(ratio, bm25.avgdl / built.avgdl);
+                ratio *= std::max(1.0f, bm25.avgdl / built.avgdl);
             }
         } else if (IsMetricType(config.metric_type.value(), metric::IP)) {
             if (index_->get_scorer_config().scorer_type != sparse::inverted::IndexScorerType::IP) {

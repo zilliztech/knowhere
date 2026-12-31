@@ -129,8 +129,8 @@ class SparseInvertedIndexConfig : public BaseConfig {
             .description("legacy unused integer multiplier; SINDI refinement uses refine_k")
             .set_default(1)
             .for_search();
-        // BM25 WAND and MaxScore calibrate each bound at search time. An explicit
-        // ratio >= 1 sets a floor, while a ratio below 1 opts into approximate pruning.
+        // Scales the score bounds after BM25 has corrected them for the search avgdl.
+        // A ratio below 1 opts into approximate pruning.
         KNOWHERE_CONFIG_DECLARE_FIELD(dim_max_score_ratio)
             .set_range(0.5, 1.3)
             .allow_empty_without_default()
