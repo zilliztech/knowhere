@@ -391,12 +391,12 @@ TEST_CASE("Test Mem Sparse Index With Float Vector", "[float metrics]") {
     }
 }
 
-TEST_CASE("Sparse long-query bulk windows match brute force", "[sparse][bulk]") {
+TEST_CASE("Sparse automatic and explicit bulk windows match brute force", "[sparse][bulk]") {
     constexpr int64_t window_size = 1 << 12;
     constexpr int64_t tail_size = 907;
     constexpr int64_t nb = window_size + tail_size;
     constexpr int64_t nq = 2;
-    constexpr int64_t dim = 64;
+    const int64_t dim = GENERATE(8, 64);
     constexpr int64_t topk = 3;
     constexpr int64_t boundary_doc_ids[] = {window_size - 1, window_size, nb - 1};
     static_assert(nb > window_size);
@@ -405,10 +405,10 @@ TEST_CASE("Sparse long-query bulk windows match brute force", "[sparse][bulk]") 
     const auto metric = GENERATE(knowhere::metric::IP, knowhere::metric::BM25);
     const auto filter_ratio = GENERATE(0.0f, 0.5f, 0.9f);
     const auto codec = GENERATE("block_streamvbyte", "block_adaptive");
-    CAPTURE(metric, filter_ratio, codec);
+    CAPTURE(metric, filter_ratio, codec, dim);
 
-    // Every document occurs on two high-impact posting lists. The remaining terms rotate across documents, keeping
-    // the query long while still exercising essential-partition shrink. The three dense documents make both sides
+    // Every document occurs on two high-impact posting lists. The remaining terms rotate across documents,
+    // exercising essential-partition shrink. The three dense documents make both sides
     // of the 4096 boundary and the final document mandatory top-k hits.
     std::vector<std::map<int32_t, float>> train_data(nb);
     for (int64_t doc_id = 0; doc_id < nb; ++doc_id) {
@@ -432,7 +432,7 @@ TEST_CASE("Sparse long-query bulk windows match brute force", "[sparse][bulk]") 
     auto query_ds = GenSparseDataSet(query_data, dim);
     const auto* queries = static_cast<const knowhere::sparse::SparseRow<float>*>(query_ds->GetTensor());
     for (int64_t i = 0; i < nq; ++i) {
-        REQUIRE(queries[i].size() >= 32);
+        REQUIRE(queries[i].size() == static_cast<size_t>(dim));
     }
 
     knowhere::Json build_json;
@@ -479,10 +479,14 @@ TEST_CASE("Sparse long-query bulk windows match brute force", "[sparse][bulk]") 
                      .value();
     REQUIRE(index.Build(train_ds, build_json) == knowhere::Status::success);
     for (const std::string search_algo : {"DAAT_MAXSCORE", "BLOCK_MAX_MAXSCORE"}) {
-        for (const int32_t bulk_query_nnz_threshold : {0, static_cast<int32_t>(dim + 1)}) {
+        for (const int32_t bulk_query_nnz_threshold : {-1, 0, static_cast<int32_t>(dim + 1)}) {
             CAPTURE(search_algo, bulk_query_nnz_threshold);
             search_json[knowhere::indexparam::SEARCH_ALGO] = search_algo;
-            search_json[knowhere::indexparam::BULK_QUERY_NNZ_THRESHOLD] = bulk_query_nnz_threshold;
+            if (bulk_query_nnz_threshold < 0) {
+                search_json.erase(knowhere::indexparam::BULK_QUERY_NNZ_THRESHOLD);
+            } else {
+                search_json[knowhere::indexparam::BULK_QUERY_NNZ_THRESHOLD] = bulk_query_nnz_threshold;
+            }
             auto actual = index.Search(query_ds, search_json, bitset);
             REQUIRE(actual.has_value());
             REQUIRE(GetKNNRecall(*expected.value(), *actual.value()) >= 0.99f);

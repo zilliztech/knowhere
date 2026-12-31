@@ -1161,7 +1161,7 @@ class SparseInvertedIndexNode : public IndexNode {
     expected<sparse::inverted::InvertedIndexSearchParams>
     PrepareSearchParams(const SparseInvertedIndexConfig& config) const {
         sparse::inverted::InvertedIndexSearchParams search_params = {
-            .bulk_query_nnz_threshold = static_cast<size_t>(config.bulk_query_nnz_threshold.value()),
+            .bulk_query_nnz_threshold = config.bulk_query_nnz_threshold,
             .shared_filter_threshold =
                 config.shared_filter_threshold.value_or(sparse::inverted::kDefaultSharedFilterThreshold),
             .approx =

@@ -137,8 +137,8 @@ class SparseInvertedIndexConfig : public BaseConfig {
             .description("scale score bounds (default 1 for BM25 WAND/MaxScore, 1.05 otherwise)")
             .for_search();
         KNOWHERE_CONFIG_DECLARE_FIELD(bulk_query_nnz_threshold)
-            .description("minimum effective query nnz to use bulk-window MaxScore scoring")
-            .set_default(20)
+            .description("minimum nnz for bulk MaxScore (default 20, adaptive for BM25 DAAT block indexes)")
+            .allow_empty_without_default()
             .set_range(0, std::numeric_limits<CFG_INT::value_type>::max())
             .for_search();
         KNOWHERE_CONFIG_DECLARE_FIELD(shared_filter_threshold)
