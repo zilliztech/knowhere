@@ -177,7 +177,7 @@ void exhaustive_cosine_seq_impl_typed(
                     ? y_inv_norms[j]
                     : 1.0f / std::max(sqrtf(norm_computer(y + j * d, d)), FLT_MIN);
 
-            resi.add_result(ip * (x_inv_norm * y_inv_norm), j);
+            resi.add_result(std::clamp(ip * (x_inv_norm * y_inv_norm), -1.0f, 1.0f), j);
         };
         resi.begin(i);
         // the lambda that applies a filtered element
@@ -216,6 +216,21 @@ void exhaustive_cosine_seq_impl_typed(
         resi.end();
     }
 }
+
+template <typename Fn>
+void dispatch_typed_selector(const IDSelector* sel, Fn&& fn) {
+    if (const auto* sel_bs =
+                dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
+        fn(*sel_bs);
+    } else if (const auto* sel_arr =
+                       dynamic_cast<const IDSelectorArray*>(sel)) {
+        fn(*sel_arr);
+    } else if (sel == nullptr) {
+        fn(IDSelectorAll());
+    } else {
+        fn(*sel);
+    }
+}
 } // namespace
 
 template <typename DataType>
@@ -239,32 +254,14 @@ void knn_inner_product_typed(
     }
     if (k < distance_compute_min_k_reservoir) {
         HeapBlockResultHandler<CMin<float, int64_t>> res(nx, vals, ids, k);
-        if (const auto* sel_bs =
-                    dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
-            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_bs);
-        } else if (const auto* sel_arr =
-                           dynamic_cast<const IDSelectorArray*>(sel)) {
-            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_arr);
-        } else if (sel == nullptr) {
-            exhaustive_inner_product_impl_typed(
-                    x, y, d, nx, ny, res, IDSelectorAll());
-        } else {
-            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel);
-        }
+        dispatch_typed_selector(sel, [&](const auto& s) {
+            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, s);
+        });
     } else {
         ReservoirBlockResultHandler<CMin<float, int64_t>> res(nx, vals, ids, k);
-        if (const auto* sel_bs =
-                    dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
-            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_bs);
-        } else if (const auto* sel_arr =
-                           dynamic_cast<const IDSelectorArray*>(sel)) {
-            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel_arr);
-        } else if (sel == nullptr) {
-            exhaustive_inner_product_impl_typed(
-                    x, y, d, nx, ny, res, IDSelectorAll());
-        } else {
-            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, *sel);
-        }
+        dispatch_typed_selector(sel, [&](const auto& s) {
+            exhaustive_inner_product_impl_typed(x, y, d, nx, ny, res, s);
+        });
     }
 
     if (imin != 0) {
@@ -346,32 +343,14 @@ void knn_L2sqr_typed(
     }
     if (k < distance_compute_min_k_reservoir) {
         HeapBlockResultHandler<CMax<float, int64_t>> res(nx, vals, ids, k);
-        if (const auto* sel_bs =
-                    dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
-            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_bs);
-        } else if (const auto* sel_arr =
-                           dynamic_cast<const IDSelectorArray*>(sel)) {
-            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_arr);
-        } else if (sel == nullptr) {
-            exhaustive_L2sqr_seq_impl_typed(
-                    x, y, d, nx, ny, res, IDSelectorAll());
-        } else {
-            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel);
-        }
+        dispatch_typed_selector(sel, [&](const auto& s) {
+            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, s);
+        });
     } else {
         ReservoirBlockResultHandler<CMax<float, int64_t>> res(nx, vals, ids, k);
-        if (const auto* sel_bs =
-                    dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
-            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_bs);
-        } else if (const auto* sel_arr =
-                           dynamic_cast<const IDSelectorArray*>(sel)) {
-            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel_arr);
-        } else if (sel == nullptr) {
-            exhaustive_L2sqr_seq_impl_typed(
-                    x, y, d, nx, ny, res, IDSelectorAll());
-        } else {
-            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, *sel);
-        }
+        dispatch_typed_selector(sel, [&](const auto& s) {
+            exhaustive_L2sqr_seq_impl_typed(x, y, d, nx, ny, res, s);
+        });
     }
     if (imin != 0) {
         for (size_t i = 0; i < nx * k; i++) {
@@ -452,38 +431,14 @@ void knn_cosine_typed(
     }
     if (k < distance_compute_min_k_reservoir) {
         HeapBlockResultHandler<CMin<float, int64_t>> res(nx, vals, ids, k);
-        if (const auto* sel_bs =
-                    dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, *sel_bs);
-        } else if (const auto* sel_arr =
-                           dynamic_cast<const IDSelectorArray*>(sel)) {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, *sel_arr);
-        } else if (sel == nullptr) {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, IDSelectorAll());
-        } else {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, *sel);
-        }
+        dispatch_typed_selector(sel, [&](const auto& s) {
+            exhaustive_cosine_seq_impl_typed(x, y, y_inv_norms, d, nx, ny, res, s);
+        });
     } else {
         ReservoirBlockResultHandler<CMin<float, int64_t>> res(nx, vals, ids, k);
-        if (const auto* sel_bs =
-                    dynamic_cast<const ::knowhere::BitsetViewIDSelector*>(sel)) {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, *sel_bs);
-        } else if (const auto* sel_arr =
-                           dynamic_cast<const IDSelectorArray*>(sel)) {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, *sel_arr);
-        } else if (sel == nullptr) {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, IDSelectorAll());
-        } else {
-            exhaustive_cosine_seq_impl_typed(
-                    x, y, y_inv_norms, d, nx, ny, res, *sel);
-        }
+        dispatch_typed_selector(sel, [&](const auto& s) {
+            exhaustive_cosine_seq_impl_typed(x, y, y_inv_norms, d, nx, ny, res, s);
+        });
     }
     if (imin != 0) {
         for (size_t i = 0; i < nx * k; i++) {

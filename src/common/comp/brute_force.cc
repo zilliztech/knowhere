@@ -152,26 +152,33 @@ CanEnumerateSortedBruteForceMetric(faiss::MetricType faiss_metric_type) {
            faiss_metric_type == faiss::METRIC_Jaccard || faiss_metric_type == faiss::METRIC_Hamming;
 }
 
+inline float
+NeutralDistanceForFaissMetric(faiss::MetricType faiss_metric_type) {
+    if (faiss_metric_type == faiss::METRIC_INNER_PRODUCT) {
+        return faiss::CMin<float, int64_t>::neutral();
+    }
+    if (faiss_metric_type == faiss::METRIC_Hamming) {
+        return static_cast<float>(faiss::CMax<int32_t, int64_t>::neutral());
+    }
+    return faiss::CMax<float, int64_t>::neutral();
+}
+
 inline void
 BuildChunkLocalValidIds(const BitsetView& bitset, size_t chunk_pub_begin, size_t chunk_rows,
                         std::vector<faiss::idx_t>& local_ids) {
     local_ids.clear();
-    const int32_t* all_valid = bitset.sorted_valid_ids();
-    const size_t all_valid_cnt = bitset.sorted_valid_count();
-    if (all_valid_cnt == 0 || chunk_rows == 0 ||
-        chunk_pub_begin > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    if (chunk_rows == 0) {
         return;
     }
-    const size_t chunk_pub_end = chunk_pub_begin + chunk_rows;
-    const int32_t* begin_it =
-        std::lower_bound(all_valid, all_valid + all_valid_cnt, static_cast<int32_t>(chunk_pub_begin));
-    const int32_t* end_it =
-        chunk_pub_end > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-            ? (all_valid + all_valid_cnt)
-            : std::lower_bound(begin_it, all_valid + all_valid_cnt, static_cast<int32_t>(chunk_pub_end));
-    local_ids.resize(static_cast<size_t>(end_it - begin_it));
+    const size_t beg_pos = bitset.count_valid_before(chunk_pub_begin);
+    const size_t end_pos = bitset.count_valid_before(chunk_pub_begin + chunk_rows);
+    if (end_pos <= beg_pos) {
+        return;
+    }
+    const int32_t* all_valid = bitset.sorted_valid_ids();
+    local_ids.resize(end_pos - beg_pos);
     for (size_t i = 0; i < local_ids.size(); ++i) {
-        local_ids[i] = static_cast<faiss::idx_t>(static_cast<size_t>(begin_it[i]) - chunk_pub_begin);
+        local_ids[i] = static_cast<faiss::idx_t>(static_cast<size_t>(all_valid[beg_pos + i]) - chunk_pub_begin);
     }
 }
 
@@ -723,15 +730,18 @@ BruteForceSearchWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr quer
         const bool use_array_sel =
             bitset.enumerable() && CanEnumerateSortedBruteForceMetric(faiss_metric_type) && xb_id_offset >= 0;
         std::vector<faiss::idx_t> local_valid_ids;
-        const faiss::idx_t dummy_id = 0;
         if (use_array_sel) {
             BuildChunkLocalValidIds(bitset, static_cast<size_t>(xb_id_offset), static_cast<size_t>(nb),
                                     local_valid_ids);
+            if (local_valid_ids.empty()) {
+                std::fill_n(ids, static_cast<size_t>(nq) * topk, int64_t{-1});
+                std::fill_n(dis, static_cast<size_t>(nq) * topk, NeutralDistanceForFaissMetric(faiss_metric_type));
+                return Status::success;
+            }
         } else {
             PrepareBitsetForInternalRange(bitset, nb, static_cast<size_t>(xb_id_offset));
         }
-        faiss::IDSelectorArray arr_sel(local_valid_ids.size(),
-                                       local_valid_ids.empty() ? &dummy_id : local_valid_ids.data());
+        faiss::IDSelectorArray arr_sel(local_valid_ids.size(), local_valid_ids.data());
 
         auto labels = ids;
         auto distances = dis;
@@ -1312,21 +1322,12 @@ SearchSparseWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr query_da
     const int32_t* sorted_begin = nullptr;
     const int32_t* sorted_end = nullptr;
     if (enumerate_sorted) {
-        const int32_t* all_valid = bitset.sorted_valid_ids();
-        const size_t all_valid_cnt = bitset.sorted_valid_count();
         const size_t pub_begin = static_cast<size_t>(xb_id_offset);
-        const size_t pub_end = pub_begin + static_cast<size_t>(rows);
-        sorted_begin = all_valid;
-        sorted_end = all_valid;
-        if (all_valid_cnt > 0 && pub_begin <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            sorted_begin = std::lower_bound(all_valid, all_valid + all_valid_cnt, static_cast<int32_t>(pub_begin));
-            const int32_t clamp_end = pub_end > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-                                          ? std::numeric_limits<int32_t>::max()
-                                          : static_cast<int32_t>(pub_end);
-            sorted_end = (pub_end > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-                             ? (all_valid + all_valid_cnt)
-                             : std::lower_bound(sorted_begin, all_valid + all_valid_cnt, clamp_end);
-        }
+        const size_t beg_pos = bitset.count_valid_before(pub_begin);
+        const size_t end_pos = bitset.count_valid_before(pub_begin + static_cast<size_t>(rows));
+        const int32_t* all_valid = bitset.sorted_valid_ids();
+        sorted_begin = all_valid + beg_pos;
+        sorted_end = all_valid + end_pos;
     } else {
         PrepareBitsetForInternalRange(bitset, rows, static_cast<size_t>(xb_id_offset));
     }

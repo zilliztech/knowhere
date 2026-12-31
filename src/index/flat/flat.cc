@@ -110,26 +110,33 @@ class FlatIndexNode : public IndexNode {
             }
         }
 
+        auto len = k * nq;
         std::vector<faiss::idx_t> valid_ids;
-        const faiss::idx_t dummy_id = 0;
         if (working_bitset.enumerable()) {
             const int32_t* src = working_bitset.sorted_valid_ids();
-            const size_t cnt = working_bitset.sorted_valid_count();
-            const size_t ntotal = static_cast<size_t>(index_->ntotal);
-            const size_t limit =
-                (cnt == 0 || ntotal == 0)
-                    ? 0
-                    : (ntotal > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-                           ? cnt
-                           : static_cast<size_t>(std::lower_bound(src, src + cnt, static_cast<int32_t>(ntotal)) - src));
+            const size_t limit = working_bitset.count_valid_before(static_cast<size_t>(index_->ntotal));
+            if (limit == 0) {
+                auto* empty_ids = new int64_t[len];
+                auto* empty_dis = new float[len];
+                std::fill_n(empty_ids, len, int64_t{-1});
+                float neutral = faiss::CMax<float, int64_t>::neutral();
+                if (index_->metric_type == faiss::METRIC_INNER_PRODUCT) {
+                    neutral = faiss::CMin<float, int64_t>::neutral();
+                } else if (index_->metric_type == faiss::METRIC_Hamming) {
+                    neutral = static_cast<float>(faiss::CMax<int32_t, int64_t>::neutral());
+                }
+                std::fill_n(empty_dis, len, neutral);
+                auto res = GenResultDataSet(nq, k, empty_ids, empty_dis);
+                MapSearchResultIdsToOutIds(res);
+                return res;
+            }
             valid_ids.resize(limit);
             for (size_t i = 0; i < limit; ++i) {
                 valid_ids[i] = static_cast<faiss::idx_t>(src[i]);
             }
         }
-        faiss::IDSelectorArray arr_idselector(valid_ids.size(), valid_ids.empty() ? &dummy_id : valid_ids.data());
+        faiss::IDSelectorArray arr_idselector(valid_ids.size(), valid_ids.data());
 
-        auto len = k * nq;
         int64_t* ids = nullptr;
         float* distances = nullptr;
         try {

@@ -261,6 +261,15 @@ WrapIteratorsWithPreparedBitset(std::vector<IndexNode::IteratorPtr>& iterators,
     }
 }
 
+inline expected<IndexNode::PreparedBitset>
+PrepareIndexBitset(const IndexNode& node, const BaseConfig& cfg, BitsetView bitset) {
+    if (bitset.is_sorted_list() && cfg.metric_type.has_value() &&
+        get_el_metric_type(cfg.metric_type.value()).has_value()) {
+        bitset.EnsureDense();
+    }
+    return node.PrepareBitset(bitset);
+}
+
 template <typename T>
 expected<bool>
 Index<T>::HasValidity() const noexcept {
@@ -549,12 +558,7 @@ Index<T>::Search(const DataSetPtr dataset, const Json& json, const BitsetView& b
             return expected<DataSetPtr>::Err(Status::invalid_args,
                                              "Deferred filter search does not support embedding-list metrics");
         }
-        BitsetView input_bitset = bitset_;
-        if (input_bitset.is_sorted_list() && cfg->metric_type.has_value() &&
-            get_el_metric_type(cfg->metric_type.value()).has_value()) {
-            input_bitset.EnsureDense();
-        }
-        auto bitset_or = this->node->PrepareBitset(input_bitset);
+        auto bitset_or = PrepareIndexBitset(*this->node, *cfg, bitset_);
         if (!bitset_or.has_value()) {
             return expected<DataSetPtr>::Err(bitset_or.error(), bitset_or.what());
         }
@@ -605,12 +609,7 @@ Index<T>::AnnIterator(const DataSetPtr dataset, const Json& json, const BitsetVi
         if (status != Status::success) {
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(status, msg);
         }
-        BitsetView input_bitset = bitset_;
-        if (input_bitset.is_sorted_list() && cfg->metric_type.has_value() &&
-            get_el_metric_type(cfg->metric_type.value()).has_value()) {
-            input_bitset.EnsureDense();
-        }
-        auto bitset_or = this->node->PrepareBitset(input_bitset);
+        auto bitset_or = PrepareIndexBitset(*this->node, *cfg, bitset_);
         if (!bitset_or.has_value()) {
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(bitset_or.error(),
                                                                                     bitset_or.what());
@@ -651,12 +650,7 @@ Index<T>::RangeSearch(const DataSetPtr dataset, const Json& json, const BitsetVi
         if (status != Status::success) {
             return expected<DataSetPtr>::Err(status, std::move(msg));
         }
-        BitsetView input_bitset = bitset_;
-        if (input_bitset.is_sorted_list() && cfg->metric_type.has_value() &&
-            get_el_metric_type(cfg->metric_type.value()).has_value()) {
-            input_bitset.EnsureDense();
-        }
-        auto bitset_or = this->node->PrepareBitset(input_bitset);
+        auto bitset_or = PrepareIndexBitset(*this->node, *cfg, bitset_);
         if (!bitset_or.has_value()) {
             return expected<DataSetPtr>::Err(bitset_or.error(), bitset_or.what());
         }

@@ -29,6 +29,23 @@
 
 namespace knowhere {
 
+namespace {
+
+bool
+CheckEnumerableBruteForce(const BitsetView& bitset) {
+    if (!bitset.enumerable()) {
+        return false;
+    }
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
+    if (bitset.size() > 0) {
+        knowhere::knowhere_hnsw_bitset_ratio.Observe(static_cast<double>(bitset.count()) / bitset.size());
+    }
+#endif
+    return true;
+}
+
+}  // namespace
+
 // Decides whether a brute force should be used instead of a regular HNSW search.
 // This may be applicable in case of very large topk values or
 //   extremely high filtering levels.
@@ -39,13 +56,7 @@ WhetherPerformBruteForceSearch(const faiss::Index* index, const BaseConfig& cfg,
         return std::nullopt;
     }
 
-    if (bitset.enumerable()) {
-#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
-        if (bitset.size() > 0) {
-            double ratio = (static_cast<double>(bitset.count())) / bitset.size();
-            knowhere::knowhere_hnsw_bitset_ratio.Observe(ratio);
-        }
-#endif
+    if (CheckEnumerableBruteForce(bitset)) {
         return true;
     }
 
@@ -82,13 +93,7 @@ WhetherPerformBruteForceRangeSearch(const faiss::Index* index, const FaissHnswCo
         return std::nullopt;
     }
 
-    if (bitset.enumerable()) {
-#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
-        if (bitset.size() > 0) {
-            double ratio = (static_cast<double>(bitset.count())) / bitset.size();
-            knowhere::knowhere_hnsw_bitset_ratio.Observe(ratio);
-        }
-#endif
+    if (CheckEnumerableBruteForce(bitset)) {
         return true;
     }
 

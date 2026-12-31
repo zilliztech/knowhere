@@ -62,6 +62,8 @@ class BitsetView {
                                 (valid_count > 1 && valid_ids[0] >= valid_ids[valid_count - 1]))) {
             throw std::invalid_argument("Sorted valid IDs out of universe bounds or not strictly ascending");
         }
+        assert(valid_count <= 1 || std::adjacent_find(valid_ids, valid_ids + valid_count,
+                                                      std::greater_equal<int32_t>{}) == valid_ids + valid_count);
         BitsetView view(nullptr, universe, universe - valid_count);
         view.owner_ = std::move(owner);
         view.sorted_valid_ids_ = valid_ids;
@@ -94,6 +96,23 @@ class BitsetView {
             throw std::logic_error("Filter is not in sorted-list mode");
         }
         return sorted_valid_count_;
+    }
+
+    // Returns the count of valid IDs strictly less than `limit` in O(log V).
+    size_t
+    count_valid_before(size_t limit) const {
+        if (!enumerable()) {
+            throw std::logic_error("Filter is not in sorted-list mode");
+        }
+        if (sorted_valid_count_ == 0 || sorted_valid_ids_ == nullptr || limit == 0) {
+            return 0;
+        }
+        if (limit >= num_bits_ || limit > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            return sorted_valid_count_;
+        }
+        return static_cast<size_t>(
+            std::lower_bound(sorted_valid_ids_, sorted_valid_ids_ + sorted_valid_count_, static_cast<int32_t>(limit)) -
+            sorted_valid_ids_);
     }
 
     // Explicitly materializes a Knowhere-owned Dense bitmap from the sorted valid
@@ -160,14 +179,7 @@ class BitsetView {
         if (length == 0) {
             return {};
         }
-        const size_t prefix_cnt =
-            (sorted_valid_count_ == 0 || sorted_valid_ids_ == nullptr)
-                ? 0
-                : static_cast<size_t>(std::lower_bound(sorted_valid_ids_, sorted_valid_ids_ + sorted_valid_count_,
-                                                       length > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-                                                           ? std::numeric_limits<int32_t>::max()
-                                                           : static_cast<int32_t>(length)) -
-                                      sorted_valid_ids_);
+        const size_t prefix_cnt = count_valid_before(length);
         BitsetView view = FromSortedValidIds(owner_, prefix_cnt == 0 ? nullptr : sorted_valid_ids_, prefix_cnt, length);
         view.require_id_boundary_ = require_id_boundary_;
         return view;
@@ -491,24 +503,23 @@ class BitsetView {
         if (hi_bit <= low_bit) {
             return std::nullopt;
         }
-        const auto* raw = data();
         const size_t low_word = low_bit >> 6;
         size_t word_index = (hi_bit - 1) >> 6;
-        uint64_t valid = ~load_word_from_(raw, word_index) & lower_bits_mask(((hi_bit - 1) & 63) + 1);
+        uint64_t valid = ~load_word(word_index) & lower_bits_mask(((hi_bit - 1) & 63) + 1);
         // Check nearby words before reading a whole block. Only the initial word
         // can extend past the end of the backing buffer.
         for (size_t i = 0; i < 2 && valid == 0 && word_index > low_word; ++i) {
             --word_index;
-            valid = ~load_u64_unaligned_(raw + (word_index << 3));
+            valid = ~load_u64_unaligned_(bits_ + (word_index << 3));
         }
         if (valid == 0 && word_index > low_word) {
             // Leave the potentially partial low word for the offset mask below.
-            while (word_index - low_word > kScanWords && all_words_filtered(raw, word_index - kScanWords)) {
+            while (word_index - low_word > kScanWords && all_words_filtered(word_index - kScanWords)) {
                 word_index -= kScanWords;
             }
             do {
                 --word_index;
-                valid = ~load_u64_unaligned_(raw + (word_index << 3));
+                valid = ~load_u64_unaligned_(bits_ + (word_index << 3));
             } while (valid == 0 && word_index > low_word);
         }
         if (word_index == low_word) {
@@ -538,7 +549,6 @@ class BitsetView {
             return size();
         }
         if (has_out_ids()) {
-            (void)data();
             for (size_t i = from; i < size(); ++i) {
                 if (!test(i)) {
                     return i;
@@ -553,22 +563,21 @@ class BitsetView {
             return size();
         }
 
-        const auto* raw = data();
         const size_t begin = offset + from;
         const size_t end = offset + count;
         const size_t last = (end - 1) >> 6;
         size_t word = begin >> 6;
-        uint64_t valid = ~load_word_from_(raw, word) & ~lower_bits_mask(begin & 63);
+        uint64_t valid = ~load_word(word) & ~lower_bits_mask(begin & 63);
         if (valid == 0 && word < last) {
             ++word;
-            // Leave the potentially partial last word to load_word_from_.
-            while (last - word >= kScanWords && all_words_filtered(raw, word)) {
+            // Leave the potentially partial last word to load_word.
+            while (last - word >= kScanWords && all_words_filtered(word)) {
                 word += kScanWords;
             }
-            while (word < last && load_u64_unaligned_(raw + (word << 3)) == ~uint64_t{0}) {
+            while (word < last && load_u64_unaligned_(bits_ + (word << 3)) == ~uint64_t{0}) {
                 ++word;
             }
-            valid = ~load_word_from_(raw, word);
+            valid = ~load_word(word);
         }
         if (word == last) {
             valid &= lower_bits_mask(((end - 1) & 63) + 1);
@@ -585,7 +594,6 @@ class BitsetView {
         if (empty()) {
             return "";
         }
-        (void)data();
         std::stringbuf buf;
         to = std::min<size_t>(to, num_bits_);
         for (size_t i = from; i < to; i++) {
@@ -600,28 +608,14 @@ class BitsetView {
     count_filtered_bits_impl_(size_t bit_offset, size_t bit_count, bool has_valid_bitmap, ValidByteAt valid_byte_at,
                               ValidWordAt valid_word_at) {
         if (enumerable() && bit_offset == 0 && !has_valid_bitmap) {
-            if (num_bits_ == 0 || bit_count == 0) {
-                set_vector_count(0);
-                set_filter_count(0);
-                return;
-            }
             const size_t count_bits = std::min(bit_count, num_bits_);
-            const size_t valid_in_prefix =
-                (count_bits >= num_bits_ || sorted_valid_count_ == 0 || sorted_valid_ids_ == nullptr)
-                    ? (count_bits >= num_bits_ ? sorted_valid_count_ : 0)
-                    : static_cast<size_t>(
-                          std::lower_bound(sorted_valid_ids_, sorted_valid_ids_ + sorted_valid_count_,
-                                           count_bits > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-                                               ? std::numeric_limits<int32_t>::max()
-                                               : static_cast<int32_t>(count_bits)) -
-                          sorted_valid_ids_);
+            const size_t valid_in_prefix = count_valid_before(count_bits);
             set_vector_count(count_bits);
             set_filter_count(count_bits - valid_in_prefix);
             return;
         }
         EnsureDense();
-        const auto* raw = bits_;
-        if (raw == nullptr || num_bits_ == 0 || bit_count == 0 || bit_offset >= num_bits_) {
+        if (bits_ == nullptr || num_bits_ == 0 || bit_count == 0 || bit_offset >= num_bits_) {
             set_vector_count(0);
             set_filter_count(0);
             return;
@@ -637,7 +631,7 @@ class BitsetView {
             const auto byte_idx = bit_pos >> 3;
             const auto bits_in_byte = std::min<size_t>(8 - (bit_pos & 0x7), end_bit - bit_pos);
             const auto mask = static_cast<uint8_t>(((1U << bits_in_byte) - 1) << (bit_pos & 0x7));
-            auto bits = raw[byte_idx];
+            auto bits = bits_[byte_idx];
             auto valid_bits = mask;
             if (has_valid_bitmap) {
                 valid_bits &= valid_byte_at(byte_idx);
@@ -654,7 +648,7 @@ class BitsetView {
         const auto byte_begin = bit_pos >> 3;
         const auto len_uint64 = full_bytes >> 3;
         for (size_t i = 0; i < len_uint64; ++i) {
-            auto bits = load_u64_unaligned_(raw + byte_begin + i * sizeof(uint64_t));
+            auto bits = load_u64_unaligned_(bits_ + byte_begin + i * sizeof(uint64_t));
             if (has_valid_bitmap) {
                 auto valid_bits = valid_word_at(byte_begin + i * sizeof(uint64_t));
                 vector_count += __builtin_popcountll(valid_bits);
@@ -668,7 +662,7 @@ class BitsetView {
         auto byte_pos = byte_begin + (len_uint64 << 3);
         const auto byte_end = byte_begin + full_bytes;
         while (byte_pos < byte_end) {
-            auto bits = raw[byte_pos];
+            auto bits = bits_[byte_pos];
             if (has_valid_bitmap) {
                 auto valid_bits = valid_byte_at(byte_pos);
                 vector_count += __builtin_popcount(static_cast<unsigned>(valid_bits));
@@ -685,7 +679,7 @@ class BitsetView {
             const auto byte_idx = bit_pos >> 3;
             const auto tail_bits = end_bit - bit_pos;
             const auto mask = static_cast<uint8_t>((1U << tail_bits) - 1);
-            auto bits = raw[byte_idx];
+            auto bits = bits_[byte_idx];
             auto valid_bits = mask;
             if (has_valid_bitmap) {
                 valid_bits &= valid_byte_at(byte_idx);
@@ -717,44 +711,38 @@ class BitsetView {
     static constexpr size_t kScanWords = 8;
 
     // Only scan complete words inside the view. A zero bit is an unfiltered row.
-    static bool
-    all_words_filtered(const uint8_t* raw, size_t first_word) {
+    bool
+    all_words_filtered(size_t first_word) const {
         uint64_t all = ~uint64_t{0};
         for (size_t i = 0; i < kScanWords; ++i) {
-            all &= load_u64_unaligned_(raw + ((first_word + i) << 3));
+            all &= load_u64_unaligned_(bits_ + ((first_word + i) << 3));
         }
         return all == ~uint64_t{0};
     }
 
     uint64_t
-    load_word_from_(const uint8_t* raw, size_t word_index) const {
+    load_word(size_t word_index) const {
         const size_t bytes = byte_size();
-        if (raw == nullptr || bytes == 0 || word_index > (bytes - 1) / sizeof(uint64_t)) {
+        if (bits_ == nullptr || bytes == 0 || word_index > (bytes - 1) / sizeof(uint64_t)) {
             return 0;
         }
 
         const size_t byte_offset = word_index * sizeof(uint64_t);
-        const auto* ptr = raw + byte_offset;
+        const auto* data = bits_ + byte_offset;
         const size_t remaining_bytes = bytes - byte_offset;
         if (remaining_bytes >= sizeof(uint64_t)) {
-            return load_u64_unaligned_(ptr);
+            return load_u64_unaligned_(data);
         }
 
         uint64_t word = 0;
         for (size_t byte = 0; byte < remaining_bytes; ++byte) {
-            word |= static_cast<uint64_t>(ptr[byte]) << (byte * 8);
+            word |= static_cast<uint64_t>(data[byte]) << (byte * 8);
         }
         return word;
     }
 
-    uint64_t
-    load_word(size_t word_index) const {
-        return load_word_from_(data(), word_index);
-    }
-
     bool
     all_bits_set(size_t bit_begin, size_t bit_end) const {
-        const auto* raw = data();
         const size_t first_word = bit_begin >> 6;
         const size_t last_word = (bit_end - 1) >> 6;
         const uint64_t first_mask = ~lower_bits_mask(bit_begin & 63);
@@ -762,18 +750,18 @@ class BitsetView {
 
         if (first_word == last_word) {
             const uint64_t mask = first_mask & last_mask;
-            return (load_word_from_(raw, first_word) & mask) == mask;
+            return (load_word(first_word) & mask) == mask;
         }
 
-        if ((load_word_from_(raw, first_word) & first_mask) != first_mask) {
+        if ((load_word(first_word) & first_mask) != first_mask) {
             return false;
         }
         for (size_t word_index = first_word + 1; word_index < last_word; ++word_index) {
-            if (load_u64_unaligned_(raw + (word_index << 3)) != ~uint64_t{0}) {
+            if (load_u64_unaligned_(bits_ + (word_index << 3)) != ~uint64_t{0}) {
                 return false;
             }
         }
-        return (load_word_from_(raw, last_word) & last_mask) == last_mask;
+        return (load_word(last_word) & last_mask) == last_mask;
     }
 
     bool

@@ -1066,25 +1066,10 @@ class FaissHnswIterator : public IndexIterator {
             (use_refine && faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) ? -1.0f : 1.0f;
         const size_t limit =
             faiss::cppcontrib::knowhere::clamp_sorted_valid_ids_count(index->ntotal, valid_ids, valid_count);
-
         workspace.dists.reserve(limit);
-        size_t pos = 0;
-        for (; pos + 4 <= limit; pos += 4) {
-            const faiss::idx_t id0 = valid_ids[pos];
-            const faiss::idx_t id1 = valid_ids[pos + 1];
-            const faiss::idx_t id2 = valid_ids[pos + 2];
-            const faiss::idx_t id3 = valid_ids[pos + 3];
-            float dis[4];
-            qdis.distances_batch_4(id0, id1, id2, id3, dis[0], dis[1], dis[2], dis[3]);
-            workspace.dists.emplace_back(id0, sign * dis[0]);
-            workspace.dists.emplace_back(id1, sign * dis[1]);
-            workspace.dists.emplace_back(id2, sign * dis[2]);
-            workspace.dists.emplace_back(id3, sign * dis[3]);
-        }
-        for (; pos < limit; ++pos) {
-            const faiss::idx_t id = valid_ids[pos];
-            workspace.dists.emplace_back(id, sign * qdis(id));
-        }
+        faiss::cppcontrib::knowhere::for_each_selected_distance_batch_4(
+            index->ntotal, qdis, valid_ids, valid_count,
+            [&](const faiss::idx_t id, const float dist) { workspace.dists.emplace_back(id, sign * dist); });
     }
 
     void
@@ -1227,8 +1212,7 @@ class FaissHnswIterator : public IndexIterator {
     next_batch(std::function<void(const std::vector<DistId>&)> batch_handler) override {
         if (workspace.bitset.enumerable()) {
             if (!workspace.initial_search_done) {
-                brute_force_scan_sorted_ids(workspace.bitset.sorted_valid_ids(),
-                                            workspace.bitset.sorted_valid_count());
+                brute_force_scan_sorted_ids(workspace.bitset.sorted_valid_ids(), workspace.bitset.sorted_valid_count());
                 workspace.initial_search_done = true;
             }
             finalize_batch(batch_handler);
@@ -1285,8 +1269,8 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
 
     bool
     SupportsEnumerableFilter() const override {
-        return indexes.size() <= 1 && labels.empty() && emb_list_offset_ == nullptr &&
-               id_map_.InToOutIds().empty() && id_map_.ValidBitmap().empty();
+        return indexes.size() <= 1 && labels.empty() && emb_list_offset_ == nullptr && id_map_.InToOutIds().empty() &&
+               id_map_.ValidBitmap().empty();
     }
 
     bool

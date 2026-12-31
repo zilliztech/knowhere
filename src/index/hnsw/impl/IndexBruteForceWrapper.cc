@@ -75,42 +75,27 @@ IndexBruteForceWrapper::search(faiss::idx_t n, const float* __restrict x, faiss:
         const knowhere::BitsetViewIDSelector* __restrict bw_idselector =
             dynamic_cast<const knowhere::BitsetViewIDSelector*>(sel);
 
+        auto run_search = [&]<typename C>() {
+            if (bw_idselector && bw_idselector->bitset_view.enumerable()) {
+                faiss::cppcontrib::knowhere::brute_force_search_impl_selected<C, faiss::DistanceComputer>(
+                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
+                    bw_idselector->bitset_view.sorted_valid_count(), k, local_distances, local_ids);
+            } else if (bw_idselector && !bw_idselector->bitset_view.empty()) {
+                BitsetViewIDSelectorWrapper bw_idselector_w(bw_idselector->bitset_view);
+                faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer,
+                                                                     BitsetViewIDSelectorWrapper>(
+                    index->ntotal, *dis, bw_idselector_w, k, local_distances, local_ids);
+            } else {
+                faiss::IDSelectorAll sel_all;
+                faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer, faiss::IDSelectorAll>(
+                    index->ntotal, *dis, sel_all, k, local_distances, local_ids);
+            }
+        };
+
         if (faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) {
-            using C = faiss::CMin<float, idx_t>;
-
-            if (bw_idselector && bw_idselector->bitset_view.enumerable()) {
-                faiss::cppcontrib::knowhere::brute_force_search_impl_selected<C, faiss::DistanceComputer>(
-                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
-                    bw_idselector->bitset_view.sorted_valid_count(), k, local_distances, local_ids);
-            } else if (bw_idselector && !bw_idselector->bitset_view.empty()) {
-                BitsetViewIDSelectorWrapper bw_idselector_w(bw_idselector->bitset_view);
-
-                faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer,
-                                                                     BitsetViewIDSelectorWrapper>(
-                    index->ntotal, *dis, bw_idselector_w, k, local_distances, local_ids);
-            } else {
-                faiss::IDSelectorAll sel_all;
-                faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer, faiss::IDSelectorAll>(
-                    index->ntotal, *dis, sel_all, k, local_distances, local_ids);
-            }
+            run_search.template operator()<faiss::CMin<float, idx_t>>();
         } else {
-            using C = faiss::CMax<float, idx_t>;
-
-            if (bw_idselector && bw_idselector->bitset_view.enumerable()) {
-                faiss::cppcontrib::knowhere::brute_force_search_impl_selected<C, faiss::DistanceComputer>(
-                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
-                    bw_idselector->bitset_view.sorted_valid_count(), k, local_distances, local_ids);
-            } else if (bw_idselector && !bw_idselector->bitset_view.empty()) {
-                BitsetViewIDSelectorWrapper bw_idselector_w(bw_idselector->bitset_view);
-
-                faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer,
-                                                                     BitsetViewIDSelectorWrapper>(
-                    index->ntotal, *dis, bw_idselector_w, k, local_distances, local_ids);
-            } else {
-                faiss::IDSelectorAll sel_all;
-                faiss::cppcontrib::knowhere::brute_force_search_impl<C, faiss::DistanceComputer, faiss::IDSelectorAll>(
-                    index->ntotal, *dis, sel_all, k, local_distances, local_ids);
-            }
+            run_search.template operator()<faiss::CMax<float, idx_t>>();
         }
     }
 }
@@ -146,52 +131,31 @@ IndexBruteForceWrapper::range_search(faiss::idx_t n, const float* x, float radiu
         const bool sel_accepts_all =
             (sel == nullptr) || (!is_enumerable && bw_idselector && bw_idselector->bitset_view.empty());
 
+        auto run_range = [&]<typename RH>(RH& bres) {
+            typename RH::SingleResultHandler res_single(bres);
+            res_single.begin(i);
+            if (is_enumerable) {
+                faiss::cppcontrib::knowhere::brute_force_range_search_impl_selected<typename RH::SingleResultHandler,
+                                                                                    faiss::DistanceComputer>(
+                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
+                    bw_idselector->bitset_view.sorted_valid_count(), res_single);
+            } else if (sel_accepts_all) {
+                faiss::IDSelectorAll sel_all;
+                faiss::cppcontrib::knowhere::brute_force_range_search_impl<
+                    typename RH::SingleResultHandler, faiss::DistanceComputer, faiss::IDSelectorAll>(
+                    index->ntotal, *dis, sel_all, res_single);
+            } else {
+                faiss::cppcontrib::knowhere::brute_force_range_search_impl<typename RH::SingleResultHandler,
+                                                                           faiss::DistanceComputer, faiss::IDSelector>(
+                    index->ntotal, *dis, *sel, res_single);
+            }
+            res_single.end();
+        };
+
         if (faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) {
-            typename RH_max::SingleResultHandler res_max(bres_max);
-            res_max.begin(i);
-
-            if (is_enumerable) {
-                faiss::cppcontrib::knowhere::brute_force_range_search_impl_selected<
-                    typename RH_max::SingleResultHandler, faiss::DistanceComputer>(
-                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
-                    bw_idselector->bitset_view.sorted_valid_count(), res_max);
-            } else if (sel_accepts_all) {
-                // Compiler is expected to de-virtualize virtual method calls
-                faiss::IDSelectorAll sel_all;
-
-                faiss::cppcontrib::knowhere::brute_force_range_search_impl<
-                    typename RH_max::SingleResultHandler, faiss::DistanceComputer, faiss::IDSelectorAll>(
-                    index->ntotal, *dis, sel_all, res_max);
-            } else {
-                faiss::cppcontrib::knowhere::brute_force_range_search_impl<typename RH_max::SingleResultHandler,
-                                                                           faiss::DistanceComputer, faiss::IDSelector>(
-                    index->ntotal, *dis, *sel, res_max);
-            }
-
-            res_max.end();
+            run_range(bres_max);
         } else {
-            typename RH_min::SingleResultHandler res_min(bres_min);
-            res_min.begin(i);
-
-            if (is_enumerable) {
-                faiss::cppcontrib::knowhere::brute_force_range_search_impl_selected<
-                    typename RH_min::SingleResultHandler, faiss::DistanceComputer>(
-                    index->ntotal, *dis, bw_idselector->bitset_view.sorted_valid_ids(),
-                    bw_idselector->bitset_view.sorted_valid_count(), res_min);
-            } else if (sel_accepts_all) {
-                // Compiler is expected to de-virtualize virtual method calls
-                faiss::IDSelectorAll sel_all;
-
-                faiss::cppcontrib::knowhere::brute_force_range_search_impl<
-                    typename RH_min::SingleResultHandler, faiss::DistanceComputer, faiss::IDSelectorAll>(
-                    index->ntotal, *dis, sel_all, res_min);
-            } else {
-                faiss::cppcontrib::knowhere::brute_force_range_search_impl<typename RH_min::SingleResultHandler,
-                                                                           faiss::DistanceComputer, faiss::IDSelector>(
-                    index->ntotal, *dis, *sel, res_min);
-            }
-
-            res_min.end();
+            run_range(bres_min);
         }
     }
 }
