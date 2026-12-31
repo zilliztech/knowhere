@@ -151,11 +151,11 @@ class IndexNodeDataMockWrapper : public IndexNode {
 
     bool
     SupportsFilterStrategy(FilterStrategy strategy) const override {
-        if (strategy == FilterStrategy::Pre) {
-            return true;
+        if (strategy != FilterStrategy::Pre) {
+            return index_node_ != nullptr && index_node_->CanPrepareDeferredFilter() &&
+                   index_node_->SupportsFilterStrategy(strategy);
         }
-        return index_node_ != nullptr && index_node_->CanPrepareDeferredFilter() &&
-               index_node_->SupportsFilterStrategy(strategy);
+        return true;
     }
 
     IdMap&

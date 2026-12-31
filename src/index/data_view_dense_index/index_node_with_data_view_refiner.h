@@ -125,11 +125,11 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     bool
     SupportsFilterStrategy(FilterStrategy strategy) const override {
-        if (strategy == FilterStrategy::Pre) {
-            return true;
+        if (strategy != FilterStrategy::Pre) {
+            return base_index_ != nullptr && base_index_->CanPrepareDeferredFilter() &&
+                   base_index_->SupportsFilterStrategy(strategy);
         }
-        return base_index_ != nullptr && base_index_->CanPrepareDeferredFilter() &&
-               base_index_->SupportsFilterStrategy(strategy);
+        return true;
     }
 
     void

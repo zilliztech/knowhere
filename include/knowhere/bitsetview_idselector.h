@@ -57,6 +57,8 @@ struct FusingBitsetIDSelector final : faiss::IDSelector {
         if (evaluator != nullptr && evaluator->destroy_worker != nullptr && worker != nullptr) {
             evaluator->destroy_worker(worker);
         }
+        evaluator = nullptr;
+        worker = nullptr;
     }
 
     FusingBitsetIDSelector(const FusingBitsetIDSelector&) = delete;

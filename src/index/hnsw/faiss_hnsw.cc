@@ -2396,13 +2396,13 @@ class HNSWIndexNodeWithFallback : public IndexNode {
 
     bool
     SupportsFilterStrategy(FilterStrategy strategy) const override {
-        if (strategy == FilterStrategy::Pre) {
-            return true;
+        if (strategy != FilterStrategy::Pre) {
+            if (use_base_index && base_index != nullptr) {
+                return base_index->CanPrepareDeferredFilter() && base_index->SupportsFilterStrategy(strategy);
+            }
+            return false;
         }
-        if (use_base_index && base_index != nullptr) {
-            return base_index->CanPrepareDeferredFilter() && base_index->SupportsFilterStrategy(strategy);
-        }
-        return false;
+        return true;
     }
 
     Status

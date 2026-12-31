@@ -402,11 +402,11 @@ MRLIndexNode::NeedBitsetExactCount() const {
 
 bool
 MRLIndexNode::SupportsFilterStrategy(FilterStrategy strategy) const {
-    if (strategy == FilterStrategy::Pre) {
-        return true;
+    if (strategy != FilterStrategy::Pre) {
+        return base_index_.Node() != nullptr && base_index_.Node()->CanPrepareDeferredFilter() &&
+               base_index_.Node()->SupportsFilterStrategy(strategy);
     }
-    return base_index_.Node() != nullptr && base_index_.Node()->CanPrepareDeferredFilter() &&
-           base_index_.Node()->SupportsFilterStrategy(strategy);
+    return true;
 }
 
 bool
