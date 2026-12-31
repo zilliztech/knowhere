@@ -26,7 +26,7 @@ class DiskANNConfig : public DiskANNSSDConfig {
 
     KNOWHERE_DECLARE_CONFIG(DiskANNConfig) {
         KNOWHERE_CONFIG_DECLARE_FIELD(search_list)
-            .description("alias of search_list_size for search.")
+            .description("alias of search_list_size for search; overrides search_list_size when both are set.")
             .allow_empty_without_default()
             .set_range(1, std::numeric_limits<CFG_INT::value_type>::max())
             .for_search()
