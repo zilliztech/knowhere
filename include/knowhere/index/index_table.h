@@ -69,6 +69,12 @@ static std::set<std::pair<std::string, VecType>> legal_knowhere_index = {
     {IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN, VecType::VECTOR_FLOAT16},
     {IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN, VecType::VECTOR_BFLOAT16},
 
+#ifdef KNOWHERE_WITH_CARDINAL
+    {IndexEnum::INDEX_IVF_RABITQ_DVR, VecType::VECTOR_FLOAT},
+    {IndexEnum::INDEX_IVF_RABITQ_DVR, VecType::VECTOR_FLOAT16},
+    {IndexEnum::INDEX_IVF_RABITQ_DVR, VecType::VECTOR_BFLOAT16},
+#endif
+
     // gpu index
     {IndexEnum::INDEX_GPU_BRUTEFORCE, VecType::VECTOR_FLOAT},
     {IndexEnum::INDEX_GPU_BRUTEFORCE, VecType::VECTOR_FLOAT16},
@@ -193,6 +199,7 @@ static std::set<std::string> legal_support_emb_list_knowhere_index = {
     IndexEnum::INDEX_FAISS_IVFFLAT_CC,
     IndexEnum::INDEX_DISKANN,
 #ifdef KNOWHERE_WITH_CARDINAL
+    IndexEnum::INDEX_IVF_RABITQ_DVR,
     IndexEnum::INDEX_CARDINAL_TIERED,
 #endif
     meta::EMB_LIST_STRATEGY_SIFTMAX,

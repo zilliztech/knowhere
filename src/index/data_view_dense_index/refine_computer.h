@@ -12,7 +12,13 @@
 // knowhere-specific indices
 #pragma once
 
-#include "faiss/cppcontrib/knowhere/invlists/InvertedLists.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <limits>
+#include <memory>
+
 #include "faiss/impl/DistanceComputer.h"
 #include "faiss/impl/ScalarQuantizer.h"
 #include "knowhere/comp/index_param.h"
@@ -48,7 +54,9 @@ convert_data(const void* in_data, float* out_data, const DataFormatEnum data_typ
 }
 }  // namespace
 /*
-Quantify the streaming data with a thread safe mode, only support fp32 vector
+Quantify streaming data with lock-free append-only chunked storage.
+Chunks are never freed until destruction, so readers dereferencing GetCode(id)
+remain lock-free and pointer-safe even across Rollback/Truncate.
  */
 struct QuantRefine {
  public:
@@ -63,54 +71,145 @@ struct QuantRefine {
         }
         switch (refine_type) {
             case RefineType::UINT8_QUANT:
-                quantizer = new faiss::ScalarQuantizer(d, faiss::ScalarQuantizer::QuantizerType::QT_8bit);
+                quantizer = std::make_unique<faiss::ScalarQuantizer>(d, faiss::ScalarQuantizer::QuantizerType::QT_8bit);
                 break;
             case RefineType::BFLOAT16_QUANT:
-                quantizer = new faiss::ScalarQuantizer(d, faiss::ScalarQuantizer::QuantizerType::QT_bf16);
+                quantizer = std::make_unique<faiss::ScalarQuantizer>(d, faiss::ScalarQuantizer::QuantizerType::QT_bf16);
                 break;
             case RefineType::FLOAT16_QUANT:
-                quantizer = new faiss::ScalarQuantizer(d, faiss::ScalarQuantizer::QuantizerType::QT_fp16);
+                quantizer = std::make_unique<faiss::ScalarQuantizer>(d, faiss::ScalarQuantizer::QuantizerType::QT_fp16);
                 break;
             default:
                 throw std::runtime_error("Fail to generate quant for refiner if refine_type == RefineType::DATA_VIEW");
-                break;
         }
-        storage = new faiss::cppcontrib::knowhere::ConcurrentArrayInvertedLists(list_num, quantizer->code_size,
-                                                                                segment_size, false);
+        code_size_ = quantizer->code_size;
+        for (auto& ptr : chunk_ptrs_) {
+            ptr.store(nullptr, std::memory_order_relaxed);
+        }
     }
+
+    QuantRefine(const QuantRefine&) = delete;
+    QuantRefine&
+    operator=(const QuantRefine&) = delete;
+
     void
     Train(const void* train_data, const size_t n) {
         if (origin_data_type == DataFormatEnum::fp32) {
-            quantizer->train(n, (const float*)train_data);
+            quantizer->train(n, static_cast<const float*>(train_data));
         } else {
-            auto fp32_x = std::unique_ptr<float[]>(new float[n * quantizer->d]);
-            if (convert_data(train_data, fp32_x.get(), origin_data_type, n, quantizer->d) != true) {
+            auto fp32_x = std::make_unique<float[]>(n * quantizer->d);
+            if (!convert_data(train_data, fp32_x.get(), origin_data_type, n, quantizer->d)) {
                 throw std::runtime_error("fail to convert data to fp32 type.");
             }
             quantizer->train(n, fp32_x.get());
         }
     }
 
-    void
-    Add(const void* data, const idx_t* ids, const size_t n) {
-        auto codes = std::make_unique<uint8_t[]>(n * quantizer->code_size);
+    // Encodes n rows in bounded 4096-row blocks so temporary fp32 conversion memory stays bounded.
+    std::unique_ptr<uint8_t[]>
+    PrepareCodes(const void* data, const size_t n) const {
+        if (n == 0) {
+            return nullptr;
+        }
+        if (code_size_ > 0 && n > std::numeric_limits<size_t>::max() / code_size_) {
+            throw std::length_error("quantized code buffer size overflows");
+        }
+        auto codes = std::make_unique<uint8_t[]>(n * code_size_);
         if (origin_data_type == DataFormatEnum::fp32) {
-            quantizer->compute_codes((const float*)data, codes.get(), n);
-            storage->add_entries(key, n, ids, codes.get());
-        } else {
-            auto fp32_x = std::unique_ptr<float[]>(new float[n * quantizer->d]);
-            if (convert_data(data, fp32_x.get(), origin_data_type, n, quantizer->d) != true) {
+            quantizer->compute_codes(static_cast<const float*>(data), codes.get(), n);
+            return codes;
+        }
+        const size_t blk_cap = std::min(n, kEncodeBlockRows);
+        auto fp32_buf = std::make_unique<float[]>(blk_cap * quantizer->d);
+        const size_t in_row_bytes = quantizer->d * sizeof(fp16);  // fp16 and bf16 are both 2 bytes/element
+        const auto* raw = static_cast<const uint8_t*>(data);
+        for (size_t off = 0; off < n; off += kEncodeBlockRows) {
+            const size_t blk = std::min(kEncodeBlockRows, n - off);
+            if (!convert_data(raw + off * in_row_bytes, fp32_buf.get(), origin_data_type, blk, quantizer->d)) {
                 throw std::runtime_error("fail to convert data to fp32 type.");
             }
-            quantizer->compute_codes(fp32_x.get(), codes.get(), n);
-            storage->add_entries(key, n, ids, codes.get());
+            quantizer->compute_codes(fp32_buf.get(), codes.get() + off * code_size_, blk);
+        }
+        return codes;
+    }
+
+    void
+    AppendCodes(const uint8_t* codes, const size_t n) {
+        if (n == 0) {
+            return;
+        }
+        const size_t begin = count_.load(std::memory_order_acquire);
+        if (n > std::numeric_limits<size_t>::max() - begin) {
+            throw std::length_error("quantized refiner row count overflows");
+        }
+        const size_t end = begin + n;
+        EnsureCapacity(end);
+        CopyIntoChunks(begin, codes, n);
+        count_.store(end, std::memory_order_release);
+    }
+
+    void
+    Add(const void* data, const idx_t* /*ids*/, const size_t n) {
+        if (n == 0) {
+            return;
+        }
+        const size_t begin = count_.load(std::memory_order_acquire);
+        if (n > std::numeric_limits<size_t>::max() - begin) {
+            throw std::length_error("quantized refiner row count overflows");
+        }
+        const size_t end = begin + n;
+        EnsureCapacity(end);
+
+        const size_t blk_cap = std::min(n, kEncodeBlockRows);
+        auto blk_codes = std::make_unique<uint8_t[]>(blk_cap * code_size_);
+        std::unique_ptr<float[]> fp32_buf;
+        if (origin_data_type != DataFormatEnum::fp32) {
+            fp32_buf = std::make_unique<float[]>(blk_cap * quantizer->d);
+        }
+        const size_t in_row_bytes =
+            quantizer->d * (origin_data_type == DataFormatEnum::fp32 ? sizeof(fp32) : sizeof(fp16));
+        const auto* raw = static_cast<const uint8_t*>(data);
+        for (size_t off = 0; off < n; off += kEncodeBlockRows) {
+            const size_t blk = std::min(kEncodeBlockRows, n - off);
+            if (origin_data_type == DataFormatEnum::fp32) {
+                quantizer->compute_codes(reinterpret_cast<const float*>(raw + off * in_row_bytes), blk_codes.get(),
+                                         blk);
+            } else {
+                if (!convert_data(raw + off * in_row_bytes, fp32_buf.get(), origin_data_type, blk, quantizer->d)) {
+                    throw std::runtime_error("fail to convert data to fp32 type.");
+                }
+                quantizer->compute_codes(fp32_buf.get(), blk_codes.get(), blk);
+            }
+            CopyIntoChunks(begin + off, blk_codes.get(), blk);
+        }
+        count_.store(end, std::memory_order_release);
+    }
+
+    void
+    Truncate(size_t rows) {
+        const size_t cur = count_.load(std::memory_order_acquire);
+        if (rows < cur) {
+            count_.store(rows, std::memory_order_release);
         }
     }
 
-    const uint8_t*
-    GetCode(size_t id) {
-        return storage->get_codes(key, id);
+    size_t
+    Count() const {
+        return count_.load(std::memory_order_acquire);
     }
+
+    const uint8_t*
+    GetCode(size_t id) const {
+        const size_t chunk_id = ChunkIndex(id);
+        const uint8_t* chunk = chunk_ptrs_[chunk_id].load(std::memory_order_acquire);
+        return chunk + (id - ChunkBegin(chunk_id)) * code_size_;
+    }
+
+    size_t
+    SizeInBytes() const {
+        return allocated_bytes_.load(std::memory_order_acquire) + quantizer->trained.capacity() * sizeof(float);
+    }
+
     faiss::MetricType
     GetMetric() {
         return metric_type;
@@ -125,25 +224,79 @@ struct QuantRefine {
         return origin_data_type;
     }
 
-    ~QuantRefine() {
-        if (storage != nullptr) {
-            delete storage;
+    ~QuantRefine() = default;
+
+ private:
+    static constexpr size_t kFirstChunkBits = 6;  // 64 rows in chunk 0, doubling per chunk
+    static constexpr size_t kFirstChunkRows = size_t{1} << kFirstChunkBits;
+    static constexpr size_t kMaxChunks = std::numeric_limits<size_t>::digits - kFirstChunkBits;
+    static constexpr size_t kEncodeBlockRows = 4096;
+
+    static size_t
+    ChunkIndex(size_t row) {
+        const size_t block = (row >> kFirstChunkBits) + 1;
+        const auto chunk_id = static_cast<size_t>(std::numeric_limits<unsigned long long>::digits - 1 -
+                                                  __builtin_clzll(static_cast<unsigned long long>(block)));
+        if (chunk_id >= kMaxChunks) {
+            throw std::length_error("quantized refiner chunk capacity exhausted");
         }
-        if (quantizer != nullptr) {
-            delete quantizer;
+        return chunk_id;
+    }
+
+    static size_t
+    ChunkBegin(size_t chunk_id) {
+        return (kFirstChunkRows << chunk_id) - kFirstChunkRows;
+    }
+
+    static size_t
+    ChunkRows(size_t chunk_id) {
+        return kFirstChunkRows << chunk_id;
+    }
+
+    void
+    EnsureCapacity(size_t total_rows) {
+        if (total_rows == 0) {
+            return;
+        }
+        const size_t last_chunk = ChunkIndex(total_rows - 1);
+        for (size_t c = 0; c <= last_chunk; ++c) {
+            if (chunks_[c] != nullptr) {
+                continue;
+            }
+            const size_t rows = ChunkRows(c);
+            if (code_size_ > 0 && rows > std::numeric_limits<size_t>::max() / code_size_) {
+                throw std::length_error("quantized refiner chunk byte size overflows");
+            }
+            const size_t bytes = rows * code_size_;
+            chunks_[c] = std::make_unique<uint8_t[]>(bytes);
+            chunk_ptrs_[c].store(chunks_[c].get(), std::memory_order_release);
+            allocated_bytes_.fetch_add(bytes, std::memory_order_release);
         }
     }
 
- private:
-    static constexpr size_t key = 0;
-    static constexpr size_t list_num = 1;
-    static constexpr size_t segment_size = 48;
-    faiss::ScalarQuantizer* quantizer = nullptr;
-    // Path-D step 10.10: declared as the concrete
-    // ConcurrentArrayInvertedLists* (previously the base InvertedLists*)
-    // because this class uses the segment-sliced get_codes(list_no, offset)
-    // accessor which is no longer a virtual on the base.
-    faiss::cppcontrib::knowhere::ConcurrentArrayInvertedLists* storage = nullptr;
+    void
+    CopyIntoChunks(size_t begin_row, const uint8_t* src, size_t n) {
+        size_t remaining = n;
+        size_t row = begin_row;
+        const uint8_t* cur = src;
+        while (remaining != 0) {
+            const size_t chunk_id = ChunkIndex(row);
+            const size_t chunk_off = row - ChunkBegin(chunk_id);
+            const size_t write_rows = std::min(remaining, ChunkRows(chunk_id) - chunk_off);
+            uint8_t* dst = chunk_ptrs_[chunk_id].load(std::memory_order_acquire) + chunk_off * code_size_;
+            std::memcpy(dst, cur, write_rows * code_size_);
+            cur += write_rows * code_size_;
+            row += write_rows;
+            remaining -= write_rows;
+        }
+    }
+
+    std::unique_ptr<faiss::ScalarQuantizer> quantizer;
+    size_t code_size_ = 0;
+    std::array<std::unique_ptr<uint8_t[]>, kMaxChunks> chunks_;
+    std::array<std::atomic<uint8_t*>, kMaxChunks> chunk_ptrs_;
+    std::atomic<size_t> count_{0};
+    std::atomic<size_t> allocated_bytes_{0};
     faiss::MetricType metric_type;
     DataFormatEnum origin_data_type;
     RefineType refine_type;
