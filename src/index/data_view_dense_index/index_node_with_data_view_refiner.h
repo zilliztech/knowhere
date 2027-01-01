@@ -82,6 +82,9 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
     SearchEmbList(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset,
                   milvus::OpContext* op_context = nullptr) const override;
 
+    expected<std::shared_ptr<const EmbListOffset>>
+    GetEmbListOffsets() const override;
+
     static Status
     StaticConfigCheck(const Config& cfg, PARAM_TYPE /*paramType*/, std::string& msg) {
         auto base_cfg = static_cast<const BaseConfig&>(cfg);
@@ -546,6 +549,17 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::SearchEmbList(const DataS
                                                                      milvus::OpContext* op_context) const {
     FairReadLockGuard guard(*this->base_index_lock_);
     return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
+}
+
+template <typename DataType, typename BaseIndexNode>
+expected<std::shared_ptr<const EmbListOffset>>
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::GetEmbListOffsets() const {
+    FairReadLockGuard guard(*this->base_index_lock_);
+    auto res = IndexNode::GetEmbListOffsets();
+    if (!res.has_value()) {
+        return res;
+    }
+    return std::make_shared<const EmbListOffset>(res.value()->offset);
 }
 
 template <typename DataType, typename BaseIndexNode>

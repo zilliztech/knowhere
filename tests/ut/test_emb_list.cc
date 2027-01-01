@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -28,6 +29,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -49,6 +51,8 @@
 #include "knowhere/dataset.h"
 #include "knowhere/index/emb_list_strategy.h"
 #include "knowhere/index/index_factory.h"
+#include "knowhere/index/index_node_thread_pool_wrapper.h"
+#include "knowhere/thread_pool.h"
 #include "test_countdown_latch.h"
 #include "utils.h"
 
@@ -4465,5 +4469,467 @@ TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list]
         REQUIRE(wrapped.rerank_calls > 0);  // the rerank was reached
         REQUIRE_FALSE(res.has_value());
         REQUIRE(res.error() == knowhere::Status::cancelled);
+    }
+}
+
+TEST_CASE("Test GetEmbListOffsets", "[emb_list]") {
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    constexpr int64_t kDim = 4;
+
+    auto make_emb_list_ds = [](const std::vector<float>& vecs, const std::vector<size_t>& lims) {
+        const auto num_vecs = static_cast<int64_t>(vecs.size() / kDim);
+        const auto num_el = static_cast<int64_t>(lims.size() - 1);
+        auto raw_vecs = std::make_unique<float[]>(vecs.size());
+        if (!vecs.empty()) {
+            std::memcpy(raw_vecs.get(), vecs.data(), vecs.size() * sizeof(float));
+        }
+        auto* raw_lims = new size_t[lims.size()];
+        std::memcpy(raw_lims, lims.data(), lims.size() * sizeof(size_t));
+        auto ds = std::make_shared<knowhere::DataSet>();
+        ds->SetRows(num_vecs);
+        ds->SetDim(kDim);
+        ds->SetTensor(std::move(raw_vecs));
+        ds->SetIsOwner(true);
+        ds->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(raw_lims));
+        ds->Set(knowhere::meta::EMB_LIST_COUNT, num_el);
+        return ds;
+    };
+
+    SECTION("empty index handle returns empty_index") {
+        knowhere::Index<knowhere::IndexNode> empty_index;
+        auto res = empty_index.GetEmbListOffsets();
+        REQUIRE_FALSE(res.has_value());
+        REQUIRE(res.error() == knowhere::Status::empty_index);
+    }
+
+    SECTION("non-emb-list index returns not_implemented") {
+        knowhere::Json conf = {
+            {knowhere::meta::DIM, kDim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+            {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {knowhere::indexparam::HNSW_M, 8},
+            {knowhere::indexparam::EFCONSTRUCTION, 32},
+        };
+        auto ds = GenDataSet(16, kDim, 42);
+        auto index =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version).value();
+        REQUIRE(index.Build(ds, conf) == knowhere::Status::success);
+
+        auto res = index.GetEmbListOffsets();
+        REQUIRE_FALSE(res.has_value());
+        REQUIRE(res.error() == knowhere::Status::not_implemented);
+    }
+
+    SECTION("emb-list strategies return shared zero-copy offsets across build and deserialize") {
+        // Variable lengths including an internal empty list and a trailing empty list:
+        // [len 3], [len 0], [len 2], [len 0]
+        const std::vector<size_t> expected_offsets = {0, 3, 3, 5, 5};
+        std::vector<float> vecs(5 * kDim);
+        for (size_t i = 0; i < vecs.size(); ++i) {
+            vecs[i] = static_cast<float>(i + 1) * 0.1f;
+        }
+        auto ds = make_emb_list_ds(vecs, expected_offsets);
+
+        for (const char* strategy :
+             {knowhere::meta::EMB_LIST_STRATEGY_TOKENANN, knowhere::meta::EMB_LIST_STRATEGY_MUVERA}) {
+            DYNAMIC_SECTION("HNSW strategy=" << strategy) {
+                knowhere::Json conf = {
+                    {knowhere::meta::DIM, kDim},
+                    {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+                    {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+                    {knowhere::indexparam::HNSW_M, 8},
+                    {knowhere::indexparam::EFCONSTRUCTION, 32},
+                    {"emb_list_strategy", strategy},
+                };
+                if (std::string_view(strategy) == knowhere::meta::EMB_LIST_STRATEGY_MUVERA) {
+                    conf["muvera_num_projections"] = 2;
+                    conf["muvera_num_repeats"] = 2;
+                    conf["muvera_seed"] = 42;
+                }
+                const auto strategy_version = std::string_view(strategy) == knowhere::meta::EMB_LIST_STRATEGY_MUVERA
+                                                  ? knowhere::kEmbListMetaV2MinVersion
+                                                  : version;
+                auto index = knowhere::IndexFactory::Instance()
+                                 .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, strategy_version)
+                                 .value();
+                REQUIRE(index.Build(ds, conf) == knowhere::Status::success);
+
+                auto offsets_first = index.GetEmbListOffsets();
+                auto offsets_second = index.GetEmbListOffsets();
+                REQUIRE(offsets_first.has_value());
+                REQUIRE(offsets_second.has_value());
+                REQUIRE(offsets_first.value() != nullptr);
+                // Zero-copy: repeated calls share the same underlying EmbListOffset instance.
+                REQUIRE(offsets_first.value().get() == offsets_second.value().get());
+                REQUIRE(offsets_first.value()->offset == expected_offsets);
+
+                knowhere::BinarySet binset;
+                REQUIRE(index.Serialize(binset) == knowhere::Status::success);
+
+                auto loaded = knowhere::IndexFactory::Instance()
+                                  .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, strategy_version)
+                                  .value();
+                REQUIRE(loaded.Deserialize(binset, conf) == knowhere::Status::success);
+                auto loaded_offsets = loaded.GetEmbListOffsets();
+                REQUIRE(loaded_offsets.has_value());
+                REQUIRE(loaded_offsets.value()->offset == expected_offsets);
+            }
+        }
+    }
+
+    SECTION("wrapper nodes forward GetEmbListOffsets") {
+        const std::vector<size_t> expected_offsets = {0, 2, 5, 5, 6};
+        std::vector<float> vecs(6 * kDim);
+        for (size_t i = 0; i < vecs.size(); ++i) {
+            vecs[i] = static_cast<float>(i + 1) * 0.25f;
+        }
+        auto fp32_ds = make_emb_list_ds(vecs, expected_offsets);
+
+        // IndexNodeDataMockWrapper: IVF_FLAT with fp16 elements.
+        {
+            auto fp16_ds = knowhere::ConvertToDataTypeIfNeeded<knowhere::fp16>(fp32_ds);
+
+            knowhere::Json conf = {
+                {knowhere::meta::DIM, kDim},
+                {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+                {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+                {knowhere::indexparam::NLIST, 2},
+            };
+            auto index = knowhere::IndexFactory::Instance()
+                             .Create<knowhere::fp16>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, version)
+                             .value();
+            REQUIRE(index.Build(fp16_ds, conf) == knowhere::Status::success);
+            auto res = index.GetEmbListOffsets();
+            REQUIRE(res.has_value());
+            REQUIRE(res.value()->offset == expected_offsets);
+        }
+
+        // HNSWIndexNodeWithFallback: legacy version (< 6) delegates to fallback_search_index.
+        {
+            constexpr knowhere::IndexVersion kLegacyVersion = 5;
+            knowhere::Json conf = {
+                {knowhere::meta::DIM, kDim},
+                {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+                {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+                {knowhere::indexparam::HNSW_M, 8},
+                {knowhere::indexparam::EFCONSTRUCTION, 32},
+            };
+            auto index = knowhere::IndexFactory::Instance()
+                             .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, kLegacyVersion)
+                             .value();
+            REQUIRE(index.Build(fp32_ds, conf) == knowhere::Status::success);
+            auto res = index.GetEmbListOffsets();
+            REQUIRE(res.has_value());
+            REQUIRE(res.value()->offset == expected_offsets);
+        }
+
+        // IndexNodeThreadPoolWrapper: delegates inner-first and falls back to outer.
+        {
+            class StubOffsetIndexNode : public knowhere::IndexNode {
+             public:
+                explicit StubOffsetIndexNode(std::vector<size_t> offsets = {}) {
+                    if (!offsets.empty()) {
+                        emb_list_offset_ = std::make_shared<knowhere::EmbListOffset>(std::move(offsets));
+                    }
+                }
+                knowhere::Status
+                Train(const knowhere::DataSetPtr, std::shared_ptr<knowhere::Config>, bool) override {
+                    return knowhere::Status::success;
+                }
+                knowhere::Status
+                Add(const knowhere::DataSetPtr, std::shared_ptr<knowhere::Config>, bool) override {
+                    return knowhere::Status::success;
+                }
+                knowhere::expected<knowhere::DataSetPtr>
+                Search(const knowhere::DataSetPtr, std::unique_ptr<knowhere::Config>, const knowhere::BitsetView&,
+                       milvus::OpContext*) const override {
+                    return knowhere::expected<knowhere::DataSetPtr>::Err(knowhere::Status::not_implemented, "stub");
+                }
+                knowhere::expected<knowhere::DataSetPtr>
+                GetVectorByIds(const knowhere::DataSetPtr, milvus::OpContext*) const override {
+                    return knowhere::expected<knowhere::DataSetPtr>::Err(knowhere::Status::not_implemented, "stub");
+                }
+                bool
+                HasRawData(const std::string&) const override {
+                    return false;
+                }
+                knowhere::expected<knowhere::DataSetPtr>
+                GetIndexMeta(std::unique_ptr<knowhere::Config>) const override {
+                    return knowhere::expected<knowhere::DataSetPtr>::Err(knowhere::Status::not_implemented, "stub");
+                }
+                knowhere::Status
+                Serialize(knowhere::BinarySet&) const override {
+                    return knowhere::Status::success;
+                }
+                knowhere::Status
+                Deserialize(const knowhere::BinarySet&, std::shared_ptr<knowhere::Config>,
+                            milvus::OpContext*) override {
+                    return knowhere::Status::success;
+                }
+                knowhere::Status
+                DeserializeFromFile(const std::string&, std::shared_ptr<knowhere::Config>,
+                                    milvus::OpContext*) override {
+                    return knowhere::Status::success;
+                }
+                std::unique_ptr<knowhere::BaseConfig>
+                CreateConfig() const override {
+                    return std::make_unique<knowhere::BaseConfig>();
+                }
+                int64_t
+                Dim() const override {
+                    return kDim;
+                }
+                int64_t
+                Size() const override {
+                    return 0;
+                }
+                int64_t
+                Count() const override {
+                    return 0;
+                }
+                std::string
+                Type() const override {
+                    return "STUB_OFFSET_NODE";
+                }
+            };
+
+            auto pool = std::make_shared<knowhere::ThreadPool>(1, "Knowhere_EmbListOffsets_Test");
+
+            // Inner node owns emb-list offsets.
+            knowhere::Index<knowhere::IndexNode> wrapped_emb(
+                knowhere::Index<knowhere::IndexNodeThreadPoolWrapper>::Create(
+                    std::make_unique<StubOffsetIndexNode>(expected_offsets), pool));
+            auto inner_res = wrapped_emb.GetEmbListOffsets();
+            REQUIRE(inner_res.has_value());
+            REQUIRE(inner_res.value()->offset == expected_offsets);
+
+            // Non-emb-list inner node returns not_implemented, then falls back to outer after BuildEmbList.
+            knowhere::Index<knowhere::IndexNode> wrapped_plain(
+                knowhere::Index<knowhere::IndexNodeThreadPoolWrapper>::Create(std::make_unique<StubOffsetIndexNode>(),
+                                                                              pool));
+            auto plain_res = wrapped_plain.GetEmbListOffsets();
+            REQUIRE_FALSE(plain_res.has_value());
+            REQUIRE(plain_res.error() == knowhere::Status::not_implemented);
+
+            knowhere::Json stub_conf = {
+                {knowhere::meta::DIM, kDim},
+                {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+            };
+            REQUIRE(wrapped_plain.Build(fp32_ds, stub_conf) == knowhere::Status::success);
+            auto outer_res = wrapped_plain.GetEmbListOffsets();
+            REQUIRE(outer_res.has_value());
+            REQUIRE(outer_res.value()->offset == expected_offsets);
+        }
+    }
+
+    SECTION("DeserializeFromFile roundtrip preserves GetEmbListOffsets") {
+        const std::vector<size_t> expected_offsets = {0, 3, 3, 5, 5};
+        std::vector<float> vecs(5 * kDim);
+        for (size_t i = 0; i < vecs.size(); ++i) {
+            vecs[i] = static_cast<float>(i + 1) * 0.1f;
+        }
+        auto ds = make_emb_list_ds(vecs, expected_offsets);
+
+        knowhere::Json conf = {
+            {knowhere::meta::DIM, kDim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+            {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {knowhere::indexparam::HNSW_M, 8},
+            {knowhere::indexparam::EFCONSTRUCTION, 32},
+        };
+        auto index =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version).value();
+        REQUIRE(index.Build(ds, conf) == knowhere::Status::success);
+
+        knowhere::BinarySet binset;
+        REQUIRE(index.Serialize(binset) == knowhere::Status::success);
+
+        const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto tmp_dir = std::filesystem::temp_directory_path();
+        const auto base_file = (tmp_dir / ("test_get_emb_list_offsets_base_" + suffix + ".index")).string();
+        const auto meta_file = (tmp_dir / ("test_get_emb_list_offsets_meta_" + suffix + ".bin")).string();
+        auto cleanup = folly::makeGuard([&] {
+            std::remove(base_file.c_str());
+            std::remove(meta_file.c_str());
+        });
+        {
+            auto hnsw_bin = binset.GetByName(knowhere::IndexEnum::INDEX_HNSW);
+            REQUIRE(hnsw_bin != nullptr);
+            std::ofstream base_out(base_file, std::ios::binary);
+            base_out.write(reinterpret_cast<const char*>(hnsw_bin->data.get()), hnsw_bin->size);
+            REQUIRE(base_out.good());
+
+            auto meta_bin = binset.GetByName(knowhere::meta::EMB_LIST_META);
+            REQUIRE(meta_bin != nullptr);
+            std::ofstream meta_out(meta_file, std::ios::binary);
+            meta_out.write(reinterpret_cast<const char*>(meta_bin->data.get()), meta_bin->size);
+            REQUIRE(meta_out.good());
+        }
+
+        knowhere::Json load_conf = conf;
+        load_conf["emb_list_meta_file_path"] = meta_file;
+        load_conf["enable_mmap"] = false;
+
+        auto loaded =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version).value();
+        REQUIRE(loaded.DeserializeFromFile(base_file, load_conf) == knowhere::Status::success);
+
+        auto offsets_or = loaded.GetEmbListOffsets();
+        REQUIRE(offsets_or.has_value());
+        REQUIRE(offsets_or.value()->offset == expected_offsets);
+    }
+
+    SECTION("growing IVF_FLAT_CC Build + Add returns isolated offset snapshots") {
+        const std::vector<size_t> initial_offsets = {0, 2, 5, 5, 6};
+        const std::vector<size_t> add_offsets = {6, 8, 8, 11};
+        const std::vector<size_t> combined_offsets = {0, 2, 5, 5, 6, 8, 8, 11};
+        std::vector<float> init_vecs(6 * kDim);
+        for (size_t i = 0; i < init_vecs.size(); ++i) {
+            init_vecs[i] = static_cast<float>(i + 1) * 0.1f;
+        }
+        std::vector<float> add_vecs(5 * kDim);
+        for (size_t i = 0; i < add_vecs.size(); ++i) {
+            add_vecs[i] = static_cast<float>(i + 10) * 0.1f;
+        }
+        auto init_ds = make_emb_list_ds(init_vecs, initial_offsets);
+        const std::vector<int32_t> init_ids = {0, 1, 2, 3};
+        init_ds->SetIdMapData(knowhere::IdMapData::FromIds(init_ids.data(), init_ids.size(), init_ids.size()));
+
+        auto add_ds = make_emb_list_ds(add_vecs, add_offsets);
+        const std::vector<int32_t> add_ids = {0, 1, 2};
+        add_ds->SetIdMapData(knowhere::IdMapData::FromIds(add_ids.data(), add_ids.size(), add_ids.size()));
+
+        knowhere::Json conf = {
+            {knowhere::meta::DIM, kDim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+            {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC},
+            {knowhere::indexparam::NLIST, 2},
+            {knowhere::indexparam::NPROBE, 2},
+        };
+        auto index = knowhere::IndexFactory::Instance()
+                         .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, version)
+                         .value();
+        knowhere::BuildOptions build_opts;
+        build_opts.growing = true;
+        REQUIRE(index.Build(init_ds, conf, false, build_opts) == knowhere::Status::success);
+
+        auto before = index.GetEmbListOffsets();
+        REQUIRE(before.has_value());
+        REQUIRE(before.value()->offset == initial_offsets);
+
+        REQUIRE(index.Add(add_ds, conf, false) == knowhere::Status::success);
+
+        auto after = index.GetEmbListOffsets();
+        REQUIRE(after.has_value());
+        REQUIRE(after.value()->offset == combined_offsets);
+        // Snapshot isolation: the handle captured before Add must remain unchanged.
+        REQUIRE(before.value()->offset == initial_offsets);
+        REQUIRE(before.value().get() != after.value().get());
+    }
+
+    SECTION("all-null nullable and all-empty-list emb-list builds") {
+        knowhere::Json conf = {
+            {knowhere::meta::DIM, kDim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+            {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {knowhere::indexparam::HNSW_M, 8},
+            {knowhere::indexparam::EFCONSTRUCTION, 32},
+        };
+
+        // All-null nullable build produces id-map metadata only (no emb-list offsets).
+        {
+            constexpr uint64_t kLogicalRows = 3;
+            auto ds = make_emb_list_ds({}, {0});
+            ds->SetIdMapData(knowhere::IdMapData::FromIds(nullptr, 0, kLogicalRows));
+            auto index = knowhere::IndexFactory::Instance()
+                             .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version)
+                             .value();
+            REQUIRE(index.Build(ds, conf) == knowhere::Status::success);
+
+            auto offsets_or = index.GetEmbListOffsets();
+            REQUIRE_FALSE(offsets_or.has_value());
+            REQUIRE(offsets_or.error() == knowhere::Status::not_implemented);
+
+            auto validity_or = index.ExportValidity();
+            REQUIRE(validity_or.has_value());
+            REQUIRE(validity_or.value().has_value());
+            REQUIRE(validity_or.value()->logical_row_count == kLogicalRows);
+            REQUIRE(validity_or.value()->packed_bits == std::vector<uint8_t>{0});
+        }
+
+        // All-empty-lists build ({0, 0, 0}) preserves the offset table.
+        {
+            const std::vector<size_t> empty_list_offsets = {0, 0, 0};
+            auto ds = make_emb_list_ds({}, empty_list_offsets);
+            auto index = knowhere::IndexFactory::Instance()
+                             .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version)
+                             .value();
+            REQUIRE(index.Build(ds, conf) == knowhere::Status::success);
+
+            auto offsets_or = index.GetEmbListOffsets();
+            REQUIRE(offsets_or.has_value());
+            REQUIRE(offsets_or.value()->offset == empty_list_offsets);
+        }
+    }
+
+    SECTION("nullable emb-list offsets combine with ExportValidity to reconstruct logical offsets") {
+        // Logical rows: [A, B, C], NULL, [], [D, E]
+        // Physical valid lists: 0 -> [A, B, C], 2 -> [], 3 -> [D, E]
+        const std::vector<size_t> physical_offsets = {0, 3, 3, 5};
+        std::vector<float> vecs(5 * kDim);
+        for (size_t i = 0; i < vecs.size(); ++i) {
+            vecs[i] = static_cast<float>(i + 1) * 0.1f;
+        }
+        auto ds = make_emb_list_ds(vecs, physical_offsets);
+        const std::vector<int32_t> valid_row_ids = {0, 2, 3};
+        ds->SetIdMapData(knowhere::IdMapData::FromIds(valid_row_ids.data(), valid_row_ids.size(), 4));
+
+        knowhere::Json conf = {
+            {knowhere::meta::DIM, kDim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::MAX_SIM_IP},
+            {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {knowhere::indexparam::HNSW_M, 8},
+            {knowhere::indexparam::EFCONSTRUCTION, 32},
+        };
+        auto index =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version).value();
+        REQUIRE(index.Build(ds, conf) == knowhere::Status::success);
+
+        knowhere::BinarySet binset;
+        REQUIRE(index.Serialize(binset) == knowhere::Status::success);
+
+        const uint8_t validity_byte = 0b1101;  // rows [1, 0, 1, 1]
+        knowhere::LoadOptions load_opts;
+        load_opts.validity = knowhere::ValidityView{&validity_byte, 1, 4};
+
+        auto loaded =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version).value();
+        REQUIRE(loaded.Deserialize(binset, conf, load_opts) == knowhere::Status::success);
+
+        auto offsets_or = loaded.GetEmbListOffsets();
+        REQUIRE(offsets_or.has_value());
+        REQUIRE(offsets_or.value()->offset == physical_offsets);
+
+        auto validity_or = loaded.ExportValidity();
+        REQUIRE(validity_or.has_value());
+        REQUIRE(validity_or.value().has_value());
+        const auto& validity = validity_or.value().value();
+        REQUIRE(validity.logical_row_count == 4ULL);
+
+        // Reconstruct logical offsets: [0, 3, 3, 3, 5]
+        std::vector<size_t> logical_offsets;
+        logical_offsets.reserve(validity.logical_row_count + 1);
+        logical_offsets.push_back(0);
+        size_t phys_idx = 0;
+        const auto& phys = offsets_or.value()->offset;
+        for (uint64_t row = 0; row < validity.logical_row_count; ++row) {
+            const bool is_valid = (validity.packed_bits[row / 8] & (uint8_t{1} << (row % 8))) != 0;
+            if (is_valid) {
+                logical_offsets.push_back(phys[++phys_idx]);
+            } else {
+                logical_offsets.push_back(logical_offsets.back());
+            }
+        }
+        REQUIRE(logical_offsets == std::vector<size_t>{0, 3, 3, 3, 5});
     }
 }

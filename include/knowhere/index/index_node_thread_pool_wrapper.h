@@ -67,6 +67,17 @@ class IndexNodeThreadPoolWrapper : public IndexNode {
         return index_node_->GetEmbListByIds(dataset, metric_type, op_context);
     }
 
+    expected<std::shared_ptr<const EmbListOffset>>
+    GetEmbListOffsets() const override {
+        if (index_node_ != nullptr) {
+            auto res = index_node_->GetEmbListOffsets();
+            if (res.has_value() || res.error() != Status::not_implemented) {
+                return res;
+            }
+        }
+        return IndexNode::GetEmbListOffsets();
+    }
+
     bool
     HasRawData(const std::string& metric_type) const override {
         return index_node_->HasRawData(metric_type);

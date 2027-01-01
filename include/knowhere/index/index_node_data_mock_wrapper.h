@@ -71,6 +71,17 @@ class IndexNodeDataMockWrapper : public IndexNode {
     expected<DataSetPtr>
     GetVectorByIds(const DataSetPtr dataset, milvus::OpContext* op_context) const override;
 
+    expected<std::shared_ptr<const EmbListOffset>>
+    GetEmbListOffsets() const override {
+        if (index_node_ != nullptr) {
+            auto res = index_node_->GetEmbListOffsets();
+            if (res.has_value() || res.error() != Status::not_implemented) {
+                return res;
+            }
+        }
+        return IndexNode::GetEmbListOffsets();
+    }
+
     expected<DataSetPtr>
     CalcDistByStorageIds(const DataSetPtr dataset, const BitsetView& bitset, const int64_t* labels,
                          const size_t labels_len, const bool is_cosine, milvus::OpContext* op_context) const override;

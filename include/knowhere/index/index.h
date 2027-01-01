@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -268,6 +269,18 @@ class Index {
     expected<DataSetPtr>
     GetEmbListByIds(const DataSetPtr dataset, const std::string& metric_type,
                     milvus::OpContext* op_context = nullptr) const noexcept;
+
+    /**
+     * @brief Retrieve the physical (non-null) embedding-list offset table.
+     *
+     * Returns a zero-copy shared read-only handle on immutable indexes, or an
+     * immutable snapshot on indexes that support concurrent AddEmbList.
+     * Returns Status::empty_index on an uninitialized Index, or
+     * Status::not_implemented when no embedding-list offsets exist (including
+     * non-emb-list indexes and all-null nullable builds).
+     */
+    expected<std::shared_ptr<const EmbListOffset>>
+    GetEmbListOffsets() const noexcept;
 
     expected<DataSetPtr>
     CalcDistByIDs(const DataSetPtr dataset, const BitsetView& bitset, const int64_t* labels, const size_t labels_len,
