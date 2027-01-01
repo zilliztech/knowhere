@@ -18,6 +18,7 @@
 #include <faiss/cppcontrib/knowhere/IndexHNSWRaBitQ.h>
 #include <faiss/cppcontrib/knowhere/IndexSQ4Uniform.h>
 #include <faiss/cppcontrib/knowhere/MetricType.h>
+#include <faiss/cppcontrib/knowhere/impl/Bruteforce.h>
 #include <faiss/cppcontrib/knowhere/impl/CountSizeIOWriter.h>
 #include <faiss/cppcontrib/knowhere/impl/HnswSearcher.h>
 #include <faiss/cppcontrib/knowhere/impl/RaBitQBuildUtils.h>
@@ -908,10 +909,13 @@ class FaissHnswIterator : public IndexIterator {
           labels{labels_in},
           label_to_internal_offset(label_to_internal_offset_in),
           mv_base_offset(mv_base_offset_in) {
+        const bool is_enumerable = bitset_in.enumerable();
         const bool high_filter_ratio =
+            is_enumerable ||
             (bitset_in.count() >= (index->ntotal * HnswSearchThresholds::kHnswSearchKnnBFFilterThreshold));
         workspace.accumulated_alpha = high_filter_ratio ? std::numeric_limits<float>::max() : 1.0f;
         workspace.use_brute_force =
+            is_enumerable ||
             (bitset_in.count() >= (index->ntotal * HnswSearchThresholds::kHnswSearchIteratorBFFilterThreshold));
 
         // set up a visitor
@@ -999,8 +1003,10 @@ class FaissHnswIterator : public IndexIterator {
             workspace.qdis_refine->set_query(query_in.get());
         }
 
-        // set up a buffer that tracks visited points
-        workspace.visited_nodes = faiss::cppcontrib::knowhere::Bitset::create_cleared(index->ntotal);
+        // set up a buffer that tracks visited points when graph traversal is needed
+        if (!workspace.use_brute_force) {
+            workspace.visited_nodes = faiss::cppcontrib::knowhere::Bitset::create_cleared(index->ntotal);
+        }
 
         workspace.search_params.efSearch = ef_in;
         // no need to set this one, use bitsetview directly
@@ -1052,10 +1058,56 @@ class FaissHnswIterator : public IndexIterator {
         }
     }
 
+    void
+    brute_force_scan_sorted_ids(const int32_t* valid_ids, size_t valid_count) {
+        const bool use_refine = (workspace.qdis_refine != nullptr);
+        auto& qdis = use_refine ? *workspace.qdis_refine : *workspace.qdis;
+        const float sign =
+            (use_refine && faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) ? -1.0f : 1.0f;
+        const size_t limit =
+            faiss::cppcontrib::knowhere::clamp_sorted_valid_ids_count(index->ntotal, valid_ids, valid_count);
+        workspace.dists.reserve(limit);
+        faiss::cppcontrib::knowhere::for_each_selected_distance_batch_4(
+            index->ntotal, qdis, valid_ids, valid_count,
+            [&](const faiss::idx_t id, const float dist) { workspace.dists.emplace_back(id, sign * dist); });
+    }
+
+    void
+    finalize_batch(const std::function<void(const std::vector<DistId>&)>& batch_handler) {
+        // Multiply distances to (-1) in case of IP and COSINE distances,
+        //   because workspace.qdis() does so.
+        // We need to ensure that we pass positive distances into batch_handler(),
+        //   thus we need to negate the sign from workspace.qdis().
+        if (faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) {
+            for (auto& p : workspace.dists) {
+                p.val = -p.val;
+            }
+        }
+
+        if (labels != nullptr) {
+            for (auto& p : workspace.dists) {
+                p.id = p.id < 0 ? p.id : labels->operator[](p.id);
+            }
+        }
+
+        batch_handler(workspace.dists);
+        workspace.dists.clear();
+    }
+
     template <typename FilterT>
     void
     next_batch(std::function<void(const std::vector<DistId>&)> batch_handler, FilterT& filter) {
-        //
+        if (workspace.use_brute_force) {
+            // emit every unfiltered point in a single batch; the base class keeps
+            //   them in a heap and returns them in order.
+            if (!workspace.initial_search_done) {
+                brute_force_scan(filter);
+                workspace.initial_search_done = true;
+            }
+            finalize_batch(batch_handler);
+            return;
+        }
+
         using searcher_type =
             faiss::cppcontrib::knowhere::v2_hnsw_searcher<faiss::DistanceComputer, DummyVisitor,
                                                           faiss::cppcontrib::knowhere::Bitset, FilterT>;
@@ -1069,14 +1121,7 @@ class FaissHnswIterator : public IndexIterator {
         // whether to track hnsw stats
         constexpr bool track_hnsw_stats = true;
 
-        if (workspace.use_brute_force) {
-            // emit every unfiltered point in a single batch; the base class keeps
-            //   them in a heap and returns them in order.
-            if (!workspace.initial_search_done) {
-                brute_force_scan(filter);
-                workspace.initial_search_done = true;
-            }
-        } else if (!workspace.initial_search_done) {
+        if (!workspace.initial_search_done) {
             // accumulate elements for a new batch
             faiss::cppcontrib::knowhere::HNSWStats stats;
 
@@ -1160,31 +1205,19 @@ class FaissHnswIterator : public IndexIterator {
             }
         }
 
-        // Multiply distances to (-1) in case of IP and COSINE distances,
-        //   because workspace.qdis() does so.
-        // We need to ensure that we pass positive distances into batch_handler(),
-        //   thus we need to negate the sign from workspace.qdis().
-        if (faiss::cppcontrib::knowhere::is_similarity_metric(index->metric_type)) {
-            for (auto& p : workspace.dists) {
-                p.val = -p.val;
-            }
-        }
-
-        if (labels != nullptr) {
-            for (auto& p : workspace.dists) {
-                p.id = p.id < 0 ? p.id : labels->operator[](p.id);
-            }
-        }
-
-        // pass back to the handler
-        batch_handler(workspace.dists);
-
-        // clear the current batch of processed elements
-        workspace.dists.clear();
+        finalize_batch(batch_handler);
     }
 
     void
     next_batch(std::function<void(const std::vector<DistId>&)> batch_handler) override {
+        if (workspace.bitset.enumerable()) {
+            if (!workspace.initial_search_done) {
+                brute_force_scan_sorted_ids(workspace.bitset.sorted_valid_ids(), workspace.bitset.sorted_valid_count());
+                workspace.initial_search_done = true;
+            }
+            finalize_batch(batch_handler);
+            return;
+        }
         if (workspace.bitset.empty()) {
             using filter_type = faiss::IDSelectorAll;
             filter_type sel;
@@ -1232,6 +1265,12 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
 
     BaseFaissRegularIndexHNSWNode(const int32_t& version, const Object& object, DataFormatEnum data_format_in)
         : BaseFaissRegularIndexNode(version, object), data_format{data_format_in} {
+    }
+
+    bool
+    SupportsEnumerableFilter() const override {
+        return indexes.size() <= 1 && labels.empty() && emb_list_offset_ == nullptr && id_map_.InToOutIds().empty() &&
+               id_map_.ValidBitmap().empty();
     }
 
     bool
@@ -1438,6 +1477,7 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
         const auto k = hnsw_cfg.k.value();
 
         BitsetView bitset(bitset_);
+        NormalizeInputBitset(bitset);
         auto index_id = getIndexToSearchByScalarInfo(bitset);
         if (index_id < 0) {
             return expected<DataSetPtr>::Err(Status::invalid_args, "partition key value not correctly set");
@@ -1507,7 +1547,7 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
 
         // set up a selector
         BitsetViewIDSelector bw_idselector(bitset);
-        faiss::IDSelector* id_selector = !bitset.empty() ? &bw_idselector : nullptr;
+        faiss::IDSelector* id_selector = (bitset.enumerable() || !bitset.empty()) ? &bw_idselector : nullptr;
         hnsw_search_params.sel = id_selector;
 
         // run
@@ -1658,6 +1698,7 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
         const int64_t* labels_to_calc = labels;
 
         BitsetView bitset(bitset_);
+        NormalizeInputBitset(bitset);
         auto index_id = getIndexToSearchByScalarInfo(bitset);
         if (index_id < 0) {
             return expected<DataSetPtr>::Err(Status::invalid_args, "partition key value not correctly set");
@@ -1730,18 +1771,20 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
     expected<DataSetPtr>
     RangeSearch(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset_,
                 milvus::OpContext* op_context) const override {
+        BitsetView normalized_bitset(bitset_);
+        NormalizeInputBitset(normalized_bitset);
+
         // Check brute-force threshold BEFORE iterator path.
         // At high filter ratios (>=97%), brute force is much faster than graph traversal
         // because the iterator visits too many filtered-out nodes.
         if (is_ann_iterator_supported() && !this->indexes.empty() && indexes[0] != nullptr) {
             const auto& hnsw_cfg_check = static_cast<const FaissHnswConfig&>(*cfg);
-            BitsetView bitset_check(bitset_);
-            auto whether_bf = WhetherPerformBruteForceRangeSearch(indexes[0].get(), hnsw_cfg_check, bitset_check);
+            auto whether_bf = WhetherPerformBruteForceRangeSearch(indexes[0].get(), hnsw_cfg_check, normalized_bitset);
             if (!whether_bf.has_value() || !whether_bf.value()) {
-                return IndexNode::RangeSearch(dataset, std::move(cfg), bitset_, op_context);
+                return IndexNode::RangeSearch(dataset, std::move(cfg), normalized_bitset, op_context);
             }
         } else if (is_ann_iterator_supported()) {
-            return IndexNode::RangeSearch(dataset, std::move(cfg), bitset_, op_context);
+            return IndexNode::RangeSearch(dataset, std::move(cfg), normalized_bitset, op_context);
         }
 
         if (this->indexes.empty()) {
@@ -1761,7 +1804,7 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
         const auto* data = dataset->GetTensor();
 
         const auto& hnsw_cfg = static_cast<const FaissHnswConfig&>(*cfg);
-        BitsetView bitset(bitset_);
+        BitsetView bitset(normalized_bitset);
         auto index_id = getIndexToSearchByScalarInfo(bitset);
         if (index_id < 0) {
             return expected<DataSetPtr>::Err(Status::invalid_args, "partition key value not correctly set");
@@ -1822,7 +1865,7 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
 
         // set up a selector
         BitsetViewIDSelector bw_idselector(bitset);
-        faiss::IDSelector* id_selector = !bitset.empty() ? &bw_idselector : nullptr;
+        faiss::IDSelector* id_selector = (bitset.enumerable() || !bitset.empty()) ? &bw_idselector : nullptr;
         hnsw_search_params.sel = id_selector;
 
         ////////////////////////////////////////////////////////////////
@@ -1909,6 +1952,13 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
     }
 
  protected:
+    void
+    NormalizeInputBitset(BitsetView& bitset) const {
+        if (bitset.is_sorted_list() && (!SupportsEnumerableFilter() || !bitset.enumerable())) {
+            bitset.EnsureDense();
+        }
+    }
+
     DataFormatEnum data_format;
 
     std::vector<std::vector<int>> tmp_combined_scalar_ids;
@@ -2086,6 +2136,7 @@ class BaseFaissRegularIndexHNSWNode : public BaseFaissRegularIndexNode {
 
         const FaissHnswConfig& hnsw_cfg = static_cast<const FaissHnswConfig&>(*cfg);
         BitsetView bitset(bitset_);
+        NormalizeInputBitset(bitset);
         int index_id = getIndexToSearchByScalarInfo(bitset);
         if (index_id < 0) {
             return expected<std::vector<IndexNode::IteratorPtr>>::Err(Status::invalid_args,
@@ -2336,6 +2387,15 @@ class HNSWIndexNodeWithFallback : public IndexNode {
             return base_index->NeedBitsetExactCount();
         } else {
             return fallback_search_index->NeedBitsetExactCount();
+        }
+    }
+
+    bool
+    SupportsEnumerableFilter() const override {
+        if (use_base_index) {
+            return base_index->SupportsEnumerableFilter();
+        } else {
+            return fallback_search_index->SupportsEnumerableFilter();
         }
     }
 

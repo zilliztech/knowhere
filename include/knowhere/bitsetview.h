@@ -19,28 +19,172 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "knowhere/array_store.h"
 #include "knowhere/candidate_evaluator.h"
 
 namespace knowhere {
 
-// Non-owning filter view.
+// Filter view representing a tagged union of either:
+//   1. Dense bitmap: `bits_` addressed by public IDs (`1` = filtered, `0` = valid), or
+//   2. Sorted valid-ID list: ascending unique `int32_t` public row IDs in `[0, num_bits_)`.
 //
-// bits_ is always addressed by public ids. Backend selectors pass dense
-// internal/local ids to test(); id_offset_ handles contiguous windows and
-// out_ids_ handles compaction or backend relayout. Count fields are expressed
-// in the backend vector domain used by the selector.
+// When in sorted-list mode (`is_sorted_list() == true`), backends must either
+// consume `sorted_valid_ids()` directly via brute-force enumeration, or
+// explicitly convert to Dense at preparation entry via `EnsureDense()`. Calling
+// raw bitmap / per-ID test methods (`data()`, `test()`, etc.) on an unconverted
+// `const BitsetView` throws `std::logic_error` to surface unadapted paths.
 //
-// When a deferred candidate evaluator is attached, bits_ carries mandatory
-// exclusions only (for example MVCC visibility) and is_bitmap() is false.
+// When a deferred candidate evaluator is attached, `bits_` carries mandatory
+// exclusions only (for example MVCC visibility) and `is_bitmap()` is false.
 class BitsetView {
  public:
+    static constexpr size_t kMaxEnumerableUniverse = static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1;
+
+    // Constructs a sorted-list filter view over ascending unique valid public row IDs.
+    // `owner` optionally retains backing memory; when `valid_count == 0`, `valid_ids`
+    // may be nullptr (representing an all-filtered segment).
+    static BitsetView
+    FromSortedValidIds(std::shared_ptr<const void> owner, const int32_t* valid_ids, size_t valid_count,
+                       size_t universe) {
+        if (universe == 0 || universe > kMaxEnumerableUniverse || valid_count > universe ||
+            (valid_count > 0 && valid_ids == nullptr)) {
+            throw std::invalid_argument("Invalid sorted-list filter view");
+        }
+        if (valid_count > 0 && (valid_ids[0] < 0 || static_cast<size_t>(valid_ids[valid_count - 1]) >= universe ||
+                                (valid_count > 1 && valid_ids[0] >= valid_ids[valid_count - 1]))) {
+            throw std::invalid_argument("Sorted valid IDs out of universe bounds or not strictly ascending");
+        }
+        assert(valid_count <= 1 || std::adjacent_find(valid_ids, valid_ids + valid_count,
+                                                      std::greater_equal<int32_t>{}) == valid_ids + valid_count);
+        BitsetView view(nullptr, universe, universe - valid_count);
+        view.owner_ = std::move(owner);
+        view.sorted_valid_ids_ = valid_ids;
+        view.sorted_valid_count_ = valid_count;
+        view.is_sorted_list_ = true;
+        return view;
+    }
+
+    bool
+    is_sorted_list() const noexcept {
+        return is_sorted_list_;
+    }
+
+    bool
+    enumerable() const noexcept {
+        return is_sorted_list_ && candidate_evaluator_ == nullptr && !has_out_ids() && id_offset_ == 0;
+    }
+
+    const int32_t*
+    sorted_valid_ids() const {
+        if (!enumerable()) {
+            throw std::logic_error("Filter is not in sorted-list mode");
+        }
+        return sorted_valid_ids_;
+    }
+
+    size_t
+    sorted_valid_count() const {
+        if (!enumerable()) {
+            throw std::logic_error("Filter is not in sorted-list mode");
+        }
+        return sorted_valid_count_;
+    }
+
+    // Returns the count of valid IDs strictly less than `limit` in O(log V).
+    size_t
+    count_valid_before(size_t limit) const {
+        if (!enumerable()) {
+            throw std::logic_error("Filter is not in sorted-list mode");
+        }
+        if (sorted_valid_count_ == 0 || sorted_valid_ids_ == nullptr || limit == 0) {
+            return 0;
+        }
+        if (limit >= num_bits_ || limit > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            return sorted_valid_count_;
+        }
+        return static_cast<size_t>(
+            std::lower_bound(sorted_valid_ids_, sorted_valid_ids_ + sorted_valid_count_, static_cast<int32_t>(limit)) -
+            sorted_valid_ids_);
+    }
+
+    // Explicitly materializes a Knowhere-owned Dense bitmap from the sorted valid
+    // ID list (one-way transition; no Milvus callback required). No-op if already Dense.
+    void
+    EnsureDense() {
+        if (!is_sorted_list_) {
+            return;
+        }
+        const size_t bytes = byte_size();
+        auto dense = std::make_shared<std::vector<uint8_t>>(bytes, uint8_t{0xFF});
+        uint8_t* __restrict raw = dense->data();
+        int32_t prev = -1;
+        for (size_t i = 0; i < sorted_valid_count_; ++i) {
+            const int32_t id = sorted_valid_ids_[i];
+            if (id <= prev || static_cast<size_t>(id) >= num_bits_) {
+                throw std::invalid_argument("Sorted valid IDs must be strictly ascending within universe");
+            }
+            prev = id;
+            const size_t pos = static_cast<size_t>(id);
+            raw[pos >> 3] &= static_cast<uint8_t>(~(uint8_t{1} << (pos & 7)));
+        }
+        if ((num_bits_ & 7) != 0 && bytes > 0) {
+            raw[bytes - 1] &= static_cast<uint8_t>((1U << (num_bits_ & 7)) - 1);
+        }
+        bits_ = dense->data();
+        owner_ = std::move(dense);
+        sorted_valid_ids_ = nullptr;
+        sorted_valid_count_ = 0;
+        is_sorted_list_ = false;
+    }
+
+    // A byte-aligned compatibility slice retains `owner_` lifetime. Requires an
+    // already-materialized Dense bitmap (`EnsureDense()` must be called explicitly first).
+    BitsetView
+    DenseSubview(size_t offset, size_t length) const {
+        if (is_sorted_list_) {
+            throw std::logic_error("Sorted-list filter requires explicit EnsureDense() before DenseSubview()");
+        }
+        if (candidate_evaluator_ != nullptr || has_out_ids() || id_offset_ != 0 || (offset & 7) != 0 ||
+            offset > num_bits_ || length > num_bits_ - offset) {
+            throw std::invalid_argument("Invalid raw bitmap subview");
+        }
+        if (length == 0) {
+            return {};
+        }
+        const auto* raw = data();
+        if (raw == nullptr) {
+            throw std::invalid_argument("Invalid raw bitmap subview");
+        }
+        BitsetView view(raw + (offset >> 3), length);
+        view.owner_ = owner_;
+        view.require_id_boundary_ = require_id_boundary_;
+        return view;
+    }
+
+    // Zero-copy prefix slice `[0, length)` for sorted-list views (O(log V)).
+    // Preserves `owner_` and `require_id_boundary_`.
+    BitsetView
+    PrefixView(size_t length) const {
+        if (!enumerable() || length > num_bits_) {
+            throw std::invalid_argument("PrefixView requires an enumerable sorted-list filter and length <= num_bits");
+        }
+        if (length == 0) {
+            return {};
+        }
+        const size_t prefix_cnt = count_valid_before(length);
+        BitsetView view = FromSortedValidIds(owner_, prefix_cnt == 0 ? nullptr : sorted_valid_ids_, prefix_cnt, length);
+        view.require_id_boundary_ = require_id_boundary_;
+        return view;
+    }
+
     BitsetView() = default;
     ~BitsetView() = default;
 
@@ -66,6 +210,9 @@ class BitsetView {
         }
         if (!evaluator->valid() || strategy == FilterStrategy::Pre) {
             throw std::invalid_argument("invalid candidate evaluator descriptor or strategy");
+        }
+        if (is_sorted_list_) {
+            throw std::invalid_argument("cannot attach candidate evaluator to sorted-list filter");
         }
         if (num_bits_ != 0 && num_bits_ != evaluator->row_count) {
             throw std::invalid_argument("candidate evaluator requires a consistent public row domain");
@@ -142,6 +289,9 @@ class BitsetView {
         if (candidate_evaluator_ != nullptr) {
             throw std::logic_error("deferred filter cannot be consumed as a complete raw bitmap");
         }
+        if (is_sorted_list_) {
+            throw std::logic_error("sorted-list filter cannot be consumed as a raw bitmap without EnsureDense()");
+        }
         return bits_;
     }
 
@@ -201,6 +351,9 @@ class BitsetView {
         if (out_ids_count > out_ids.size()) {
             throw std::invalid_argument("out ids count exceeds out ids size");
         }
+        if (out_ids_count != 0) {
+            EnsureDense();
+        }
         out_ids_ = out_ids;
         out_ids_count_ = out_ids_count;
     }
@@ -217,6 +370,9 @@ class BitsetView {
 
     void
     set_id_offset(size_t id_offset) {
+        if (id_offset != 0) {
+            EnsureDense();
+        }
         id_offset_ = id_offset;
     }
 
@@ -230,7 +386,8 @@ class BitsetView {
     // once outside a hot loop.
     bool
     supports_direct_test(size_t required_bits) const {
-        return is_bitmap() && !has_out_ids() && id_offset_ == 0 && num_bits_ >= required_bits;
+        return is_bitmap() && !is_sorted_list_ && bits_ != nullptr && !has_out_ids() && id_offset_ == 0 &&
+               num_bits_ >= required_bits;
     }
 
     // Fast path for identity-mapped, in-range backend IDs. Keep bitmap access
@@ -239,16 +396,21 @@ class BitsetView {
     bool
     test_direct(size_t index) const {
         assert(is_bitmap());
+        assert(!is_sorted_list_);
         assert(!has_out_ids());
         assert(id_offset_ == 0);
         assert(index < num_bits_);
-        return bits_[index >> 3] & (uint8_t{1} << (index & 0x7));
+        assert(bits_ != nullptr);
+        return (bits_[index >> 3] & (uint8_t{1} << (index & 0x7))) != 0;
     }
 
     // Returns true when a backend id should be skipped.
     bool
     test(int64_t index) const {
         assert(is_bitmap());
+        if (is_sorted_list_) {
+            throw std::logic_error("sorted-list filter does not allow test() without explicit EnsureDense()");
+        }
         if (index < 0) {
             return true;
         }
@@ -264,7 +426,7 @@ class BitsetView {
             }
             out_id = static_cast<size_t>(mapped_id);
         }
-        return out_id >= num_bits_ || (bits_[out_id >> 3] & (0x1 << (out_id & 0x7)));
+        return out_id >= num_bits_ || (data()[out_id >> 3] & (0x1 << (out_id & 0x7)));
     }
 
     float
@@ -277,6 +439,10 @@ class BitsetView {
     bool
     range_all_filtered(size_t begin, size_t end) const {
         assert(is_bitmap());
+        if (is_sorted_list_) {
+            throw std::logic_error(
+                "sorted-list filter does not allow range_all_filtered() without explicit EnsureDense()");
+        }
         assert(begin <= end);
         assert(end <= size());
         if (begin == end) {
@@ -307,6 +473,10 @@ class BitsetView {
     std::optional<size_t>
     previous_valid_index(size_t upper_bound) const {
         assert(is_bitmap());
+        if (is_sorted_list_) {
+            throw std::logic_error(
+                "sorted-list filter does not allow previous_valid_index() without explicit EnsureDense()");
+        }
         if (upper_bound == 0) {
             return std::nullopt;
         }
@@ -371,6 +541,10 @@ class BitsetView {
     size_t
     next_valid_index(size_t from) const {
         assert(is_bitmap());
+        if (is_sorted_list_) {
+            throw std::logic_error(
+                "sorted-list filter does not allow next_valid_index() without explicit EnsureDense()");
+        }
         if (from >= size()) {
             return size();
         }
@@ -414,6 +588,9 @@ class BitsetView {
     std::string
     to_string(size_t from, size_t to) const {
         assert(is_bitmap());
+        if (is_sorted_list_) {
+            throw std::logic_error("sorted-list filter does not allow to_string() without explicit EnsureDense()");
+        }
         if (empty()) {
             return "";
         }
@@ -430,6 +607,14 @@ class BitsetView {
     void
     count_filtered_bits_impl_(size_t bit_offset, size_t bit_count, bool has_valid_bitmap, ValidByteAt valid_byte_at,
                               ValidWordAt valid_word_at) {
+        if (enumerable() && bit_offset == 0 && !has_valid_bitmap) {
+            const size_t count_bits = std::min(bit_count, num_bits_);
+            const size_t valid_in_prefix = count_valid_before(count_bits);
+            set_vector_count(count_bits);
+            set_filter_count(count_bits - valid_in_prefix);
+            return;
+        }
+        EnsureDense();
         if (bits_ == nullptr || num_bits_ == 0 || bit_count == 0 || bit_offset >= num_bits_) {
             set_vector_count(0);
             set_filter_count(0);
@@ -538,7 +723,7 @@ class BitsetView {
     uint64_t
     load_word(size_t word_index) const {
         const size_t bytes = byte_size();
-        if (bytes == 0 || word_index > (bytes - 1) / sizeof(uint64_t)) {
+        if (bits_ == nullptr || bytes == 0 || word_index > (bytes - 1) / sizeof(uint64_t)) {
             return 0;
         }
 
@@ -594,6 +779,10 @@ class BitsetView {
     }
 
     const uint8_t* bits_ = nullptr;
+    std::shared_ptr<const void> owner_;
+    const int32_t* sorted_valid_ids_ = nullptr;
+    size_t sorted_valid_count_ = 0;
+    bool is_sorted_list_ = false;
     size_t num_bits_ = 0;
     // Backend-vector count used as the filter-ratio denominator.
     size_t vector_count_ = 0;

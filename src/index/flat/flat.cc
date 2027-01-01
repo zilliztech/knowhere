@@ -26,6 +26,7 @@
 #include "knowhere/log.h"
 #include "knowhere/range_util.h"
 #include "knowhere/utils.h"
+#include "simd/hook.h"
 
 namespace knowhere {
 
@@ -72,6 +73,11 @@ class FlatIndexNode : public IndexNode {
         return Status::success;
     }
 
+    bool
+    SupportsEnumerableFilter() const override {
+        return emb_list_offset_ == nullptr && id_map_.InToOutIds().empty();
+    }
+
     expected<DataSetPtr>
     Search(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset,
            milvus::OpContext* op_context) const override {
@@ -89,12 +95,54 @@ class FlatIndexNode : public IndexNode {
         auto x = dataset->GetTensor();
         auto dim = dataset->GetDim();
 
+        BitsetView working_bitset = bitset;
+        if (working_bitset.is_sorted_list()) {
+            bool can_enumerate = working_bitset.enumerable();
+            if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
+                can_enumerate = can_enumerate && (index_->metric_type == faiss::METRIC_L2 ||
+                                                  index_->metric_type == faiss::METRIC_INNER_PRODUCT);
+            } else if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryFlat>) {
+                can_enumerate = can_enumerate && (index_->metric_type == faiss::METRIC_Hamming ||
+                                                  index_->metric_type == faiss::METRIC_Jaccard);
+            }
+            if (!can_enumerate) {
+                working_bitset.EnsureDense();
+            }
+        }
+
         auto len = k * nq;
+        std::vector<faiss::idx_t> valid_ids;
+        if (working_bitset.enumerable()) {
+            const int32_t* src = working_bitset.sorted_valid_ids();
+            const size_t limit = working_bitset.count_valid_before(static_cast<size_t>(index_->ntotal));
+            if (limit == 0) {
+                auto* empty_ids = new int64_t[len];
+                auto* empty_dis = new float[len];
+                std::fill_n(empty_ids, len, int64_t{-1});
+                float neutral = faiss::CMax<float, int64_t>::neutral();
+                if (index_->metric_type == faiss::METRIC_INNER_PRODUCT) {
+                    neutral = faiss::CMin<float, int64_t>::neutral();
+                } else if (index_->metric_type == faiss::METRIC_Hamming) {
+                    neutral = static_cast<float>(faiss::CMax<int32_t, int64_t>::neutral());
+                }
+                std::fill_n(empty_dis, len, neutral);
+                auto res = GenResultDataSet(nq, k, empty_ids, empty_dis);
+                MapSearchResultIdsToOutIds(res);
+                return res;
+            }
+            valid_ids.resize(limit);
+            for (size_t i = 0; i < limit; ++i) {
+                valid_ids[i] = static_cast<faiss::idx_t>(src[i]);
+            }
+        }
+        faiss::IDSelectorArray arr_idselector(valid_ids.size(), valid_ids.data());
+
         int64_t* ids = nullptr;
         float* distances = nullptr;
         try {
             ids = new (std::nothrow) int64_t[len];
             distances = new (std::nothrow) float[len];
+
             std::vector<folly::Future<folly::Unit>> futs;
             futs.reserve(nq);
             for (int i = 0; i < nq; ++i) {
@@ -105,8 +153,11 @@ class FlatIndexNode : public IndexNode {
                     auto cur_ids = ids + k * index;
                     auto cur_dis = distances + k * index;
 
-                    BitsetViewIDSelector bw_idselector(bitset);
-                    faiss::IDSelector* id_selector = (bitset.empty()) ? nullptr : &bw_idselector;
+                    BitsetViewIDSelector bw_idselector(working_bitset);
+                    faiss::IDSelector* id_selector =
+                        working_bitset.enumerable()
+                            ? static_cast<faiss::IDSelector*>(&arr_idselector)
+                            : (working_bitset.empty() ? nullptr : static_cast<faiss::IDSelector*>(&bw_idselector));
 
                     if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
                         auto cur_query = static_cast<const DataType*>(x) + dim * index;
@@ -177,6 +228,11 @@ class FlatIndexNode : public IndexNode {
 
         RangeSearchResult range_search_result;
 
+        BitsetView working_bitset = bitset;
+        if (working_bitset.is_sorted_list()) {
+            working_bitset.EnsureDense();
+        }
+
         std::vector<std::vector<int64_t>> result_id_array(nq);
         std::vector<std::vector<float>> result_dist_array(nq);
 
@@ -188,8 +244,8 @@ class FlatIndexNode : public IndexNode {
                     ThreadPool::ScopedSearchOmpSetter setter(1);
                     faiss::RangeSearchResult res(1);
 
-                    BitsetViewIDSelector bw_idselector(bitset);
-                    faiss::IDSelector* id_selector = (bitset.empty()) ? nullptr : &bw_idselector;
+                    BitsetViewIDSelector bw_idselector(working_bitset);
+                    faiss::IDSelector* id_selector = (working_bitset.empty()) ? nullptr : &bw_idselector;
 
                     if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
                         auto cur_query = static_cast<const DataType*>(xq) + dim * index;

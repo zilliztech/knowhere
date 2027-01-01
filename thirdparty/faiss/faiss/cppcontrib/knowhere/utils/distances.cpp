@@ -1587,7 +1587,7 @@ void knn_cosine_by_idx(
                 (y_inv_norms != nullptr)
                     ? y_inv_norms[idsi[j]]
                     : 1.0f / std::max(sqrtf(fvec_norm_L2sqr(y + d * idsi[j], d)), FLT_MIN);
-            ip *= inv_norm;
+            ip = std::clamp(ip * inv_norm, -1.0f, 1.0f);
 
             if (ip > simi[0]) {
                 minheap_replace_top(k, simi, idxi, ip, idsi[j]);

@@ -29,6 +29,23 @@
 
 namespace knowhere {
 
+namespace {
+
+bool
+CheckEnumerableBruteForce(const BitsetView& bitset) {
+    if (!bitset.enumerable()) {
+        return false;
+    }
+#if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
+    if (bitset.size() > 0) {
+        knowhere::knowhere_hnsw_bitset_ratio.Observe(static_cast<double>(bitset.count()) / bitset.size());
+    }
+#endif
+    return true;
+}
+
+}  // namespace
+
 // Decides whether a brute force should be used instead of a regular HNSW search.
 // This may be applicable in case of very large topk values or
 //   extremely high filtering levels.
@@ -37,6 +54,10 @@ WhetherPerformBruteForceSearch(const faiss::Index* index, const BaseConfig& cfg,
     // check if parameters have all we need
     if (!cfg.k.has_value() || index == nullptr) {
         return std::nullopt;
+    }
+
+    if (CheckEnumerableBruteForce(bitset)) {
+        return true;
     }
 
     // decide
@@ -70,6 +91,10 @@ WhetherPerformBruteForceRangeSearch(const faiss::Index* index, const FaissHnswCo
     // check if parameters have all we need
     if (!cfg.ef.has_value() || index == nullptr) {
         return std::nullopt;
+    }
+
+    if (CheckEnumerableBruteForce(bitset)) {
+        return true;
     }
 
     // decide

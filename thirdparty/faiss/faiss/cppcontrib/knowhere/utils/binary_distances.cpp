@@ -373,6 +373,27 @@ void binary_knn_hc(
     typedef typename C::T T;
     size_t k = ha->k;
 
+    if (const auto* sela = dynamic_cast<const IDSelectorArray*>(sel)) {
+        ha->heapify();
+#pragma omp parallel for if (ha->nh > 100)
+        for (size_t i = 0; i < ha->nh; i++) {
+            MetricComputer hc(bs1 + i * bytes_per_code, bytes_per_code);
+            T* __restrict bh_val_ = ha->val + i * k;
+            int64_t* __restrict bh_ids_ = ha->ids + i * k;
+            for (size_t s = 0; s < sela->n; s++) {
+                const int64_t j = sela->ids[s];
+                if (j >= 0 && static_cast<size_t>(j) < n2) {
+                    const T dis = hc.compute(bs2 + j * bytes_per_code);
+                    if (C::cmp(bh_val_[0], dis)) {
+                        faiss::heap_replace_top<C>(k, bh_val_, bh_ids_, dis, j);
+                    }
+                }
+            }
+        }
+        ha->reorder();
+        return;
+    }
+
     size_t l3_size = get_l3_size();
     size_t thread_max_num = omp_get_max_threads();
 

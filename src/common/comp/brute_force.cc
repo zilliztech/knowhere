@@ -13,6 +13,9 @@
 
 #include <faiss/cppcontrib/knowhere/utils/binary_distances.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -143,8 +146,47 @@ GetInverseVecNorms(const DataSetPtr& base) {
     }
 }
 
+inline bool
+CanEnumerateSortedBruteForceMetric(faiss::MetricType faiss_metric_type) {
+    return faiss_metric_type == faiss::METRIC_L2 || faiss_metric_type == faiss::METRIC_INNER_PRODUCT ||
+           faiss_metric_type == faiss::METRIC_Jaccard || faiss_metric_type == faiss::METRIC_Hamming;
+}
+
+inline float
+NeutralDistanceForFaissMetric(faiss::MetricType faiss_metric_type) {
+    if (faiss_metric_type == faiss::METRIC_INNER_PRODUCT) {
+        return faiss::CMin<float, int64_t>::neutral();
+    }
+    if (faiss_metric_type == faiss::METRIC_Hamming) {
+        return static_cast<float>(faiss::CMax<int32_t, int64_t>::neutral());
+    }
+    return faiss::CMax<float, int64_t>::neutral();
+}
+
+inline void
+BuildChunkLocalValidIds(const BitsetView& bitset, size_t chunk_pub_begin, size_t chunk_rows,
+                        std::vector<faiss::idx_t>& local_ids) {
+    local_ids.clear();
+    if (chunk_rows == 0) {
+        return;
+    }
+    const size_t beg_pos = bitset.count_valid_before(chunk_pub_begin);
+    const size_t end_pos = bitset.count_valid_before(chunk_pub_begin + chunk_rows);
+    if (end_pos <= beg_pos) {
+        return;
+    }
+    const int32_t* all_valid = bitset.sorted_valid_ids();
+    local_ids.resize(end_pos - beg_pos);
+    for (size_t i = 0; i < local_ids.size(); ++i) {
+        local_ids[i] = static_cast<faiss::idx_t>(static_cast<size_t>(all_valid[beg_pos + i]) - chunk_pub_begin);
+    }
+}
+
 void
 PrepareBitsetForInternalRange(BitsetView& bitset, size_t num_internal_ids, size_t internal_id_offset) {
+    if (bitset.is_sorted_list()) {
+        bitset.EnsureDense();
+    }
     if (bitset.has_out_ids()) {
         return;
     }
@@ -303,9 +345,10 @@ template <typename DataType>
 Status
 brute_force_dense_impl(const void* xq, size_t query_idx, const void* xb, const float* inv_norms, int64_t* cur_labels,
                        float* cur_distances, size_t dim, size_t nb, size_t topk, faiss::MetricType faiss_metric_type,
-                       const BitsetView& bitset, bool is_cosine) {
+                       const BitsetView& bitset, bool is_cosine, const faiss::IDSelector* override_selector = nullptr) {
     BitsetViewIDSelector bw_idselector(bitset);
-    faiss::IDSelector* id_selector = (bitset.empty()) ? nullptr : &bw_idselector;
+    faiss::IDSelector* id_selector = override_selector != nullptr ? const_cast<faiss::IDSelector*>(override_selector)
+                                                                  : ((bitset.empty()) ? nullptr : &bw_idselector);
     switch (faiss_metric_type) {
         case faiss::METRIC_L2: {
             auto cur_query = static_cast<const DataType*>(xq) + dim * query_idx;
@@ -677,7 +720,6 @@ BruteForceSearchWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr quer
             LOG_KNOWHERE_ERROR_ << "query dataset is emb_list, but metric is not for emb_list";
             return Status::invalid_metric_type;
         }
-        PrepareBitsetForInternalRange(bitset, nb, static_cast<size_t>(xb_id_offset));
         auto result = Str2FaissMetricType(cfg.metric_type.value());
         if (result.error() != Status::success) {
             return result.error();
@@ -685,10 +727,27 @@ BruteForceSearchWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr quer
         faiss::MetricType faiss_metric_type = result.value();
         bool is_cosine = IsMetricType(metric_str, metric::COSINE);
 
+        const bool use_array_sel =
+            bitset.enumerable() && CanEnumerateSortedBruteForceMetric(faiss_metric_type) && xb_id_offset >= 0;
+        std::vector<faiss::idx_t> local_valid_ids;
+        if (use_array_sel) {
+            BuildChunkLocalValidIds(bitset, static_cast<size_t>(xb_id_offset), static_cast<size_t>(nb),
+                                    local_valid_ids);
+            if (local_valid_ids.empty()) {
+                std::fill_n(ids, static_cast<size_t>(nq) * topk, int64_t{-1});
+                std::fill_n(dis, static_cast<size_t>(nq) * topk, NeutralDistanceForFaissMetric(faiss_metric_type));
+                return Status::success;
+            }
+        } else {
+            PrepareBitsetForInternalRange(bitset, nb, static_cast<size_t>(xb_id_offset));
+        }
+        faiss::IDSelectorArray arr_sel(local_valid_ids.size(), local_valid_ids.data());
+
         auto labels = ids;
         auto distances = dis;
 
-        std::unique_ptr<float[]> inv_norms = is_cosine ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
+        std::unique_ptr<float[]> inv_norms =
+            (is_cosine && !use_array_sel) ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
         auto pool = ThreadPool::GetGlobalSearchThreadPool();
         std::vector<folly::Future<Status>> futs;
         futs.reserve(nq);
@@ -698,9 +757,9 @@ BruteForceSearchWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr quer
                 ThreadPool::ScopedSearchOmpSetter setter(1);
                 auto cur_labels = labels + topk * index;
                 auto cur_distances = distances + topk * index;
-                RETURN_IF_ERROR(brute_force_dense_impl<DataType>(xq, index, xb, inv_norms.get(), cur_labels,
-                                                                 cur_distances, dim, nb, topk, faiss_metric_type,
-                                                                 bitset, is_cosine));
+                RETURN_IF_ERROR(brute_force_dense_impl<DataType>(
+                    xq, index, xb, inv_norms.get(), cur_labels, cur_distances, dim, nb, topk, faiss_metric_type, bitset,
+                    is_cosine, use_array_sel ? &arr_sel : nullptr));
 
                 return Status::success;
             }));
@@ -781,7 +840,6 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
         }
         faiss::MetricType faiss_metric_type = faiss_metric_type_or.value();
         bool is_cosine = IsMetricType(metric_str, metric::COSINE);
-        std::unique_ptr<float[]> inv_norms = is_cosine ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
 
         bool larger_is_closer = true;
         if (IsMetricType(metric_str, metric::L2) || IsMetricType(metric_str, metric::HAMMING) ||
@@ -789,13 +847,30 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
             larger_is_closer = false;
         }
 
+        const bool use_array_sel =
+            bitset.enumerable() && CanEnumerateSortedBruteForceMetric(faiss_metric_type) && xb_id_offset >= 0;
+        std::unique_ptr<float[]> inv_norms =
+            (is_cosine && !use_array_sel) ? GetInverseVecNorms<DataType>(base_dataset) : nullptr;
         std::vector<BitsetView> chunk_bitsets(num_chunk);
-        for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
-            auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
-            chunk_bitsets[chunk_idx] = bitset;
-            RETURN_IF_ERROR(UseOutIdsWindow(chunk_bitsets[chunk_idx], chunk_lims[chunk_idx], num_base_vectors));
-            PrepareBitsetForInternalRange(chunk_bitsets[chunk_idx], num_base_vectors,
-                                          xb_id_offset + chunk_lims[chunk_idx]);
+        std::vector<std::vector<faiss::idx_t>> chunk_valid_ids(use_array_sel ? num_chunk : 0);
+        if (use_array_sel) {
+            for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
+                const auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
+                chunk_bitsets[chunk_idx] = bitset;
+                BuildChunkLocalValidIds(bitset, static_cast<size_t>(xb_id_offset) + chunk_lims[chunk_idx],
+                                        num_base_vectors, chunk_valid_ids[chunk_idx]);
+            }
+        } else {
+            if (bitset.is_sorted_list()) {
+                bitset.EnsureDense();
+            }
+            for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
+                auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
+                chunk_bitsets[chunk_idx] = bitset;
+                RETURN_IF_ERROR(UseOutIdsWindow(chunk_bitsets[chunk_idx], chunk_lims[chunk_idx], num_base_vectors));
+                PrepareBitsetForInternalRange(chunk_bitsets[chunk_idx], num_base_vectors,
+                                              xb_id_offset + chunk_lims[chunk_idx]);
+            }
         }
 
         auto pool = ThreadPool::GetGlobalSearchThreadPool();
@@ -811,6 +886,9 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
                 std::priority_queue<DistId, std::vector<DistId>, std::less<>> maxheap;
 
                 for (int chunk_idx = 0; chunk_idx < num_chunk; chunk_idx++) {
+                    if (use_array_sel && chunk_valid_ids[chunk_idx].empty()) {
+                        continue;
+                    }
                     const DataType* xb = (static_cast<const DataType* const*>(base_tensor))[chunk_idx];
                     auto num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
                     // reset tmp buffers for this chunk (faiss may not fully overwrite when nb < k)
@@ -820,10 +898,13 @@ BruteForceSearchOnChunkWithBufImpl(const DataSetPtr base_dataset, const DataSetP
 
                     const auto& chunk_bitset = chunk_bitsets[chunk_idx];
                     auto chunk_inv_norms = inv_norms == nullptr ? nullptr : inv_norms.get() + chunk_lims[chunk_idx];
+                    faiss::IDSelectorArray chunk_arr_sel(use_array_sel ? chunk_valid_ids[chunk_idx].size() : 0,
+                                                         use_array_sel ? chunk_valid_ids[chunk_idx].data() : nullptr);
 
                     RETURN_IF_ERROR(brute_force_dense_impl<DataType>(
                         xq, query_idx, xb, chunk_inv_norms, tmp_labels.data(), tmp_distances.data(), dim,
-                        num_base_vectors, k, faiss_metric_type, chunk_bitset, is_cosine));
+                        num_base_vectors, k, faiss_metric_type, chunk_bitset, is_cosine,
+                        use_array_sel ? &chunk_arr_sel : nullptr));
 
                     // merge chunk-topk results to heap
                     for (int j = 0; j < k; j++) {
@@ -1237,7 +1318,19 @@ SearchSparseWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr query_da
     auto base = static_cast<const sparse::SparseRow<float>*>(base_dataset->GetTensor());
     auto rows = base_dataset->GetRows();
     auto xb_id_offset = base_dataset->GetTensorBeginId();
-    PrepareBitsetForInternalRange(bitset, rows, static_cast<size_t>(xb_id_offset));
+    const bool enumerate_sorted = bitset.enumerable() && xb_id_offset >= 0;
+    const int32_t* sorted_begin = nullptr;
+    const int32_t* sorted_end = nullptr;
+    if (enumerate_sorted) {
+        const size_t pub_begin = static_cast<size_t>(xb_id_offset);
+        const size_t beg_pos = bitset.count_valid_before(pub_begin);
+        const size_t end_pos = bitset.count_valid_before(pub_begin + static_cast<size_t>(rows));
+        const int32_t* all_valid = bitset.sorted_valid_ids();
+        sorted_begin = all_valid + beg_pos;
+        sorted_end = all_valid + end_pos;
+    } else {
+        PrepareBitsetForInternalRange(bitset, rows, static_cast<size_t>(xb_id_offset));
+    }
 
     auto xq = static_cast<const sparse::SparseRow<float>*>(query_dataset->GetTensor());
     auto nq = query_dataset->GetRows();
@@ -1293,20 +1386,38 @@ SearchSparseWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr query_da
                 return;
             }
             ResultMinHeap<float, int64_t> heap(topk);
-            for (int64_t j = 0; j < rows; ++j) {
-                if (!bitset.empty() && bitset.test(j)) {
-                    continue;
-                }
-                float row_sum = 0;
-                if (is_bm25) {
-                    for (size_t k = 0; k < base[j].size(); ++k) {
-                        auto [d, v] = base[j][k];
-                        row_sum += v;
+            if (enumerate_sorted) {
+                for (const int32_t* it = sorted_begin; it != sorted_end; ++it) {
+                    const int64_t pub_id = static_cast<int64_t>(*it);
+                    const int64_t j = pub_id - xb_id_offset;
+                    float row_sum = 0;
+                    if (is_bm25) {
+                        for (size_t k = 0; k < base[j].size(); ++k) {
+                            auto [d, v] = base[j][k];
+                            row_sum += v;
+                        }
+                    }
+                    float dist = row.dot(base[j], computer, row_sum);
+                    if (dist > 0) {
+                        heap.Push(dist, pub_id);
                     }
                 }
-                float dist = row.dot(base[j], computer, row_sum);
-                if (dist > 0) {
-                    heap.Push(dist, j);
+            } else {
+                for (int64_t j = 0; j < rows; ++j) {
+                    if (!bitset.empty() && bitset.test(j)) {
+                        continue;
+                    }
+                    float row_sum = 0;
+                    if (is_bm25) {
+                        for (size_t k = 0; k < base[j].size(); ++k) {
+                            auto [d, v] = base[j][k];
+                            row_sum += v;
+                        }
+                    }
+                    float dist = row.dot(base[j], computer, row_sum);
+                    if (dist > 0) {
+                        heap.Push(dist, j);
+                    }
                 }
             }
             heap.Finalize();
@@ -1318,7 +1429,9 @@ SearchSparseWithBufImpl(const DataSetPtr base_dataset, const DataSetPtr query_da
         }));
     }
     WaitAllSuccess(futs);
-    RETURN_IF_ERROR(MapResultIds(labels, nq * topk, bitset, xb_id_offset));
+    if (!enumerate_sorted) {
+        RETURN_IF_ERROR(MapResultIds(labels, nq * topk, bitset, xb_id_offset));
+    }
 
     return Status::success;
 }
@@ -1600,10 +1713,14 @@ BruteForceAnnIteratorOnChunkImpl(const DataSetPtr base_dataset, const DataSetPtr
     std::shared_ptr<float[]> inv_norms = GetInverseVecNorms<DataType>(base_dataset);
     auto bitset_state = std::make_shared<PreparedBitsetState>();
     auto xb_id_offset = base_dataset->GetTensorBeginId();
+    bitset_state->bitset = bitset_;
+    if (bitset_state->bitset.is_sorted_list()) {
+        bitset_state->bitset.EnsureDense();
+    }
     bitset_state->chunk_bitsets.resize(num_chunk);
     for (int chunk_idx = 0; chunk_idx < num_chunk; ++chunk_idx) {
         const size_t num_base_vectors = chunk_lims[chunk_idx + 1] - chunk_lims[chunk_idx];
-        bitset_state->chunk_bitsets[chunk_idx] = bitset_;
+        bitset_state->chunk_bitsets[chunk_idx] = bitset_state->bitset;
         auto window_status =
             UseOutIdsWindow(bitset_state->chunk_bitsets[chunk_idx], chunk_lims[chunk_idx], num_base_vectors);
         if (window_status != Status::success) {
