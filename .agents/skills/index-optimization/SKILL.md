@@ -88,3 +88,7 @@ from stored values.
 Look for reusable benchmarks in [benchmark/](../../../benchmark/). Inspect current code and options
 before reuse, and extend coverage for the chosen workload matrix where needed. Do not assume every
 parameter or platform is supported.
+
+`benchmark/hdf5/benchmark_ivf_quantized.cpp` compares the quantized IVF types (IVF_TIEREDQ, IVF_RABITQ,
+IVF_RABITQ_FASTSCAN, IVF_SQ8) on one HDF5 dataset with a shared coarse partition and prints recall, serialized
+bytes per row, and QPS per nprobe as CSV; its header lists the `BENCH_*` environment variables.

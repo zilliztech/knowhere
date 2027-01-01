@@ -38,6 +38,7 @@ constexpr const char* INDEX_FAISS_IVFSQ8 = "IVF_SQ8";
 constexpr const char* INDEX_FAISS_IVFSQ_CC = "IVF_SQ_CC";
 constexpr const char* INDEX_FAISS_IVFRABITQ = "IVF_RABITQ";
 constexpr const char* INDEX_FAISS_IVFRABITQ_FASTSCAN = "IVF_RABITQ_FASTSCAN";
+constexpr const char* INDEX_FAISS_IVFTIEREDQ = "IVF_TIEREDQ";
 
 constexpr const char* INDEX_FAISS_GPU_IDMAP = "GPU_FAISS_FLAT";
 constexpr const char* INDEX_FAISS_GPU_IVFFLAT = "GPU_FAISS_IVF_FLAT";
@@ -256,6 +257,10 @@ constexpr const char* BM25_U8_MAX_OVERFLOW_RATIO = "bm25_u8_max_overflow_ratio";
 // RaBitQ Params
 constexpr const char* RABITQ_BITS = "rbq_bits";
 constexpr const char* RABITQ_QUERY_BITS = "rbq_bits_query";
+
+// TieredQ Params
+constexpr const char* TIEREDQ_BITS = "tq_bits";
+constexpr const char* TIEREDQ_MANIFOLDS = "tq_manifolds";
 
 // minhash meta Params
 constexpr const char* MH_ELEMENT_BIT_WIDTH = "mh_element_bit_width";

@@ -1,0 +1,13 @@
+TieredQ is licensed under the MIT License; see LICENSE.
+
+Training randomness uses the C++ standard library. No copied RNG code or
+random-distribution tables are included.
+
+Linear algebra, eigendecomposition, and thread-pool parallelism are implemented
+natively in C++20 with no external BLAS, LAPACK, or OpenMP dependencies.
+Linux release wheels repaired with auditwheel may bundle GCC runtime libraries;
+their license texts are included in licenses/ (GCC GPL-3.0 with the GCC Runtime
+Library Exception, and LGPL-2.1).
+
+Python bindings use nanobind (BSD-3-Clause) and its robin-map dependency (MIT).
+Their notices are in licenses/ and included in Python installations.
