@@ -110,6 +110,10 @@ struct IndexHNSW : Index {
 
     void link_singletons();
 
+    /// Find vectors unreachable from the entry point and add incoming edges so
+    /// they can be reached by search. Returns the number of level-0 nodes repaired.
+    size_t repair_graph_connectivity(int max_links_per_node = 0);
+
     void permute_entries(const idx_t* perm);
 
     DistanceComputer* get_distance_computer() const override;

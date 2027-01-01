@@ -628,6 +628,200 @@ void IndexHNSW::link_singletons() {
     }
 }
 
+size_t IndexHNSW::repair_graph_connectivity(int max_links_per_node) {
+    if (storage == nullptr || ntotal <= 1 || hnsw.entry_point < 0 ||
+        hnsw.max_level < 0 || !init_level0 || hnsw.entry_point >= ntotal ||
+        hnsw.levels.size() != static_cast<size_t>(ntotal)) {
+        return 0;
+    }
+
+    std::vector<storage_idx_t> start_points = {hnsw.entry_point};
+    std::vector<uint8_t> visited(ntotal, 0);
+    std::vector<storage_idx_t> bfs_parent(keep_max_size_level0 ? ntotal : 0, -1);
+    std::vector<int> pass2_evictions(keep_max_size_level0 ? ntotal : 0, 0);
+    std::queue<storage_idx_t> q;
+    size_t repaired_level0 = 0;
+
+    auto connect_node = [&](storage_idx_t cur_c,
+                            int level,
+                            int max_links,
+                            const std::vector<storage_idx_t>& candidates,
+                            DistanceComputer* dis) -> bool {
+        int add_count = 0;
+        // Pass 1: prefer free slots in nearest reachable candidates.
+        for (storage_idx_t cand_id : candidates) {
+            if (cand_id == cur_c || cand_id < 0 || cand_id >= ntotal || !visited[cand_id]) {
+                continue;
+            }
+            size_t begin = 0, end = 0;
+            hnsw.neighbor_range(cand_id, level, &begin, &end);
+            for (size_t j = begin; j < end; ++j) {
+                storage_idx_t nb = hnsw.neighbors[j];
+                if (nb == cur_c || nb < 0) {
+                    if (nb < 0) {
+                        hnsw.neighbors[j] = cur_c;
+                    }
+                    ++add_count;
+                    break;
+                }
+            }
+            if (add_count >= max_links) {
+                return true;
+            }
+        }
+        if (add_count > 0 || dis == nullptr) {
+            return add_count > 0;
+        }
+
+        // Pass 2: only for keep_max_size_level0 at level 0, where lists stay full.
+        // Replace the farthest non-tree edge with a per-hub eviction cap so the
+        // initial BFS spanning tree and hub navigation edges stay intact.
+        const int max_evictions = std::max(1, hnsw.nb_neighbors(level) / 4);
+        for (storage_idx_t cand_id : candidates) {
+            if (cand_id == cur_c || cand_id < 0 || cand_id >= ntotal ||
+                !visited[cand_id] || pass2_evictions[cand_id] >= max_evictions) {
+                continue;
+            }
+            size_t begin = 0, end = 0;
+            hnsw.neighbor_range(cand_id, level, &begin, &end);
+            size_t best_slot = end;
+            float farthest_d = -std::numeric_limits<float>::infinity();
+            for (size_t j = begin; j < end; ++j) {
+                storage_idx_t nb = hnsw.neighbors[j];
+                if (nb == cur_c) {
+                    return true;
+                }
+                if (nb < 0 || nb >= ntotal || !visited[nb] || bfs_parent[nb] == cand_id) {
+                    continue;
+                }
+                float d_nb = dis->symmetric_dis(cand_id, nb);
+                if (best_slot == end || d_nb > farthest_d) {
+                    farthest_d = d_nb;
+                    best_slot = j;
+                }
+            }
+            if (best_slot != end) {
+                hnsw.neighbors[best_slot] = cur_c;
+                ++pass2_evictions[cand_id];
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (int level = hnsw.max_level; level >= 0; --level) {
+        const bool use_eviction = keep_max_size_level0 && level == 0;
+        std::fill(visited.begin(), visited.end(), uint8_t{0});
+        if (!bfs_parent.empty()) {
+            std::fill(bfs_parent.begin(), bfs_parent.end(), storage_idx_t{-1});
+        }
+
+        std::vector<storage_idx_t> active_starts = start_points;
+        if (level == 0) {
+            size_t ep_begin = 0, ep_end = 0;
+            hnsw.neighbor_range(hnsw.entry_point, 0, &ep_begin, &ep_end);
+            for (size_t j = ep_begin; j < ep_end; ++j) {
+                if (hnsw.neighbors[j] >= 0) {
+                    active_starts = {hnsw.entry_point};
+                    break;
+                }
+            }
+        }
+
+        std::vector<storage_idx_t> next_start_points;
+        for (storage_idx_t sp : active_starts) {
+            if (sp < 0 || sp >= ntotal || visited[sp]) {
+                continue;
+            }
+            visited[sp] = 1;
+            if (!bfs_parent.empty()) {
+                bfs_parent[sp] = sp;
+            }
+            q.push(sp);
+            if (level > 0) {
+                next_start_points.push_back(sp);
+            }
+            while (!q.empty()) {
+                storage_idx_t curr = q.front();
+                q.pop();
+                size_t begin = 0, end = 0;
+                hnsw.neighbor_range(curr, level, &begin, &end);
+                for (size_t j = begin; j < end; ++j) {
+                    storage_idx_t nb = hnsw.neighbors[j];
+                    if (nb < 0) {
+                        break;
+                    }
+                    if (nb < ntotal && !visited[nb]) {
+                        visited[nb] = 1;
+                        if (!bfs_parent.empty()) {
+                            bfs_parent[nb] = curr;
+                        }
+                        q.push(nb);
+                        if (level > 0) {
+                            next_start_points.push_back(nb);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<storage_idx_t> unreached;
+        for (storage_idx_t i = 0; i < ntotal; ++i) {
+            // hnsw.levels is 1-based: node i exists on `level` iff levels[i] > level.
+            if (hnsw.levels[i] > level && !visited[i]) {
+                unreached.push_back(i);
+            }
+        }
+
+        if (!unreached.empty() && hnsw.nb_neighbors(level) > 0) {
+            const int m_max = hnsw.nb_neighbors(level);
+            const int max_links = max_links_per_node > 0
+                    ? std::min(m_max, max_links_per_node)
+                    : std::min(m_max, std::max(1, std::min(m_max / 2, 4)));
+
+            constexpr size_t kBatchSize = 4096;
+            std::unique_ptr<DistanceComputer> evict_dis(
+                    use_eviction ? storage_distance_computer(storage) : nullptr);
+            for (size_t start = 0; start < unreached.size(); start += kBatchSize) {
+                const size_t len = std::min(kBatchSize, unreached.size() - start);
+                std::vector<std::vector<storage_idx_t>> batch_candidates(len);
+
+                // Phase A: read-only candidate search in parallel.
+#pragma omp parallel if (len > 1)
+                {
+                    std::unique_ptr<VisitedTable> vt = VisitedTable::create(ntotal);
+                    std::unique_ptr<DistanceComputer> dis(storage_distance_computer(storage));
+                    std::vector<float> vec(d, 0.0f);
+#pragma omp for schedule(dynamic, 16)
+                    for (size_t bi = 0; bi < len; ++bi) {
+                        storage->reconstruct(unreached[start + bi], vec.data());
+                        dis->set_query(vec.data());
+                        hnsw.search_repair_candidates(*dis, level, *vt, batch_candidates[bi]);
+                    }
+                }
+
+                // Phase B: sequential edge insertion (no races, deterministic).
+                for (size_t bi = 0; bi < len; ++bi) {
+                    storage_idx_t u = unreached[start + bi];
+                    if (connect_node(u, level, max_links, batch_candidates[bi], evict_dis.get())) {
+                        if (level == 0) {
+                            ++repaired_level0;
+                        } else {
+                            next_start_points.push_back(u);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (level > 0) {
+            start_points = std::move(next_start_points);
+        }
+    }
+
+    return repaired_level0;
+}
+
 void IndexHNSW::permute_entries(const idx_t* perm) {
     auto flat_storage = dynamic_cast<IndexFlatCodes*>(storage);
     FAISS_THROW_IF_NOT_MSG(

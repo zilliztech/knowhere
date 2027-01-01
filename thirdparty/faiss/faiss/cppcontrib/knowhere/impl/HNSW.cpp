@@ -355,7 +355,7 @@ void add_link(
 
 /// search neighbors on a single level, starting from an entry point
 void search_neighbors_to_add(
-        HNSW& hnsw,
+        const HNSW& hnsw,
         DistanceComputer& qdis,
         std::priority_queue<NodeDistCloser>& results,
         int entry_point,
@@ -647,6 +647,32 @@ void HNSW::add_with_locks(
     if (pt_level > max_level) {
         max_level = pt_level;
         entry_point = pt_id;
+    }
+}
+
+void HNSW::search_repair_candidates(
+        DistanceComputer& qdis,
+        int level,
+        VisitedTable& vt,
+        std::vector<storage_idx_t>& out_candidates) const {
+    out_candidates.clear();
+    if (entry_point < 0 || max_level < 0 || level < 0 || level > max_level) {
+        return;
+    }
+
+    storage_idx_t nearest = entry_point;
+    float d_nearest = qdis(nearest);
+    for (int l = max_level; l > level; l--) {
+        greedy_update_nearest(*this, qdis, l, nearest, d_nearest);
+    }
+
+    std::priority_queue<NodeDistCloser> link_targets;
+    search_neighbors_to_add(*this, qdis, link_targets, nearest, d_nearest, level, vt);
+
+    out_candidates.resize(link_targets.size());
+    for (size_t i = link_targets.size(); i > 0; --i) {
+        out_candidates[i - 1] = link_targets.top().id;
+        link_targets.pop();
     }
 }
 
