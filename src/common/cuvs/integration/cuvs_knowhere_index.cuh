@@ -93,14 +93,14 @@ struct cuvs_index_type_mapper<true, cuvs_proto::cuvs_index_kind::cagra, DataType
 template <typename U, typename V>
 struct check_valid_entry {
     __device__ __host__
-    check_valid_entry(U max_distance, V max_id)
-        : max_distance_(max_distance), max_id_(max_id) {
+    check_valid_entry(U max_distance, V max_id, bool similarity)
+        : max_distance_(max_distance), max_id_(max_id), similarity_(similarity) {
     }
     __device__ thrust::tuple<V, U>
     operator()(V id, U distance) {
         if (distance >= max_distance_ || id < V{0} || id >= max_id_)
             return thrust::tuple<V, U>(V{-1}, max_distance_);
-        if (distance < 0)
+        if (!similarity_ && distance < 0)
             return thrust::tuple<V, U>(id, U{0});
         return thrust::tuple<V, U>(id, distance);
     }
@@ -108,6 +108,7 @@ struct check_valid_entry {
  private:
     U max_distance_;
     V max_id_;
+    bool similarity_;
 };
 
 struct normalize_int8_cosine_op {
@@ -598,7 +599,7 @@ struct cuvs_knowhere_index<IndexKind, DataType>::impl {
         }();
 
         auto device_post_process = detail::check_valid_entry<knowhere_distance_type, knowhere_indexing_type>{
-            max_distance, knowhere_indexing_type(size())};
+            max_distance, knowhere_indexing_type(size()), config.is_similarity()};
         thrust::transform(
             raft::resource::get_thrust_policy(res),
             thrust::device_ptr<knowhere_indexing_type>(device_knowhere_ids.data_handle()),

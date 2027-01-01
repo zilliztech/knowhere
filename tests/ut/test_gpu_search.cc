@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
@@ -796,6 +797,76 @@ TEST_CASE("Test GPU cuVS indexes pad filtered results", "[search][gpu][cuvs]") {
                         REQUIRE(returned_count == live_count);
                     }
                 }
+            }
+        }
+    }
+}
+
+TEST_CASE("cuVS preserves negative similarities", "[search][gpu][cuvs]") {
+    for (const std::string metric : {knowhere::metric::IP, knowhere::metric::COSINE}) {
+        CAPTURE(metric);
+        float data[] = {-1, 0, -0.5f, 0.5f};
+        float query[] = {1, 0};
+        knowhere::Json config{
+            {knowhere::meta::DIM, 2}, {knowhere::meta::METRIC_TYPE, metric}, {knowhere::meta::TOPK, 2}};
+        auto index = knowhere::IndexFactory::Instance()
+                         .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_CUVS_BRUTEFORCE, GenTestVersionList())
+                         .value();
+        REQUIRE(index.Build(knowhere::GenDataSet(2, 2, data), config) == knowhere::Status::success);
+        auto result = index.Search(knowhere::GenDataSet(1, 2, query), config, nullptr);
+        REQUIRE(result.has_value());
+        const auto* ids = result.value()->GetIds();
+        const auto* scores = result.value()->GetDistance();
+        REQUIRE(ids[0] == 1);
+        REQUIRE(ids[1] == 0);
+        CHECK(scores[0] == Catch::Approx(metric == knowhere::metric::IP ? -0.5f : -0.70710678f));
+        CHECK(scores[1] == Catch::Approx(-1.0f));
+    }
+}
+
+TEST_CASE("cuVS IVF orders each query with its IDs", "[search][gpu][cuvs]") {
+    constexpr int64_t rows = 1024;
+    constexpr int64_t dim = 16;
+    constexpr int64_t k = 257;
+    const auto name = GENERATE(knowhere::IndexEnum::INDEX_CUVS_IVFFLAT, knowhere::IndexEnum::INDEX_CUVS_IVFPQ);
+    const std::string metric = GENERATE(knowhere::metric::IP, knowhere::metric::COSINE, knowhere::metric::L2);
+    CAPTURE(name, metric);
+    knowhere::Json config{{knowhere::meta::DIM, dim},
+                          {knowhere::meta::METRIC_TYPE, metric},
+                          {knowhere::meta::TOPK, k},
+                          {knowhere::indexparam::NLIST, 8},
+                          {knowhere::indexparam::NPROBE, 8}};
+    if (name == knowhere::IndexEnum::INDEX_CUVS_IVFPQ) {
+        config[knowhere::indexparam::M] = 4;
+        config[knowhere::indexparam::NBITS] = 8;
+    }
+    // Small integer coordinates keep the exact IP reference independent of rounding.
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> values(-10, 10);
+    std::vector<float> data((rows + 2) * dim);
+    std::generate(data.begin(), data.end(), [&] { return static_cast<float>(values(rng)); });
+    auto train = knowhere::GenDataSet(rows, dim, data.data());
+    auto queries = knowhere::GenDataSet(2, dim, data.data() + rows * dim);
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, GenTestVersionList()).value();
+    REQUIRE(index.Build(train, config) == knowhere::Status::success);
+    auto result = index.Search(queries, config, nullptr);
+    REQUIRE(result.has_value());
+    for (int64_t row = 0; row < 2; ++row) {
+        const auto* ids = result.value()->GetIds() + row * k;
+        const auto* scores = result.value()->GetDistance() + row * k;
+        std::vector<bool> seen(rows, false);
+        for (int i = 0; i < k; ++i) {
+            REQUIRE(ids[i] >= 0);
+            REQUIRE(ids[i] < rows);
+            REQUIRE_FALSE(seen[ids[i]]);
+            seen[ids[i]] = true;
+            if (i > 0) {
+                CHECK((metric == knowhere::metric::L2 ? scores[i - 1] <= scores[i] : scores[i - 1] >= scores[i]));
+            }
+            if (name == knowhere::IndexEnum::INDEX_CUVS_IVFFLAT && metric == knowhere::metric::IP) {
+                const auto* x = static_cast<const float*>(train->GetTensor()) + ids[i] * dim;
+                const auto* q = static_cast<const float*>(queries->GetTensor()) + row * dim;
+                CHECK(scores[i] == Catch::Approx(std::inner_product(x, x + dim, q, 0.f)).margin(1e-4));
             }
         }
     }
