@@ -22,6 +22,7 @@
 #include "knowhere/version.h"
 #include "simd/hook.h"
 #ifdef KNOWHERE_WITH_DISKANN
+#include "index/diskann/aisaq_config.h"
 #include "index/diskann/diskann_config.h"
 #endif
 #ifdef KNOWHERE_WITH_CUVS
@@ -679,6 +680,129 @@ TEST_CASE("Test config json parse", "[config]") {
         s = knowhere::Config::Load(feder_cfg, json, knowhere::FEDER);
         CHECK(s == knowhere::Status::success);
         CHECK(range_cfg.trace_visit.value() == true);
+
+        // search_list alias for SEARCH, RANGE_SEARCH, and ITERATOR
+        {
+            knowhere::DiskANNConfig search_cfg;
+            auto search_json = json;
+            search_json["search_list"] = 120;
+            s = knowhere::Config::Load(search_cfg, search_json, knowhere::SEARCH);
+            CHECK(s == knowhere::Status::success);
+            CHECK(search_cfg.search_list_size.value() == 120);
+        }
+
+        {
+            // search_list overrides search_list_size when both are supplied
+            knowhere::DiskANNConfig search_cfg;
+            auto search_json = json;
+            search_json["search_list_size"] = 120;
+            search_json["search_list"] = 150;
+            s = knowhere::Config::Load(search_cfg, search_json, knowhere::SEARCH);
+            CHECK(s == knowhere::Status::success);
+            CHECK(search_cfg.search_list_size.value() == 150);
+        }
+
+        {
+            // string-encoded search_list is formatted and aliased
+            knowhere::DiskANNConfig search_cfg;
+            auto search_json = json;
+            search_json["search_list"] = "128";
+            s = knowhere::Config::FormatAndCheck(search_cfg, search_json);
+            CHECK(s == knowhere::Status::success);
+            s = knowhere::Config::Load(search_cfg, search_json, knowhere::SEARCH);
+            CHECK(s == knowhere::Status::success);
+            CHECK(search_cfg.search_list_size.value() == 128);
+        }
+
+        {
+            // search_list < k in SEARCH is rejected
+            knowhere::DiskANNConfig search_cfg;
+            auto search_json = json;
+            search_json["search_list"] = 99;
+            s = knowhere::Config::Load(search_cfg, search_json, knowhere::SEARCH);
+            CHECK(s == knowhere::Status::out_of_range_in_json);
+        }
+
+        {
+            // search_list is ignored during TRAIN
+            knowhere::DiskANNConfig train_cfg;
+            auto train_json = json;
+            train_json["search_list"] = 64;
+            s = knowhere::Config::Load(train_cfg, train_json, knowhere::TRAIN);
+            CHECK(s == knowhere::Status::success);
+            CHECK(train_cfg.search_list_size.value() == 128);
+        }
+
+        for (const auto phase : {knowhere::SEARCH, knowhere::RANGE_SEARCH, knowhere::ITERATOR}) {
+            knowhere::DiskANNConfig cfg;
+            auto req = json;
+            req["search_list"] = 120;
+            s = knowhere::Config::Load(cfg, req, phase);
+            CHECK(s == knowhere::Status::success);
+            CHECK(cfg.search_list_size.value() == 120);
+            CHECK_FALSE(cfg.beamwidth.has_value());
+
+            knowhere::DiskANNConfig bad_cfg;
+            auto bad_req = json;
+            bad_req["search_list"] = 0;
+            s = knowhere::Config::Load(bad_cfg, bad_req, phase);
+            CHECK(s == knowhere::Status::out_of_range_in_json);
+        }
+
+        // beamwidth is optional in DESERIALIZE/SEARCH/RANGE_SEARCH/ITERATOR on DiskANNConfig
+        {
+            knowhere::DiskANNConfig deser_cfg;
+            s = knowhere::Config::Load(deser_cfg, json, knowhere::DESERIALIZE);
+            CHECK(s == knowhere::Status::success);
+            CHECK_FALSE(deser_cfg.beamwidth.has_value());
+        }
+
+        {
+            knowhere::DiskANNConfig deser_cfg;
+            auto deser_json = json;
+            deser_json["beamwidth"] = "16";
+            s = knowhere::Config::FormatAndCheck(deser_cfg, deser_json);
+            CHECK(s == knowhere::Status::success);
+            s = knowhere::Config::Load(deser_cfg, deser_json, knowhere::DESERIALIZE);
+            CHECK(s == knowhere::Status::success);
+            CHECK(deser_cfg.beamwidth.value() == 16);
+        }
+
+        for (const auto phase : {knowhere::DESERIALIZE, knowhere::SEARCH, knowhere::RANGE_SEARCH, knowhere::ITERATOR}) {
+            for (const int invalid_bw : {0, 129}) {
+                knowhere::DiskANNConfig cfg;
+                auto req = json;
+                req["beamwidth"] = invalid_bw;
+                s = knowhere::Config::Load(cfg, req, phase);
+                CHECK(s == knowhere::Status::out_of_range_in_json);
+            }
+        }
+
+        // DiskANNSSDConfig retains its default beamwidth and does not declare search_list
+        {
+            knowhere::DiskANNSSDConfig ssd_cfg;
+            CHECK(ssd_cfg.__DICT__.count("search_list") == 0);
+            s = knowhere::Config::Load(ssd_cfg, json, knowhere::SEARCH);
+            CHECK(s == knowhere::Status::success);
+            CHECK(ssd_cfg.beamwidth.value() == static_cast<int32_t>(diskann::defaults::DEFAULT_DISKANN_BEAMWIDTH));
+        }
+
+        // AisaqConfig retains its own default beamwidth and inherits search_list
+        {
+            knowhere::AisaqConfig aisaq_cfg;
+            auto req = json;
+            req["search_list"] = 120;
+            s = knowhere::Config::Load(aisaq_cfg, req, knowhere::SEARCH);
+            CHECK(s == knowhere::Status::success);
+            CHECK(aisaq_cfg.search_list_size.value() == 120);
+            CHECK(aisaq_cfg.beamwidth.value() == static_cast<int32_t>(diskann::defaults::DEFAULT_AISAQ_BEAMWIDTH));
+
+            knowhere::AisaqConfig aisaq_deser_cfg;
+            auto deser_req = json;
+            deser_req["beamwidth"] = 0;
+            s = knowhere::Config::Load(aisaq_deser_cfg, deser_req, knowhere::DESERIALIZE);
+            CHECK(s == knowhere::Status::success);
+        }
     }
 #endif
 #ifdef KNOWHERE_WITH_CUVS
