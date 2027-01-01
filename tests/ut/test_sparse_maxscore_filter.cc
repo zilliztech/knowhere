@@ -73,6 +73,19 @@ TEST_CASE("Unfiltered posting seeks match lower_bound across probe and tail boun
     }
 }
 
+TEST_CASE("Sparse bulk scoring distinguishes an omitted threshold from an explicit default", "[sparse][bulk]") {
+    SparseInvertedIndexConfig defaults;
+    REQUIRE(Config::Load(defaults, Json::object(), PARAM_TYPE::SEARCH) == Status::success);
+    REQUIRE_FALSE(defaults.bulk_query_nnz_threshold.has_value());
+
+    for (int threshold : {0, 20, 1000}) {
+        SparseInvertedIndexConfig config;
+        Json params{{"bulk_query_nnz_threshold", threshold}};
+        REQUIRE(Config::Load(config, params, PARAM_TYPE::SEARCH) == Status::success);
+        REQUIRE(config.bulk_query_nnz_threshold == threshold);
+    }
+}
+
 TEST_CASE("Sparse shared filter threshold is configurable per search", "[sparse][maxscore-filter]") {
     SparseInvertedIndexConfig defaults;
     REQUIRE(Config::Load(defaults, Json::object(), PARAM_TYPE::SEARCH) == Status::success);
@@ -453,6 +466,49 @@ TEST_CASE("BM25 corrects bounds for avgdl before applying dim_max_score_ratio", 
                 REQUIRE(result.value()->GetDistance()[i] ==
                         Catch::Approx(exact.value()->GetDistance()[i]).epsilon(1e-5));
             }
+        }
+    }
+}
+
+TEST_CASE("Adaptive BM25 bulk scoring keeps later hits when the query avgdl increases",
+          "[sparse][maxscore-filter][avgdl][bulk]") {
+    using Row = sparse::SparseRow<float>;
+    // The stored maxima use the measured average, about 24. At 100 the first window already
+    // scores above their sum, so uncorrected bounds would stop before the last ten rows.
+    constexpr uint32_t n = 10000, terms = 4, k = 10;
+    std::vector<Row> rows(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const float filler = i < n - k ? 10 + i % 21 : 8;
+        rows[i] = Row({{0, 1}, {1, 1}, {2, 1}, {3, 1}, {terms, filler}});
+    }
+    Row query({{0, 1}, {1, 1}, {2, 1}, {3, 1}});
+    auto data = GenDataSet(n, terms + 1, rows.data());
+    auto q = GenDataSet(1, terms + 1, &query);
+    data->SetIsSparse(true);
+    q->SetIsSparse(true);
+    q->SetIsOwner(false);
+    const auto codec = GENERATE("block_streamvbyte", "block_adaptive");
+    auto index = IndexFactory::Instance().Create<sparse_u32_f32>(IndexEnum::INDEX_SPARSE_INVERTED_INDEX, 11).value();
+    const Json build{{"metric_type", "BM25"},
+                     {"dim", terms + 1},
+                     {"bm25_k1", 1.2},
+                     {"bm25_b", 0.75},
+                     {"bm25_avgdl", 24.0},
+                     {"inverted_index_algo", "DAAT_MAXSCORE"},
+                     {"inverted_index_codec", codec}};
+    REQUIRE(index.Build(data, build) == Status::success);
+    for (int threshold : {-1, 0, 20}) {
+        CAPTURE(codec, threshold);
+        Json search{{"metric_type", "BM25"}, {"k", k}, {"bm25_avgdl", 100.0}, {"search_algo", "DAAT_MAXSCORE"}};
+        if (threshold >= 0) {
+            search["bulk_query_nnz_threshold"] = threshold;
+        }
+        const auto hits = index.Search(q, search, nullptr);
+        REQUIRE(hits.has_value());
+        std::vector<int64_t> ids(hits.value()->GetIds(), hits.value()->GetIds() + k);
+        std::sort(ids.begin(), ids.end());
+        for (uint32_t i = 0; i < k; ++i) {
+            REQUIRE(ids[i] == n - k + i);
         }
     }
 }

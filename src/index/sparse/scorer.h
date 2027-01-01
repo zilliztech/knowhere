@@ -59,6 +59,11 @@ class ScoreUpperBound {
     }
 
     [[nodiscard]] float
+    ratio() const noexcept {
+        return ratio_;
+    }
+
+    [[nodiscard]] float
     operator()(float maximum, float weight) const noexcept {
         if (weight == 0) {
             return 0;

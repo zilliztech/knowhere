@@ -13,6 +13,7 @@
 #include <cassert>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -24,6 +25,52 @@
 #include "knowhere/bitsetview.h"
 
 namespace knowhere::sparse::inverted {
+
+inline constexpr size_t kDefaultBulkQueryNnzThreshold = 20;
+
+// Explicit thresholds always win, including zero (force bulk). For shorter BM25
+// queries estimate the work in a score window without walking the filter or
+// decoding any more postings. A single long, low-impact list is often pruned by
+// MaxScore, so limit how much each list can contribute to the estimate.
+template <typename Cursor>
+bool
+UseBulkMaxScore(const std::vector<Cursor>& cursors, std::optional<size_t> threshold, IndexScorerType scorer,
+                uint32_t rows, const BitsetView& bitset, bool shared, float dim_max_score_ratio) {
+    if (threshold) {
+        return cursors.size() >= *threshold;
+    }
+    if (cursors.size() >= kDefaultBulkQueryNnzThreshold) {
+        return true;
+    }
+    if constexpr (requires(const Cursor& c) { c.index_cursor.block_maxid(0); }) {
+        constexpr size_t kMinLists = 4;
+        // Bulk freezes the essential partition for a window. Preserve the
+        // previous pruning cadence when the caller discounts score bounds.
+        if (scorer != IndexScorerType::BM25 || shared || dim_max_score_ratio < 1.0f || rows == 0 ||
+            cursors.size() < kMinLists) {
+            return false;
+        }
+        uint64_t window_rows = std::min(rows, kBulkWindowSize);
+        if (!bitset.empty()) {
+            // A node can narrow the vector domain without recounting a longer mask.
+            if (!bitset.supports_direct_test(rows) || bitset.num_bits() != rows || bitset.size() != rows ||
+                !bitset.has_known_count() || bitset.count() >= rows) {
+                return false;
+            }
+            window_rows = window_rows * (rows - bitset.count()) / rows;
+        }
+        // Amortize scanning the match bitmap with at least two postings per
+        // 64-row word across four or more lists. Keep the estimate scaled by
+        // the universe size to avoid rounding short lists down to zero.
+        const uint64_t budget = 2 * (kBulkWindowSize / 64) * uint64_t{rows};
+        uint64_t work = 0;
+        for (const auto& cursor : cursors) {
+            work += std::min(window_rows * cursor.index_cursor.posting_count(), budget / kMinLists);
+        }
+        return work >= budget;
+    }
+    return false;
+}
 
 template <typename IndexType>
 class DaatMaxScoreSearcher : public RankedSearcher {
@@ -64,7 +111,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     explicit DaatMaxScoreSearcher(const IndexType& index, const std::vector<std::pair<uint32_t, float>>& query,
                                   const std::shared_ptr<IndexScorer>& search_scorer, const uint32_t k,
                                   const uint32_t max_vec_id, const BitsetView& bitset, const ScoreUpperBound& bounds,
-                                  size_t bulk_query_nnz_threshold,
+                                  std::optional<size_t> bulk_query_nnz_threshold,
                                   float shared_filter_threshold = kDefaultSharedFilterThreshold)
         : RankedSearcher(k),
           filter_(bitset, max_vec_id, shared_filter_threshold),
@@ -73,7 +120,8 @@ class DaatMaxScoreSearcher : public RankedSearcher {
           sum_margin_(bounds.sum_rounding_margin(cursors_)),
           max_vec_id_(filter_.bounds.upper_bound),
           scorer_type_(search_scorer->config().scorer_type),
-          bulk_query_nnz_threshold_(bulk_query_nnz_threshold),
+          use_bulk_(UseBulkMaxScore(cursors_, bulk_query_nnz_threshold, scorer_type_, max_vec_id, bitset,
+                                    filter_.shared, bounds.ratio())),
           filter_mode_(GetPostingFilterMode(bitset, max_vec_id)) {
     }
 
@@ -402,7 +450,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     template <IndexScorerType ScorerType, PostingFilterMode FilterMode, bool SharedFilter = false>
     void
     run_sorted(std::vector<Cursor>& cursors, uint32_t max_vec_id) {
-        if (cursors.size() >= bulk_query_nnz_threshold_) {
+        if (use_bulk_) {
             run_sorted_bulk<ScorerType, FilterMode, SharedFilter>(cursors, max_vec_id);
         } else {
             run_sorted_linear<ScorerType, FilterMode, SharedFilter>(cursors, max_vec_id);
@@ -468,7 +516,7 @@ class DaatMaxScoreSearcher : public RankedSearcher {
     const float sum_margin_;
     uint32_t max_vec_id_;
     IndexScorerType scorer_type_;
-    const size_t bulk_query_nnz_threshold_;
+    const bool use_bulk_;
     const PostingFilterMode filter_mode_;
 };
 
