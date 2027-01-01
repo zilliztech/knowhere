@@ -61,6 +61,7 @@ class ThreadPool;
 
 namespace knowhere {
 
+class FairRWLock;
 class Interrupt;
 
 struct BuildInputOptions {
@@ -540,64 +541,14 @@ class IndexNode : public Object {
     GetEmbListByStorageIds(const DataSetPtr dataset, const std::string& metric_type,
                            milvus::OpContext* op_context = nullptr) const;
 
-    Status
-    AppendEmbListOffsetAndIdMap(const size_t* lims, size_t append_row_count, size_t append_el_count) {
-        // lims is absolute in the whole index; AppendEmbListIds consumes the
-        // appended local offset window.
-        if (lims == nullptr || append_el_count == 0) {
-            LOG_KNOWHERE_WARNING_ << "emb list offsets and a positive list count are required";
-            return Status::invalid_args;
-        }
-        const auto old_el_count = emb_list_offset_->num_el();
-        const auto old_vector_count = emb_list_offset_->offset.back();
-        const auto new_vector_count = old_vector_count + append_row_count;
-        if (lims[0] != old_vector_count) {
-            LOG_KNOWHERE_WARNING_ << "emb list offset is not continuous";
-            return Status::emb_list_inner_error;
-        }
-
-        for (size_t i = 1; i <= append_el_count; ++i) {
-            if (lims[i] < lims[i - 1]) {
-                LOG_KNOWHERE_WARNING_ << "emb list offset is not increasing";
-                return Status::emb_list_inner_error;
-            }
-        }
-        if (lims[append_el_count] != new_vector_count) {
-            LOG_KNOWHERE_WARNING_ << "emb list offset should end with the total_cnt of the whole index";
-            return Status::emb_list_inner_error;
-        }
-
-        std::vector<size_t> append_lims;
-        append_lims.reserve(append_el_count + 1);
-        append_lims.push_back(0);
-        for (size_t i = 1; i <= append_el_count; ++i) {
-            append_lims.push_back(lims[i] - old_vector_count);
-        }
-        emb_list_offset_->offset.reserve(emb_list_offset_->offset.size() + append_el_count);
-
-        if (emb_list_strategy_ != nullptr && emb_list_strategy_->NeedsBaseIndexIDMap()) {
-            const auto& ebl_ids = id_map_.InToOutIds(IdMap::Domain::EMB_LIST);
-            if (ebl_ids.size() != old_vector_count && ebl_ids.size() != new_vector_count) {
-                LOG_KNOWHERE_WARNING_ << "invalid emb_list external id map size: " << ebl_ids.size()
-                                      << ", expected: " << old_vector_count << " or " << new_vector_count;
-                return Status::invalid_args;
-            }
-            try {
-                if (ebl_ids.size() == old_vector_count) {
-                    // Extend the vector -> public-list map for this append batch.
-                    id_map_.AppendEmbListIds(static_cast<int64_t>(old_el_count), append_lims.data(),
-                                             static_cast<int64_t>(append_el_count));
-                }
-            } catch (const std::exception& e) {
-                LOG_KNOWHERE_WARNING_ << "invalid emb_list external id map: " << e.what();
-                return Status::invalid_args;
-            }
-        }
-        for (size_t i = 1; i <= append_el_count; ++i) {
-            emb_list_offset_->offset.push_back(lims[i]);
-        }
-        return Status::success;
+    bool
+    IsGrowingEmbList() const {
+        return emb_list_offset_ != nullptr && GetIdMap().type() != IdMap::Type::SEALED;
     }
+
+    Status
+    AddEmbListWithLock(FairRWLock& lock, const DataSetPtr& dataset, std::shared_ptr<Config> cfg, const size_t* lims,
+                       size_t num_rows, bool use_knowhere_build_pool);
 
     void
     PrepareBitsetMap(PreparedBitset& prepared, const IdMap& id_map) const {
@@ -1181,6 +1132,10 @@ class IndexNode : public Object {
 #endif
 
  private:
+    // Called only with validated offsets under the EmbList write lock.
+    Status
+    AppendEmbListOffsetAndIdMap(const size_t* lims, size_t append_row_count, size_t append_el_count);
+
     std::optional<BuildScheduler::Reservation> build_reservation_;
 };
 
