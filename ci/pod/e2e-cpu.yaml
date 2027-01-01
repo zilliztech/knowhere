@@ -2,9 +2,14 @@ apiVersion: v1
 kind: Pod
 metadata:
   labels:
+    knowhere.io/workload: ci-test
     app: knowhere-e2e
   namespace: knowhere-ci
 spec:
+  automountServiceAccountToken: false
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
   enableServiceLinks: false
   nodeSelector:
     app: knowhere
@@ -24,6 +29,11 @@ spec:
   #         topologyKey: "kubernetes.io/hostname"
   containers:
   - name: main
+    securityContext:
+      privileged: false
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["NET_RAW", "AUDIT_WRITE"]
     image: milvusdb/knowhere-cpu-build:amd64-ubuntu22.04-latest
     tty: true
     args: ["cat"]
@@ -36,6 +46,7 @@ spec:
         cpu: "4"
     volumeMounts:
       - mountPath: /home/data
+        readOnly: true
         name: db-data
   volumes:
     - name: db-data

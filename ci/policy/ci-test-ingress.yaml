@@ -1,0 +1,13 @@
+# Install separately from Jenkins. Test agents initiate their own connections.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-test-deny-ingress
+  namespace: knowhere-ci
+spec:
+  podSelector:
+    matchLabels:
+      knowhere.io/workload: ci-test
+  policyTypes:
+    - Ingress
+  ingress: []
