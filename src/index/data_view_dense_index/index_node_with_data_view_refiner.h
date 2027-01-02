@@ -123,6 +123,15 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         return base_index_ != nullptr && base_index_->NeedBitsetExactCount();
     }
 
+    bool
+    SupportsFilterStrategy(FilterStrategy strategy) const override {
+        if (strategy != FilterStrategy::Pre) {
+            return base_index_ != nullptr && base_index_->CanPrepareDeferredFilter() &&
+                   base_index_->SupportsFilterStrategy(strategy);
+        }
+        return true;
+    }
+
     void
     SetIdMapType(IdMap::Type type) override {
         // DataView and its nested base index share one compact id domain.

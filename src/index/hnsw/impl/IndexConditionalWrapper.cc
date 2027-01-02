@@ -39,6 +39,12 @@ WhetherPerformBruteForceSearch(const faiss::Index* index, const BaseConfig& cfg,
         return std::nullopt;
     }
 
+    // Fusing In-Filter evaluates candidates lazily along HNSW hops; never route
+    // it to a full-segment brute-force callback scan.
+    if (!bitset.is_bitmap()) {
+        return false;
+    }
+
     // decide
     const auto k = cfg.k.value();
 

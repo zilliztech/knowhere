@@ -74,6 +74,9 @@ class MRLIndexNode final : public IndexNode {
     NeedBitsetExactCount() const override;
 
     bool
+    SupportsFilterStrategy(FilterStrategy strategy) const override;
+
+    bool
     IsAdditionalScalarSupported(bool is_mv_only) const override;
 
     bool

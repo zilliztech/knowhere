@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -24,7 +25,10 @@
 #include "knowhere/config.h"
 #include "knowhere/dataset.h"
 #include "knowhere/index/index.h"
+#include "knowhere/index/index_factory.h"
 #include "knowhere/index/index_node.h"
+#include "knowhere/version.h"
+#include "utils.h"
 
 namespace {
 
@@ -378,4 +382,257 @@ TEST_CASE("BitsetView deferred filter carrier and Index::Search gating", "[candi
         REQUIRE_FALSE(mapped_res.has_value());
         REQUIRE(mapped_res.error() == Status::not_implemented);
     }
+}
+
+TEST_CASE("HNSW family Fusing In-Filter matches Pre-Filter with hop batching and mandatory MVCC bits", "[candidate]") {
+    using namespace knowhere;
+
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    constexpr int kRows = 512;
+    constexpr int kDim = 32;
+    constexpr int kNq = 12;
+    constexpr int kTopK = 10;
+
+    auto base_ds = ::GenDataSet(kRows, kDim, 101);
+    auto query_ds = ::GenDataSet(kNq, kDim, 202);
+
+    // Legacy hnswlib fallback (version 0 < 6) safely declines FilterStrategy::In
+    auto legacy_hnsw =
+        IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_HNSW, Version::GetMinimalVersion().VersionNumber());
+    REQUIRE(legacy_hnsw.has_value());
+    REQUIRE_FALSE(legacy_hnsw.value().SupportsFilterStrategy(FilterStrategy::In));
+
+    // 1. Verify strategy capability matrix across HNSW family, wrappers, and non-HNSW indexes
+    for (const auto& hnsw_type : {IndexEnum::INDEX_HNSW, IndexEnum::INDEX_HNSW_SQ, IndexEnum::INDEX_HNSW_PQ,
+                                  IndexEnum::INDEX_HNSW_PRQ, IndexEnum::INDEX_HNSW_RABITQ}) {
+        auto idx = IndexFactory::Instance().Create<fp32>(hnsw_type, version);
+        REQUIRE(idx.has_value());
+        REQUIRE(idx.value().SupportsFilterStrategy(FilterStrategy::Pre));
+        REQUIRE(idx.value().SupportsFilterStrategy(FilterStrategy::In));
+    }
+    auto fp16_hnsw = IndexFactory::Instance().Create<fp16>(IndexEnum::INDEX_HNSW, version);
+    REQUIRE(fp16_hnsw.has_value());
+    REQUIRE(fp16_hnsw.value().SupportsFilterStrategy(FilterStrategy::In));
+
+    for (const auto& pre_only_type : {IndexEnum::INDEX_FAISS_IDMAP, IndexEnum::INDEX_FAISS_IVFFLAT}) {
+        auto idx = IndexFactory::Instance().Create<fp32>(pre_only_type, version);
+        REQUIRE(idx.has_value());
+        REQUIRE_FALSE(idx.value().SupportsFilterStrategy(FilterStrategy::In));
+    }
+
+    // 2. Build substring corpus ("alpha_needle_omega" on rows % 3 == 0, plus mandatory MVCC deletes on rows % 9 == 0)
+    struct SubstringEvalCtx {
+        std::vector<std::string> docs;
+        std::string needle;
+        std::vector<uint8_t> mandatory_bits;
+        std::atomic<size_t> active_workers{0};
+        std::atomic<size_t> total_workers_created{0};
+        std::atomic<size_t> total_workers_destroyed{0};
+        std::atomic<size_t> batch_calls{0};
+        std::atomic<size_t> evaluated_rows{0};
+        std::atomic<bool> saw_mandatory_row{false};
+        bool fail_eval = false;
+    };
+
+    SubstringEvalCtx ctx;
+    ctx.needle = "needle_token";
+    ctx.docs.resize(kRows);
+    ctx.mandatory_bits.assign((kRows + 7) / 8, 0);
+    std::vector<uint8_t> full_pre_bits((kRows + 7) / 8, 0);
+    size_t pre_filtered_out = 0;
+
+    for (int i = 0; i < kRows; ++i) {
+        const bool matches_like = (i % 3 == 0);
+        const bool mvcc_deleted = (i % 9 == 0);
+        ctx.docs[i] = matches_like ? ("prefix_" + ctx.needle + "_suffix_" + std::to_string(i))
+                                   : ("prefix_other_payload_" + std::to_string(i));
+        if (mvcc_deleted) {
+            ctx.mandatory_bits[i >> 3] |= static_cast<uint8_t>(1U << (i & 7));
+        }
+        if (mvcc_deleted || !matches_like) {
+            full_pre_bits[i >> 3] |= static_cast<uint8_t>(1U << (i & 7));
+            ++pre_filtered_out;
+        }
+    }
+
+    auto make_view = [&](SubstringEvalCtx* c, float est_ratio) {
+        CandidateEvaluatorView v;
+        v.row_count = kRows;
+        v.estimated_filter_ratio = est_ratio;
+        v.context = c;
+        v.create_worker = [](const void* raw_ctx, void** out) noexcept {
+            auto* s = const_cast<SubstringEvalCtx*>(static_cast<const SubstringEvalCtx*>(raw_ctx));
+            s->active_workers.fetch_add(1, std::memory_order_relaxed);
+            s->total_workers_created.fetch_add(1, std::memory_order_relaxed);
+            *out = s;
+            return CandidateEvalStatus::Success;
+        };
+        v.destroy_worker = [](void* worker) noexcept {
+            auto* s = static_cast<SubstringEvalCtx*>(worker);
+            s->active_workers.fetch_sub(1, std::memory_order_relaxed);
+            s->total_workers_destroyed.fetch_add(1, std::memory_order_relaxed);
+        };
+        v.eval_batch = [](void* worker, const int32_t* ids, size_t n, const uint64_t* active,
+                          uint64_t* accepted) noexcept {
+            auto* s = static_cast<SubstringEvalCtx*>(worker);
+            if (s->fail_eval) {
+                return CandidateEvalStatus::Failed;
+            }
+            s->batch_calls.fetch_add(1, std::memory_order_relaxed);
+            const size_t words = (n + 63) / 64;
+            for (size_t w = 0; w < words; ++w) {
+                accepted[w] = 0;
+            }
+            size_t active_rows = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (active != nullptr && ((active[i >> 6] >> (i & 63)) & 1ULL) == 0) {
+                    continue;
+                }
+                const int32_t row = ids[i];
+                if (row < 0 || static_cast<size_t>(row) >= s->docs.size()) {
+                    return CandidateEvalStatus::InvalidArgument;
+                }
+                if ((s->mandatory_bits[row >> 3] & (uint8_t{1} << (row & 7))) != 0) {
+                    s->saw_mandatory_row.store(true, std::memory_order_relaxed);
+                }
+                ++active_rows;
+                if (s->docs[row].find(s->needle) != std::string::npos) {
+                    accepted[i >> 6] |= (uint64_t{1} << (i & 63));
+                }
+            }
+            s->evaluated_rows.fetch_add(active_rows, std::memory_order_relaxed);
+            return CandidateEvalStatus::Success;
+        };
+        return v;
+    };
+
+    // 3. Test all HNSW family variants (HNSW, HNSW_SQ+refine, HNSW_PQ, HNSW_PRQ, HNSW_RABITQ, and fp16 HNSW)
+    //    for exact Pre-Filter parity + hop batching + mandatory MVCC fast-reject
+    struct HnswVariantCase {
+        std::string index_type;
+        bool use_fp16 = false;
+        Json extra_build = Json::object();
+        Json extra_search = Json::object();
+    };
+    const std::vector<HnswVariantCase> variants = {
+        {IndexEnum::INDEX_HNSW, false, {}, {}},
+        {IndexEnum::INDEX_HNSW, true, {}, {}},
+        {IndexEnum::INDEX_HNSW_SQ,
+         false,
+         {{"sq_type", "SQ8"}, {"refine", true}, {"refine_type", "FP32"}},
+         {{"refine_k", 2.0f}}},
+        {IndexEnum::INDEX_HNSW_PQ, false, {{"m", 4}, {"nbits", 8}}, {}},
+        {IndexEnum::INDEX_HNSW_PRQ, false, {{"m", 2}, {"nrq", 2}, {"nbits", 8}}, {}},
+        {IndexEnum::INDEX_HNSW_RABITQ, false, {{"rbq_bits", 8}}, {{"rbq_bits_query", 4}}},
+    };
+
+    auto base_fp16_ds = ::ConvertToDataTypeIfNeeded<fp16>(base_ds);
+    auto query_fp16_ds = ::ConvertToDataTypeIfNeeded<fp16>(query_ds);
+
+    for (const auto& variant : variants) {
+        CAPTURE(variant.index_type, variant.use_fp16);
+        auto idx_or = variant.use_fp16 ? IndexFactory::Instance().Create<fp16>(variant.index_type, version)
+                                       : IndexFactory::Instance().Create<fp32>(variant.index_type, version);
+        REQUIRE(idx_or.has_value());
+        auto idx = std::move(idx_or.value());
+
+        Json build_cfg = {
+            {meta::METRIC_TYPE, metric::L2},
+            {meta::DIM, kDim},
+            {indexparam::M, 16},
+            {indexparam::EFCONSTRUCTION, 100},
+        };
+        for (auto it = variant.extra_build.begin(); it != variant.extra_build.end(); ++it) {
+            build_cfg[it.key()] = it.value();
+        }
+        const auto active_base = variant.use_fp16 ? base_fp16_ds : base_ds;
+        const auto active_query = variant.use_fp16 ? query_fp16_ds : query_ds;
+        REQUIRE(idx.Build(active_base, build_cfg) == Status::success);
+
+        Json search_cfg = {
+            {meta::METRIC_TYPE, metric::L2},
+            {meta::TOPK, kTopK},
+            {indexparam::EF, 64},
+        };
+        for (auto it = variant.extra_search.begin(); it != variant.extra_search.end(); ++it) {
+            search_cfg[it.key()] = it.value();
+        }
+
+        BitsetView pre_bv(full_pre_bits.data(), kRows);
+        auto pre_res = idx.Search(active_query, search_cfg, pre_bv);
+        REQUIRE(pre_res.has_value());
+
+        ctx.total_workers_created = 0;
+        ctx.total_workers_destroyed = 0;
+        ctx.batch_calls = 0;
+        ctx.evaluated_rows = 0;
+        ctx.saw_mandatory_row = false;
+
+        const float exact_ratio = static_cast<float>(pre_filtered_out) / static_cast<float>(kRows);
+        auto view = make_view(&ctx, exact_ratio);
+        BitsetView fusing_bv(ctx.mandatory_bits.data(), kRows);
+        fusing_bv.set_candidate_evaluator(&view, FilterStrategy::In);
+
+        auto fusing_res = idx.Search(active_query, search_cfg, fusing_bv);
+        REQUIRE(fusing_res.has_value());
+
+        REQUIRE(ctx.active_workers.load() == 0);
+        REQUIRE(ctx.total_workers_created.load() == static_cast<size_t>(kNq));
+        REQUIRE(ctx.total_workers_destroyed.load() == static_cast<size_t>(kNq));
+        REQUIRE_FALSE(ctx.saw_mandatory_row.load());
+        // Hop-level batching must amortize multiple candidates per eval_batch call
+        REQUIRE(ctx.evaluated_rows.load() > ctx.batch_calls.load() * 2);
+
+        const auto* pre_ids = pre_res.value()->GetIds();
+        const auto* fusing_ids = fusing_res.value()->GetIds();
+        const auto* pre_dists = pre_res.value()->GetDistance();
+        const auto* fusing_dists = fusing_res.value()->GetDistance();
+        for (int i = 0; i < kNq * kTopK; ++i) {
+            REQUIRE(fusing_ids[i] == pre_ids[i]);
+            REQUIRE(fusing_dists[i] == pre_dists[i]);
+            if (fusing_ids[i] >= 0) {
+                REQUIRE(fusing_ids[i] % 3 == 0);
+                REQUIRE(fusing_ids[i] % 9 != 0);
+            }
+        }
+    }
+
+    // 4. Rare predicate (< topK matches across entire index) must NOT trigger full-segment brute-force scan,
+    //    and evaluator failure surfaces cleanly as Status::faiss_inner_error.
+    auto hnsw = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_HNSW, version).value();
+    REQUIRE(hnsw.Build(base_ds, {{meta::METRIC_TYPE, metric::L2},
+                                 {meta::DIM, kDim},
+                                 {indexparam::M, 16},
+                                 {indexparam::EFCONSTRUCTION, 100}}) == Status::success);
+
+    SubstringEvalCtx rare_ctx;
+    rare_ctx.needle = "ultra_rare_needle";
+    rare_ctx.docs.assign(kRows, "miss");
+    rare_ctx.docs[7] = "hit_ultra_rare_needle";
+    rare_ctx.docs[19] = "hit_ultra_rare_needle";
+    rare_ctx.mandatory_bits.assign((kRows + 7) / 8, 0);
+
+    auto rare_view = make_view(&rare_ctx, 0.99f);
+    BitsetView rare_bv(nullptr);
+    rare_bv.set_candidate_evaluator(&rare_view, FilterStrategy::In);
+
+    auto single_q = ::GenDataSet(1, kDim, 303);
+    // Even with k = 64 (>= 0.1 * 512, which triggers BF threshold in bitmap mode),
+    // Fusing In-Filter stays on HNSW hops and evaluates fewer than kRows rows.
+    Json rare_cfg = {{meta::METRIC_TYPE, metric::L2}, {meta::TOPK, 64}, {indexparam::EF, 64}};
+    auto rare_res = hnsw.Search(single_q, rare_cfg, rare_bv);
+    REQUIRE(rare_res.has_value());
+    REQUIRE(rare_ctx.evaluated_rows.load() < static_cast<size_t>(kRows));
+    for (int i = 0; i < 64; ++i) {
+        const auto id = rare_res.value()->GetIds()[i];
+        if (id >= 0) {
+            REQUIRE((id == 7 || id == 19));
+        }
+    }
+
+    rare_ctx.fail_eval = true;
+    auto err_res = hnsw.Search(single_q, rare_cfg, rare_bv);
+    REQUIRE_FALSE(err_res.has_value());
+    REQUIRE(err_res.error() == Status::faiss_inner_error);
+    REQUIRE(rare_ctx.active_workers.load() == 0);
 }
